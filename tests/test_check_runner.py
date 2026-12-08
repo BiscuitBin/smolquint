@@ -8,9 +8,37 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHECK_SCRIPT = REPO_ROOT / "scripts" / "check.py"
 STEP_FAILURE_EXIT_CODE = 7
+
+
+GIT_REPO_ENV_VARS = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_SUPER_PREFIX",
+    "GIT_WORK_TREE",
+)
+
+
+def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of the environment without repo-scoping Git hook variables."""
+    env = os.environ.copy()
+    for key in GIT_REPO_ENV_VARS:
+        env.pop(key, None)
+    if extra is not None:
+        env.update(extra)
+    return env
 
 
 def _git_bin() -> str:
@@ -20,8 +48,7 @@ def _git_bin() -> str:
 
 
 def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env.update(
+    env = _clean_git_env(
         {
             "GIT_AUTHOR_NAME": "Test User",
             "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -69,6 +96,7 @@ def _run_check(
     return subprocess.run(
         [sys.executable, str(CHECK_SCRIPT), "--just", str(fake_just), *steps],
         cwd=repo,
+        env=_clean_git_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -88,8 +116,7 @@ with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
     fh.write(f"{{sys.argv[1]}}:{{os.environ.get('UV_OFFLINE')}}:{{os.environ.get('VIRTUAL_ENV')}}\\n")
 """,
     )
-    env = os.environ.copy()
-    env["VIRTUAL_ENV"] = str(tmp_path / "other-venv")
+    env = _clean_git_env({"VIRTUAL_ENV": str(tmp_path / "other-venv")})
 
     result = subprocess.run(
         [sys.executable, str(CHECK_SCRIPT), "--just", str(fake_just), "step-one", "step-two"],
@@ -333,3 +360,19 @@ Path("tracked.txt").write_text("changed-in-wt\\n", encoding="utf-8")
     bad_result = _run_check(secondary, dirty_just, "dirty")
     assert bad_result.returncode != 0
     assert "tracked.txt" in bad_result.stderr
+
+
+def test_ignores_inherited_git_hook_env_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Temporary repo tests stay isolated when GIT_DIR and GIT_INDEX_FILE are inherited."""
+    monkeypatch.setenv("GIT_DIR", str(REPO_ROOT / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(REPO_ROOT / ".git" / "index"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(REPO_ROOT))
+
+    repo = _init_repo(tmp_path / "isolated-repo")
+    noop_just = _make_fake_just(tmp_path, "import sys; sys.exit(0)\n")
+    result = _run_check(repo, noop_just, "noop")
+
+    assert result.returncode == 0, result.stderr

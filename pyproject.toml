@@ -36,6 +36,7 @@ Repository = "https://github.com/BiscuitBin/smolquint"
 # Exact pins so every contributor and CI run checks against the same tool versions.
 dev = [
   "mypy==2.4.1",
+  "prek==0.6.1",
   "pytest==9.2.0",
   "ruff==0.17.6",
 ]

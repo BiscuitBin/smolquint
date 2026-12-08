@@ -26,12 +26,21 @@ lock:
 lock-check:
     uv lock --check --offline
 
+# Install the shared pre-commit hook and warm hook caches for offline checks.
+install-hooks:
+    uv run --frozen python scripts/install_hooks.py
+
 # ----------------------------------------------------------------- format ---
 
-# Apply automatic lint fixes and formatting.
+# Apply automatic Python lint fixes and formatting (also run by fix).
 format:
     uv run --frozen ruff check --fix-only .
     uv run --frozen ruff format .
+
+# Apply all automatic repairs (Python, whitespace, line endings, and Markdown).
+fix: format
+    -uv run --frozen prek run --all-files --config .pre-commit-fix.yaml
+    uv run --frozen prek run --all-files --config .pre-commit-fix.yaml
 
 # ------------------------------------------------------------------ check ---
 
@@ -44,6 +53,10 @@ py-lint:
 py-typecheck:
     uv run --frozen mypy
 
+# Run all pre-commit hooks across the repository without modifying files.
+lint:
+    uv run --frozen prek run --all-files
+
 # Run the test suite.
 py-test *args:
     uv run --frozen pytest ${1+"$@"}
@@ -54,4 +67,5 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
+        lint \
         py-test
