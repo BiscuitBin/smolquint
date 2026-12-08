@@ -13,10 +13,11 @@ on:
 permissions:
   contents: read
 
-# Cancel superseded runs on pull requests, but never cancel an in-progress run
-# on `main`.
+# Cancel superseded runs on pull requests, but never cancel an in-progress or
+# queued run on `main`. Giving every non-pull-request run its own concurrency
+# group prevents GitHub from cancelling a pending run when a newer push arrives.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # `gate` runs the full `just check` on Linux (Python 3.11 floor and 3.14
