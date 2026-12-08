@@ -6,7 +6,7 @@ Accepted
 
 ## Context
 
-`smolquint` is a pure-Python CLI distribution with no native extensions. Contributors and CI need reproducible, isolated per-worktree environments across Linux and macOS (including Apple Silicon), a single entry point for checks that runs offline without mutating the worktree, and standard Python linting, type checking, and testing.
+`smolquint` is a pure-Python CLI distribution with no native extensions. Contributors need reproducible, isolated per-worktree environments across Linux and macOS (including Apple Silicon), a single entry point for checks that runs offline without mutating the worktree, and standard Python linting, type checking, and testing.
 
 ## Decision
 
