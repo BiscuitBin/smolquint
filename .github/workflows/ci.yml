@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    # Quoted because a YAML 1.1 parser treats barewords like `true`, `false`,
+    # `null`, `on`, or `1.0` as non-strings.
+    branches: ['main']
+  workflow_dispatch:
+
+# Read-only: CI runs the gate and nothing here publishes, comments, or writes
+# repository state.
+permissions:
+  contents: read
+
+# Cancel superseded runs on pull requests, but never cancel an in-progress run
+# on `main`.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# `gate` runs the full `just check` on Linux (Python 3.11 floor and 3.14
+# default) and Apple Silicon macOS (Python 3.14), delegating all setup to
+# `just initialize` and keeping zero check logic in CI. `check` summarises
+# every needed job so branch protection names `check` alone.
+jobs:
+  gate:
+    name: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: ubuntu-latest
+            python-version: '3.14'
+          - os: macos-latest
+            python-version: '3.14'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up toolchain and worktree
+        uses: ./.github/actions/setup
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run full check
+        run: just check
+
+  # The single required status check for `main`. `if: always()` ensures it runs
+  # even when a needed job fails, is cancelled, or is skipped (otherwise GitHub
+  # skips `check`, and branch protection treats a skipped required check as
+  # passing). Using `needs.*.result` means any future gate job added to `needs`
+  # is automatically enforced here.
+  check:
+    name: check
+    needs: [gate]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every needed job succeeded
+        if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))
+        env:
+          NEEDED_RESULTS: ${{ join(needs.*.result, ', ') }}
+        run: |
+          printf 'check: required job did not succeed (results: %s)\n' "$NEEDED_RESULTS" >&2
+          exit 1
