@@ -6,12 +6,12 @@
 
 **Blocked by:** 01 (Installable command behind one green check)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `AGENTS.md` is the single source of agent instructions and `CLAUDE.md` only points to it
-- [ ] It covers the purpose, the check as definition of done, one worktree per ticket, where tickets live, scratch space, and which actions need authorization
-- [ ] It points to the recipe list instead of repeating it, and stays short enough to read in full every session
-- [ ] The README states the goal, that Quint features are not built yet, and how to run the command from source
-- [ ] A contributing guide covers setup, the check and secondary worktrees
-- [ ] A decisions folder has a short format and records for: the toolchain, the Python floor, the dependency pinning policy, and not using biscuit-games-tooling
-- [ ] Following only these docs in a fresh clone reaches a green `just check`
+- [x] `AGENTS.md` is the single source of agent instructions and `CLAUDE.md` only points to it
+- [x] It covers the purpose, the check as definition of done, one worktree per ticket, where tickets live, scratch space, and which actions need authorization
+- [x] It points to the recipe list instead of repeating it, and stays short enough to read in full every session
+- [x] The README states the goal, that Quint features are not built yet, and how to run the command from source
+- [x] A contributing guide covers setup, the check and secondary worktrees
+- [x] A decisions folder has a short format and records for: the toolchain, the Python floor, the dependency pinning policy, and not using biscuit-games-tooling
+- [x] Following only these docs in a fresh clone reaches a green `just check`
