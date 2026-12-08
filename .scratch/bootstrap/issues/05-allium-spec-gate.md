@@ -6,12 +6,12 @@
 
 **Blocked by:** 01 (Installable command behind one green check)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `alliumpy` is an exact-pinned development dependency, not a runtime one
-- [ ] One root spec describes only the existing version behaviour, with no Quint or VM behaviour
-- [ ] `just check` runs the spec gate, offline, and it also runs alone as its own recipe
-- [ ] The gate fails if no spec files are found
-- [ ] A decision record says what specs decide, when one is required, and that `alliumpy` shares Typer with smolquint, so its Typer range limits ours during development
-- [ ] No Allium skills are vendored
-- [ ] The hand-back shows the gate failing on a spec with a warning, then passing
+- [x] `alliumpy` is an exact-pinned development dependency, not a runtime one
+- [x] One root spec describes only the existing version behaviour, with no Quint or VM behaviour
+- [x] `just check` runs the spec gate, offline, and it also runs alone as its own recipe
+- [x] The gate fails if no spec files are found
+- [x] A decision record says what specs decide, when one is required, and that `alliumpy` shares Typer with smolquint, so its Typer range limits ours during development
+- [x] No Allium skills are vendored
+- [x] The hand-back shows the gate failing on a spec with a warning, then passing

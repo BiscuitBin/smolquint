@@ -38,3 +38,4 @@ Add the new record to the index below.
 | [0002](0002-python-floor.md) | Python 3.11 floor and 3.14 development default |
 | [0003](0003-dependency-pinning-policy.md) | Dependency pinning policy |
 | [0004](0004-no-biscuit-games-tooling.md) | Self-contained tooling without `biscuit-games-tooling` |
+| [0005](0005-allium-specs-and-gate.md) | Allium specifications and the `alliumpy` gate |

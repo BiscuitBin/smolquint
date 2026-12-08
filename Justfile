@@ -48,10 +48,15 @@ py-typecheck:
 py-test *args:
     uv run --frozen pytest ${1+"$@"}
 
+# Run the Allium specification gate offline.
+spec-gate *paths:
+    if [ "$#" -eq 0 ]; then UV_OFFLINE=1 uv run --frozen alliumpy gate docs/specs; else UV_OFFLINE=1 uv run --frozen alliumpy gate "$@"; fi
+
 # Run every check offline, stopping at the first failure or worktree change.
 check:
     UV_OFFLINE=1 uv run --frozen python scripts/check.py --just "{{just_executable()}}" \
         lock-check \
         py-lint \
         py-typecheck \
-        py-test
+        py-test \
+        spec-gate

@@ -7,6 +7,31 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "alliumpy"
+version = "3.6.1.post1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typer" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6e/82/55247735e7c0f527c239b2e6fbf9430f329ad8984a6a4e17363403bde39e/alliumpy-3.6.1.post1.tar.gz", hash = "sha256:fab8fd6c83488e5ae5e1619ae7e936830116e686852e26089d82e9073543d13f", size = 76153, upload-time = "2026-11-25T05:42:53.096Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/09/a2/a595f9cb0d99e25b4ade2cc03c9e0cda0e6bb639b75163f7d3bd1e323464/alliumpy-3.6.1.post1-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:6f7eb05e9f9efb6c9f3f73a83b2e600ca77a83e40aff7bb6361cd9a009f6aee6", size = 771564, upload-time = "2026-11-25T05:42:37.484Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/bd/829f226c46d4abcb6f15e3f1d307d36a954d7191a9e7dcc1b6732a3bd81d/alliumpy-3.6.1.post1-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:be6cf5598f87f751de8697727f8dc817243a06eeb7d5929145ee7cbb109efb56", size = 713341, upload-time = "2026-11-25T05:42:39.034Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/82/f2fe3b9ba3db49c1d180d3d601e50d153b546fd85462850a5df3ca69df11/alliumpy-3.6.1.post1-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:af67e1e4db51dc5a845e1554b50da4a0ebfd608a3f3bdc4b81d14593886d1a3b", size = 741623, upload-time = "2026-11-25T05:42:40.179Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/32/efebb4d1482143a86e468b0cdc1e749f1685b363b216f84502fc8f918b40/alliumpy-3.6.1.post1-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:118d9e889ca7969658c02f5d2ea2f029dc8e34916748e155067839c7887eff9d", size = 803548, upload-time = "2026-11-25T05:42:41.235Z" },
+    { url = "https://files.pythonhosted.org/packages/ce/0f/f12799437fb6ff38ef730ec191f81a6a4f1c7e3507186e4bcb37d9525688/alliumpy-3.6.1.post1-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:3f7a8d0c1b314eb28a1325aa1644f9f5719ddb193c6263c09a883aa88b0cd28e", size = 919114, upload-time = "2026-11-25T05:42:42.382Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/3c/e9bcfe1c3b7f79eae6d8135d8aefb03a8349e7178d76a9c26546471aa3b6/alliumpy-3.6.1.post1-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:6fcfba47606f920e6c02add3022a35b8d3892c5a6d2c737be7edceba0878da25", size = 1012256, upload-time = "2026-11-25T05:42:43.883Z" },
+    { url = "https://files.pythonhosted.org/packages/59/9a/a2f916d50b133a5e7256dae7f370332f9bf1903dbdbc04962aaad42264ae/alliumpy-3.6.1.post1-cp311-abi3-win_amd64.whl", hash = "sha256:495b67bb542465b3437773c2e415d514eacc2cb8444309a41817da5f9d9aa97f", size = 704822, upload-time = "2026-11-25T05:42:45.02Z" },
+    { url = "https://files.pythonhosted.org/packages/93/6a/db324fb217738ba1b0c0aeaabaeb7e39d6d2959e48a34ec84539e125363f/alliumpy-3.6.1.post1-cp314-cp314t-macosx_10_12_x86_64.whl", hash = "sha256:3633b65608c4eb9383f5f00113f78619acd40f141dfe26531e0b7521ff408241", size = 771528, upload-time = "2026-11-25T05:42:46.186Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/08/d15e8945925222a04f7aa693341d83a7d09e26cc855cbc2312cc4e935baf/alliumpy-3.6.1.post1-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:c6ad3f6fb66fc3330888a5c912b685213686523c68fcee3033e4ad94bc6a7f84", size = 709513, upload-time = "2026-11-25T05:42:47.274Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/47/0af2fb53191f29e35241223fbddf6d8c2ef1a240cbc0738b4d7f6ff0d442/alliumpy-3.6.1.post1-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:3ea634fd68b480d7a3641172d938bd7371c83e2f0516a852d4146690f692f901", size = 738917, upload-time = "2026-11-25T05:42:48.262Z" },
+    { url = "https://files.pythonhosted.org/packages/77/d8/3bcf18459571c0fc109958348532cc6ec8373304b959b8a7798eee2667d0/alliumpy-3.6.1.post1-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:23b6f609722d150a4296e501cfff85c1c8f8e1d89b04a7de586fd2aa41d678fc", size = 801834, upload-time = "2026-11-25T05:42:49.136Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/8f/0273c8088f9397d49636ff2c367d40d216cafc241e21390295dcdcf12702/alliumpy-3.6.1.post1-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:17b69b190bc51284fe10d9ec2c00c3c9cad91afbbae26cbcb80c2fb33f30ce79", size = 916270, upload-time = "2026-11-25T05:42:50.128Z" },
+    { url = "https://files.pythonhosted.org/packages/67/56/adada28897ca60e32e6ec27f863fa6652bef3d072e19e646efabe12550d6/alliumpy-3.6.1.post1-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:50115437666bb26d3f733ccc36880ca2c568352abd903d67c440accfefb0ef1a", size = 1010126, upload-time = "2026-11-25T05:42:51.284Z" },
+    { url = "https://files.pythonhosted.org/packages/14/c4/ce44164bdd580b31c03ef5db62df0c9faca2559c08cb950ce715f355ac23/alliumpy-3.6.1.post1-cp314-cp314t-win_amd64.whl", hash = "sha256:ac3f3e4351548ae83de6c9fc00d77181b300be87e44cada5676a11361cbc1149", size = 702355, upload-time = "2026-11-25T05:42:52.197Z" },
+]
+
+[[package]]
 name = "annotated-doc"
 version = "0.0.7"
 source = { registry = "https://pypi.org/simple" }
@@ -575,6 +600,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "alliumpy" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
@@ -585,6 +611,7 @@ requires-dist = [{ name = "typer", specifier = ">=0.29.3,<0.30" }]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "alliumpy", specifier = "==3.6.1.post1" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "ruff", specifier = "==0.17.6" },
