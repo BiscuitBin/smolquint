@@ -35,6 +35,7 @@ Repository = "https://github.com/BiscuitBin/smolquint"
 [dependency-groups]
 # Exact pins so every contributor and CI run checks against the same tool versions.
 dev = [
+  "coverage==7.18.0",
   "mypy==2.4.1",
   "pytest==9.2.0",
   "ruff==0.17.6",
@@ -45,3 +46,13 @@ default-groups = ["dev"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/smolquint"]
+
+[tool.hatch.build.targets.sdist]
+# Explicit allowlist so tickets, CI config, and scratch files never enter the sdist.
+only-include = [
+  "LICENSE",
+  "README.md",
+  "pyproject.toml",
+  "src/smolquint",
+  "tests",
+]

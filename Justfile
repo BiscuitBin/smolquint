@@ -44,9 +44,26 @@ py-lint:
 py-typecheck:
     uv run --frozen mypy
 
-# Run the test suite.
+# Run the test suite (uncovered, for quick local iteration).
 py-test *args:
     uv run --frozen pytest ${1+"$@"}
+
+# Run the test suite under coverage and enforce the floor in .coveragerc.
+coverage:
+    #!/bin/sh
+    set -eu
+    tmp_base=${TMPDIR:-/tmp}
+    tmpdir=$(mktemp -d "${tmp_base%/}/smolquint-coverage.XXXXXX")
+    trap 'rm -rf "$tmpdir"' EXIT
+    export COVERAGE_FILE="$tmpdir/.coverage"
+    uv run --frozen coverage run -m pytest
+    uv run --frozen coverage combine --quiet
+    uv run --frozen coverage report
+
+# Build wheel and sdist into a fresh temp dir and smoke-test them offline,
+# or pass `--dist-dir DIR` / `--wheel PATH [--sdist PATH]` for pre-built files.
+wheel-smoke *args:
+    uv run --frozen python scripts/wheel_smoke.py ${1+"$@"}
 
 # Run every check offline, stopping at the first failure or worktree change.
 check:
@@ -54,4 +71,5 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
-        py-test
+        coverage \
+        wheel-smoke
