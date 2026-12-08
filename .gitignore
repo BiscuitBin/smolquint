@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Scratch space for agents and contributors (tickets live in tracked .scratch/).
+ai_tmp/
+
 # Python bytecode, tool caches, and virtual environments.
 __pycache__/
 *.py[cod]

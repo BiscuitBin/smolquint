@@ -1,0 +1,40 @@
+# Architecture decisions
+
+Short records of architectural and tooling choices that a future contributor might question.
+
+## Format
+
+Create a file named `NNNN-slug.md` using the next four-digit number. Never renumber existing records; to change a decision, add a new record and mark the old one superseded with a link to its replacement.
+
+Keep each record short and use this structure:
+
+```markdown
+# NNNN: Title
+
+## Status
+
+Accepted
+
+## Context
+
+Why this choice came up and what constraints apply.
+
+## Decision
+
+What we chose.
+
+## Consequences
+
+Trade-offs, costs, and what would prompt revisiting the choice.
+```
+
+Add the new record to the index below.
+
+## Index
+
+| Record | Decision |
+| --- | --- |
+| [0001](0001-toolchain.md) | Python and task toolchain (`uv`, `hatchling`, `just`, `ruff`, `mypy`, `pytest`) |
+| [0002](0002-python-floor.md) | Python 3.11 floor and 3.14 development default |
+| [0003](0003-dependency-pinning-policy.md) | Dependency pinning policy |
+| [0004](0004-no-biscuit-games-tooling.md) | Self-contained tooling without `biscuit-games-tooling` |
