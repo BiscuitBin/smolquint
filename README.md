@@ -18,7 +18,7 @@ uv run --frozen smolquint --help
 uv run --frozen smolquint --version
 ```
 
-`just initialize` creates a local `.venv` synced to `uv.lock`, and `smolquint --version` prints `smolquint 0.0.0`. You can also run `uv run --frozen smolquint version` or `uv run --frozen python -m smolquint --version`.
+`just initialize` prepares everything `just check` needs in this worktree (it needs the network and leaves tracked files alone). `smolquint --version` prints the installed version. You can also run `uv run --frozen smolquint version` or `uv run --frozen python -m smolquint --version`.
 
 ## Development
 

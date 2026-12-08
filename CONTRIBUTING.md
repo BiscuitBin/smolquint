@@ -20,7 +20,7 @@ cd smolquint
 just initialize
 ```
 
-`just initialize` runs [scripts/initialize.sh](scripts/initialize.sh), which unsets any active `VIRTUAL_ENV` and runs `uv sync --locked` to build a `.venv` inside the current worktree without modifying `uv.lock` or touching git state.
+`just initialize` prepares everything `just check` needs in this worktree. It needs the network and leaves tracked files alone.
 
 Run `just --list` to view all available recipes.
 

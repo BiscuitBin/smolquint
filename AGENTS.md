@@ -4,7 +4,7 @@
 
 ## Setup and definition of done
 
-Run `just initialize` once in a fresh clone or worktree to create its local `.venv` from `uv.lock`.
+Run `just initialize` once in a fresh clone or worktree to prepare everything `just check` needs in that worktree (it needs the network and leaves tracked files alone).
 
 `Justfile` is the single interface for project tasks. Run `just --list` (or read [Justfile](Justfile)) for the current recipes rather than relying on a copy here.
 

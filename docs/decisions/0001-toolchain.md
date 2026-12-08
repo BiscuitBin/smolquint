@@ -16,7 +16,7 @@ Accepted
 
 ## Consequences
 
-- Contributors only install `uv` and `just` globally; `just initialize` provisions everything else inside each worktree's `.venv`.
+- Contributors only install `uv` and `just` globally; `just initialize` prepares everything `just check` needs in the worktree (it needs the network and leaves tracked files alone).
 - Pure-Python tooling avoids heavier cross-ecosystem managers (such as conda or pixi) and keeps setup fast on Linux and macOS.
 - Two worktrees never share a virtual environment, preventing cross-branch state leaks.
 - Adding native extensions later would require revisiting `hatchling` as the build backend.
