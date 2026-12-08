@@ -1,0 +1,121 @@
+-- allium: 3
+--
+-- smolquint — the root module: the `smolquint` command
+--
+-- Scope
+--   The existing command-line behaviour of `smolquint`: reporting the
+--   installed package version via `--version` or the `version` subcommand.
+--
+-- Includes
+--   The `--version` flag and `version` subcommand, the printed version line
+--   (`smolquint <version>`), and exit code 0.
+--
+-- Excludes
+--   Help output, usage errors, argument parsing mechanics, and future product
+--   behaviour that is not yet specified.
+--
+-- Vocabulary
+--   operator: the person or script running `smolquint`.
+--   installed version: the package version in the distribution's metadata,
+--     also exposed as `smolquint.__version__`.
+--
+-- Black box functions (pure): installed_version, format_version_line.
+-- Their contracts are stated where they are used.
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+enum VersionTrigger { version_flag | version_command }
+
+enum ExitCode { ok }
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+-- The person or script running `smolquint`. External in truth, declared
+-- internal here because a standalone module with an empty external entity
+-- draws an upstream warning under the default gate policy.
+entity Operator {}
+
+-- One version request and its outcome.
+entity VersionInvocation {
+    operator: Operator
+    trigger: VersionTrigger
+    line: String
+    exit_code: ExitCode
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+rule PrintVersionFlag {
+    when: OperatorRequestsVersionFlag(operator)
+    ensures: VersionInvocation.created(
+        operator: operator,
+        trigger: version_flag,
+        line: format_version_line(installed_version()),
+        exit_code: ok
+    )
+
+    @guidance
+        -- `smolquint --version` is eager: it prints `smolquint <version>`
+        -- followed by a newline to stdout, writes nothing to stderr, and
+        -- exits 0 without running any subcommand.
+}
+
+rule PrintVersionCommand {
+    when: OperatorRequestsVersionCommand(operator)
+    ensures: VersionInvocation.created(
+        operator: operator,
+        trigger: version_command,
+        line: format_version_line(installed_version()),
+        exit_code: ok
+    )
+
+    @guidance
+        -- `smolquint version` prints `smolquint <version>` followed by a
+        -- newline to stdout, writes nothing to stderr, and exits 0.
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+invariant VersionExitsOk {
+    for v in VersionInvocations:
+        v.exit_code = ok
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+surface CliCommands {
+    facing operator: Operator
+
+    provides:
+        OperatorRequestsVersionFlag(operator)
+        OperatorRequestsVersionCommand(operator)
+
+    @guarantee VersionLineFormat
+        -- Both `smolquint --version` and `smolquint version` print
+        -- `smolquint <version>` to stdout with nothing on stderr, where
+        -- `<version>` is the installed distribution version.
+
+    @guarantee VersionExitCode
+        -- Both `smolquint --version` and `smolquint version` exit with
+        -- status 0.
+}
+
+surface VersionOutput {
+    facing operator: Operator
+    context invocation: VersionInvocation where operator = operator
+
+    exposes:
+        invocation.trigger
+        invocation.line
+        invocation.exit_code
+}
