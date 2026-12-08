@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** done
 
-- [ ] Visibility is confirmed; public is assumed, matching alliumpy and rove
-- [ ] The bootstrap tickets are on `main` and `main` is pushed as the default branch
-- [ ] The local checkout has the remote configured, and worktrees can fetch from it
-- [ ] The description is set, and private vulnerability reporting is on
+- [x] Visibility is confirmed; public is assumed, matching alliumpy and rove
+- [x] The bootstrap tickets are on `main` and `main` is pushed as the default branch
+- [x] The local checkout has the remote configured, and worktrees can fetch from it
+- [x] The description is set, and private vulnerability reporting is on

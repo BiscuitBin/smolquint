@@ -1,0 +1,33 @@
+# Match the package's minimum supported Python version.
+target-version = "py311"
+line-length = 99
+src = ["src", "tests"]
+
+[lint]
+select = ["ALL"]
+ignore = [
+  "COM812", # Conflicts with the formatter's trailing-comma handling.
+  "ISC001", # Conflicts with the formatter's string layout.
+]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[lint.per-file-ignores]
+"tests/**" = [
+  "S101",   # Assertions are how pytest states the contract.
+  "INP001", # Tests are discovered without an importable test package.
+  "S603",   # Tests run sys.executable, git, and the installed smolquint command without a shell.
+]
+"scripts/**" = [
+  "INP001", # Repository scripts are standalone, not an importable package.
+  "S603",   # The check runner invokes fixed git and just commands without a shell.
+]
+
+# ruff 0.17 also formats Python blocks inside Markdown; exclude Markdown so
+# `just format` never rewrites prose or tickets.
+[format]
+exclude = ["*.md"]
