@@ -80,10 +80,3 @@ def test_package_metadata_carries_apache_license_and_python_floor() -> None:
     assert metadata["Requires-Python"] == ">=3.11"
     repo_root = Path(__file__).resolve().parent.parent
     assert (repo_root / "LICENSE").is_file()
-
-
-def test_deliberate_ci_failure() -> None:
-    """Deliberate failure for ticket 07 CI red-run verification (will be reverted)."""
-    expected = "green"
-    actual = "red"
-    assert actual == expected
