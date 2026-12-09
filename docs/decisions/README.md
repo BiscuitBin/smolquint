@@ -42,4 +42,5 @@ Add the new record to the index below.
 | [0006](0006-commit-hooks-and-text-hygiene.md) | Commit hooks, secret redaction, and `just fix` |
 | [0007](0007-coverage-and-wheel-smoke.md) | Coverage floor and offline wheel smoke test |
 | [0008](0008-ci-workflow-and-check-gate.md) | CI workflow, toolchain setup action, and `check` summary gate |
+| [0009](0009-vulnerability-audit-and-renovate.md) | Vulnerability auditing (`uv audit`) and Renovate configuration |
 | [0010](0010-pypi-release-workflow.md) | PyPI release workflow, trusted publishing, and release guards |

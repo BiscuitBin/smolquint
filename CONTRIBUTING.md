@@ -55,6 +55,16 @@ Run `just initialize` again afterward to return `.venv` to the default Python ve
 
 Edit [pyproject.toml](pyproject.toml), then run `just lock` (requires network) followed by `just sync` and `just check`. Never edit `uv.lock` by hand. See [decision 0003](docs/decisions/0003-dependency-pinning-policy.md) for the pinning policy.
 
+Routine updates arrive through Renovate ([renovate.json](renovate.json)), which checks pinned versions weekly (early Monday UTC) and lists proposed updates on the repository's GitHub **Dependency Dashboard** issue:
+
+- **Dashboard approval only, never automerged:** Every update — regular dependency bumps, `uv.lock` maintenance, and security updates — waits for a maintainer to approve it on the Dependency Dashboard before Renovate opens a pull request, and nothing merges automatically.
+- **Covered pins:** Python runtime/dev dependencies and `uv.lock`, `hatchling` in `[build-system]`, hook commit SHAs in [.pre-commit-config.yaml](.pre-commit-config.yaml) and [.pre-commit-fix.yaml](.pre-commit-fix.yaml) (keeping `markdownlint-cli2` aligned across both files and keeping `lychee`'s revision aligned with `LYCHEE_VERSION`), GitHub Actions across `.github/`, and the `uv` and `just` (`rust-just==`) versions installed by [.github/actions/setup/action.yml](.github/actions/setup/action.yml).
+- **Manual only:** The Python floor (`requires-python`, [ruff.toml](ruff.toml), [mypy.ini](mypy.ini), and CI matrix) and the default development Python ([.python-version](.python-version) and CI) are only moved by hand ([decision 0002](docs/decisions/0002-python-floor.md)).
+
+### Vulnerability audits
+
+Run `just audit` to check locked dependencies in `uv.lock` against OSV (`uv audit --locked`). Because it requires network access, `just audit` is intentionally excluded from `just check`. [.github/workflows/audit.yml](.github/workflows/audit.yml) runs `just audit` weekly (Mondays, 06:00 UTC), on pull requests, and on demand (`workflow_dispatch`), and is not a required check. See [decision 0009](docs/decisions/0009-vulnerability-audit-and-renovate.md).
+
 ## Secondary worktrees
 
 Work on one ticket per git worktree so branches and environments stay isolated:
