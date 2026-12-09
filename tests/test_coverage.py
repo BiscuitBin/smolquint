@@ -6,10 +6,11 @@ import configparser
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from git_helpers import run_git
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COVERAGERC = REPO_ROOT / ".coveragerc"
@@ -29,12 +30,6 @@ def _clean_coverage_env(coverage_file: Path) -> dict[str, str]:
         env.pop(key, None)
     env["COVERAGE_FILE"] = str(coverage_file)
     return env
-
-
-def _git_bin() -> str:
-    git = shutil.which("git")
-    assert git is not None, "git executable not found on PATH"
-    return git
 
 
 def _function_body_lines(source_path: Path, function_name: str) -> set[int]:
@@ -78,14 +73,8 @@ def test_coverage_floor_is_95_and_configured_in_one_place() -> None:
 
 def test_gitignore_excludes_coverage_data_files() -> None:
     """Coverage data files are ignored by Git even if coverage is invoked directly."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     for candidate in (".coverage", ".coverage.host.12345.abc"):
-        result = subprocess.run(
-            [_git_bin(), "check-ignore", "--quiet", candidate],
-            cwd=REPO_ROOT,
-            env=env,
-            check=False,
-        )
+        result = run_git(REPO_ROOT, "check-ignore", "--quiet", candidate, check_ok=False)
         assert result.returncode == 0, f"{candidate!r} is not ignored by .gitignore"
 
 

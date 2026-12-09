@@ -7,6 +7,7 @@ on:
     # `null`, `on`, or `1.0` as non-strings.
     branches: ['main']
   workflow_dispatch:
+  workflow_call:
 
 # Read-only: CI runs the gate and nothing here publishes, comments, or writes
 # repository state.

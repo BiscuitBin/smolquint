@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from git_helpers import isolated_git_env, run_git
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -21,21 +23,6 @@ INSTALL_HOOKS_SCRIPT = REPO_ROOT / "scripts" / "install_hooks.py"
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 THIRD_PARTY_REPO_RE = re.compile(r"^\s*-\s*repo:\s*(https?://\S+)\s*$")
 REV_RE = re.compile(r"^\s*rev:\s*(\S+)")
-
-GIT_REPO_ENV_VARS = (
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_NAMESPACE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_QUARANTINE_PATH",
-    "GIT_SUPER_PREFIX",
-    "GIT_WORK_TREE",
-)
 
 MUTATING_BUILTIN_IDS = frozenset(
     {
@@ -58,14 +45,8 @@ def _load_install_hooks_module() -> "ModuleType":
 
 
 def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Return a copy of the environment without repo-scoping Git vars or foreign VIRTUAL_ENV."""
-    env = os.environ.copy()
-    env.pop("VIRTUAL_ENV", None)
-    for key in GIT_REPO_ENV_VARS:
-        env.pop(key, None)
-    if extra is not None:
-        env.update(extra)
-    return env
+    """Return an isolated environment without ambient Git config/hooks or foreign VIRTUAL_ENV."""
+    return isolated_git_env(extra, strip_virtual_env=True)
 
 
 def _require_bin(name: str) -> str:
@@ -86,26 +67,13 @@ def _run_git(
     check_ok: bool = True,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = _clean_env(
-        {
-            "GIT_AUTHOR_NAME": "Test User",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test User",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-            **(extra_env or {}),
-        }
+    return run_git(
+        cwd,
+        *args,
+        check_ok=check_ok,
+        extra_env=extra_env,
+        strip_virtual_env=True,
     )
-    proc = subprocess.run(
-        [_require_bin("git"), *args],
-        cwd=cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if check_ok:
-        assert proc.returncode == 0, f"git {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}"
-    return proc
 
 
 def _provision_worktree_venv(worktree: Path) -> None:
