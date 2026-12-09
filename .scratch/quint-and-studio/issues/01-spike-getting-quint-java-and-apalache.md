@@ -13,5 +13,5 @@
 - [x] Names where the Java 21 runtime comes from (a pinned Temurin build with its checksum) and how it is checksum-verified
 - [x] Gives a way to map a Quint version to its evaluator and Apalache versions without reading Quint's JavaScript
 - [x] Says which signal decides pass or fail for typecheck, test and verify: exit codes or output text, with the evidence
-- [ ] Covers macOS arm64 and Linux x86_64, since the Quint CLI must also run in Linux CI
+- [x] Covers macOS arm64 and Linux x86_64, since the Quint CLI must also run in Linux CI
 - [x] Each answer names the experiment that produced it, so it can be rerun

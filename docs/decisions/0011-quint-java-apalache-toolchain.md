@@ -69,14 +69,14 @@ This spike ran throwaway experiments (`E1`–`E6`, using shared setup `E0`) agai
 
 ## Artifacts and checksums
 
-All URLs and SHA-256 checksums below were downloaded and verified locally on 2026-12-09 (and cross-checked against GitHub release asset digests, Adoptium API v3 + `.sha256.txt`, and Apalache `sha256sum.txt`).
+All URLs and SHA-256 checksums below were downloaded and verified on Linux x86_64 and macOS arm64 on 2026-12-09, and sizes and digests were cross-checked against GitHub release asset digests, Adoptium API v3 + `.sha256.txt`, and Apalache `sha256sum.txt`.
 
 | Component | Version | Platform | Size (bytes) | SHA-256 | URL |
 | --- | --- | --- | ---: | --- | --- |
-| Quint CLI | `v0.35.0` | `linux-x86_64` | 135,517,454 | `97168714b661bda7383383f1104e1482d2fc5bda245ac8f49d292c17464c0b39` | `https://github.com/quint-co/quint/releases/download/v0.35.0/quint-linux-amd64` |
-| Quint CLI | `v0.35.0` | `darwin-arm64` | 122,429,218 | `1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa` | `https://github.com/quint-co/quint/releases/download/v0.35.0/quint-macos-arm64` |
-| Rust evaluator | `evaluator/v0.8.0` | `linux-x86_64` | 981,105 | `774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51` | `https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz` |
-| Rust evaluator | `evaluator/v0.8.0` | `darwin-arm64` | 936,568 | `cc016a73031f8717f7c7b9f2a54eb21b15d58b2a1f1ee7f1750a225e00a76672` | `https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-aarch64-apple-darwin.tar.gz` |
+| Quint CLI | `v0.35.0` | `linux-x86_64` | 135,268,632 | `97168714b661bda7383383f1104e1482d2fc5bda245ac8f49d292c17464c0b39` | `https://github.com/quint-co/quint/releases/download/v0.35.0/quint-linux-amd64` |
+| Quint CLI | `v0.35.0` | `darwin-arm64` | 98,674,274 | `1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa` | `https://github.com/quint-co/quint/releases/download/v0.35.0/quint-macos-arm64` |
+| Rust evaluator | `evaluator/v0.8.0` | `linux-x86_64` | 981,428 | `774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51` | `https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz` |
+| Rust evaluator | `evaluator/v0.8.0` | `darwin-arm64` | 983,123 | `cc016a73031f8717f7c7b9f2a54eb21b15d58b2a1f1ee7f1750a225e00a76672` | `https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-aarch64-apple-darwin.tar.gz` |
 | Eclipse Temurin JRE | `jdk-21.0.13.1+2` | `linux-x86_64` | 52,190,567 | `18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0` | `https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz` |
 | Eclipse Temurin JRE | `jdk-21.0.13.1+2` | `darwin-arm64` | 47,946,379 | `848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260` | `https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz` |
 | Apalache | `v0.62.4` | platform-independent | 192,038,403 | `8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2` | `https://github.com/apalache-mc/apalache/releases/download/v0.62.4/apalache.tgz` |
@@ -247,7 +247,11 @@ echo "E1 files created in HOME/QUINT_HOME/TMPDIR: $(find "$SPIKE_DIR/e1_home" "$
   - `--version` printed `0.35.0` (exit `0`) with empty `PATH` (no `node`, `npm`, or `deno`)
   - `typecheck counter.qnt` exited `0`; `typecheck type_err.qnt` exited `1`
   - `E1 files created in HOME/QUINT_HOME/TMPDIR: 0`
-- **Observed (`darwin-arm64`):** `PENDING (coordinator runs on macOS arm64)` (artifact download, SHA-256 `1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa`, and `file` = `Mach-O 64-bit arm64 executable` already verified on Linux).
+- **Observed (`darwin-arm64`, macOS 26.4 on Apple Silicon):**
+  - `SHA-256 OK: quint-macos-arm64 = 1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa`
+  - `file`: `Mach-O 64-bit executable arm64`; downloaded with `curl`, so no quarantine attribute and no Gatekeeper prompt
+  - `--version` printed `0.35.0` with an empty `PATH`; `typecheck counter.qnt` exited `0`; `typecheck type_err.qnt` exited `1`
+  - `E1 files created in HOME/QUINT_HOME/TMPDIR: 0`
 
 ### E2: Pinned Eclipse Temurin 21 JRE and checksum verification
 
@@ -277,7 +281,10 @@ env -i PATH="$JAVA_BIN" "$JAVA_BIN/java" -version 2>&1
   - Upstream `.sha256.txt`, Adoptium API v3, and GitHub release asset digest all match the pin
   - Tamper check rejected the 1-byte mutation as expected
   - `env -i PATH="$JAVA_BIN" "$JAVA_BIN/java" -version` printed `openjdk version "21.0.13.1" 2026-11-17 LTS` / `OpenJDK Runtime Environment Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS)` (`ldd` links only `libjli.so`, `libpthread`, `libdl`, `libc`)
-- **Observed (`darwin-arm64`):** `PENDING (coordinator runs on macOS arm64)` (artifact download, SHA-256 `848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260` matching `.sha256.txt` + Adoptium API v3 + GitHub digest, and archive path `jdk-21.0.13.1+2-jre/Contents/Home/bin/java` already verified on Linux).
+- **Observed (`darwin-arm64`):**
+  - `SHA-256 OK: OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz = 848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260`, and the upstream `.sha256.txt` matches the pin
+  - Tamper check rejected the 1-byte mutation as expected
+  - `java -version` from `jdk-21.0.13.1+2-jre/Contents/Home/bin` printed `openjdk version "21.0.13.1" 2026-11-17 LTS` / `OpenJDK Runtime Environment Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS)`
 
 ### E3: Pre-installed evaluator and Apalache in read-only `QUINT_HOME` with zero runtime downloads
 
@@ -330,7 +337,12 @@ echo "E3 _apalache-out created in e3_cwd: $([ -d "$SPIKE_DIR/e3_cwd/_apalache-ou
   - `SHA-256 OK: apalache.tgz = 8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2` (matches upstream `sha256sum.txt`)
   - `E3 quint run exit=0`, `E3 quint test exit=0`, `E3 quint verify exit=0 (port=55639)`—all completely offline against read-only `QUINT_HOME`, using pinned Temurin Java (decoy `java` never called, `JAVA_HOME=/nonexistent-java-home` ignored)
   - `E3 files in HOME: 0`; `E3 _apalache-out created in e3_cwd: yes` (confirming Apalache writes `_apalache-out/` into `cwd`)
-- **Observed (`darwin-arm64`):** `PENDING (coordinator runs on macOS arm64)` (evaluator archive SHA-256 `cc016a73031f8717f7c7b9f2a54eb21b15d58b2a1f1ee7f1750a225e00a76672` and single member `quint_evaluator` already verified on Linux).
+- **Observed (`darwin-arm64`):**
+  - `SHA-256 OK: quint_evaluator-aarch64-apple-darwin.tar.gz = cc016a73031f8717f7c7b9f2a54eb21b15d58b2a1f1ee7f1750a225e00a76672` (single member `quint_evaluator`)
+  - `SHA-256 OK: apalache.tgz = 8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2` (matches upstream `sha256sum.txt`)
+  - `E3 quint run exit=0`, `E3 quint test exit=0`, `E3 quint verify exit=0`, all offline against the read-only `QUINT_HOME` with the decoy `java` never called
+  - `E3 files in HOME: 0`; `E3 _apalache-out created in e3_cwd: yes`
+  - Apalache's JVM printed a `com.google.protobuf.GeneratedMessage warnPre22Gencode` warning on stderr during a passing `verify`, which is one more reason stderr text is not a pass/fail signal
 
 ### E4: Version mapping (Quint to evaluator and Apalache) without reading Quint's JavaScript
 
@@ -374,7 +386,7 @@ set -e
   - `E4b`: `exit=1`; stdout printed `Fetching Rust evaluator v0.8.0...` (and `[QNT516] Release v0.8.0 not found: TypeError: fetch failed`)
   - `E4c`: `exit=1`; wrong directory `rust-evaluator-v0.7.1` was ignored and stdout still printed `Fetching Rust evaluator v0.8.0...`
   - `E4d`: `exit=1`; stderr printed `EACCES: permission denied, mkdir '/tmp/smolquint-spike-0011/e4_empty_qh/apalache-dist-0.62.4'`
-- **Observed (`darwin-arm64`):** `PENDING (coordinator runs on macOS arm64)`.
+- **Observed (`darwin-arm64`):** identical to Linux. `E4a` printed `[default: "0.62.4"]` for both `verify --help` and `compile --help`; `E4b` and `E4c` exited `1` printing `Fetching Rust evaluator v0.8.0...`; `E4d` exited `1` with `EACCES: permission denied, mkdir '.../e4_empty_qh/apalache-dist-0.62.4'`.
 
 ### E5: Pass/fail signal matrix (`typecheck`, `test`, `run`, `verify`)
 
@@ -497,7 +509,7 @@ run_e5 verify_no_java      verify    "$NOJAVA_PATH" --main=counter --invariant=i
   | `verify_apalache_err` | `1` / `1` | `verifying` | `failure` | `Expansion of InfSet[CellTFrom(Int)] is not supported yet` | — | no | `error: Expansion of InfSet[...] is not supported yet` |
   | `verify_no_java` | `1` / `1` | `(no --out)` | — | — | — | no | plain stderr: `exec: java: not found`; `--out` stderr: (empty) |
 
-- **Observed (`darwin-arm64`):** `PENDING (coordinator runs on macOS arm64)`.
+- **Observed (`darwin-arm64`):** identical to the Linux table in all 21 cases: the same exit codes, and the same `stage`, `status`, `message`, `failed` and `reached` values in `--out`.
 
 ### E6: Apalache server teardown under `SIGTERM`, `SIGINT`, and process-group `SIGTERM`
 
@@ -581,4 +593,7 @@ rm -rf "$SPIKE_DIR"
   - `direct SIGTERM to quint: started=True quint_rc=143 leftover_apalache_pids=[]`
   - `direct SIGINT to quint: started=True quint_rc=TIMEOUT leftover_apalache_pids=[]`
   - `SIGTERM to process group: started=True quint_rc=143 leftover_apalache_pids=[]`
-- **Observed (`darwin-arm64`):** `PENDING (coordinator runs on macOS arm64)`.
+- **Observed (`darwin-arm64`):** identical to Linux.
+  - `direct SIGTERM to quint: started=True quint_rc=143 leftover_apalache_pids=[]`
+  - `direct SIGINT to quint: started=True quint_rc=TIMEOUT leftover_apalache_pids=[]`
+  - `SIGTERM to process group: started=True quint_rc=143 leftover_apalache_pids=[]`
