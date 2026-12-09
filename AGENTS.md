@@ -1,0 +1,35 @@
+# Agent instructions
+
+`smolquint` will be a Typer CLI that installs, manages, and configures Quint and Quint Studio inside a project. Today only the package skeleton (`--help`, `--version`, `version`, and `smolquint.__version__`) and developer tooling exist; do not add Quint, Quint Studio, or VM behaviour unless a ticket asks for it.
+
+## Setup and definition of done
+
+Run `just initialize` once in a fresh clone or worktree to prepare everything `just check` needs in that worktree (it needs the network and leaves tracked files alone).
+
+`Justfile` is the single interface for project tasks. Run `just --list` (or read [Justfile](Justfile)) for the current recipes rather than relying on a copy here.
+
+A change is done when `just check` passes. `just check` runs offline, stops at the first failure, and fails if any step changes the worktree or git index. Checks are read-only; run `just format` for automatic formatting and lint fixes. Never weaken, skip, or disable a check to make a run pass.
+
+## Worktrees, tickets, and scratch space
+
+- **One worktree per ticket:** Create a separate git worktree and branch from `main` for each ticket, and run `just initialize` inside it so it gets its own `.venv`. See [CONTRIBUTING.md](CONTRIBUTING.md) for commands.
+- **Tickets:** Tickets live in `.scratch/<feature>/issues/` and are tracked in git. Edit only the ticket you are working on.
+- **Scratch space:** Put disposable notes, scripts, and intermediate output in `ai_tmp/` (git-ignored). Never put agent scratch in `.scratch/` and never commit `ai_tmp/`.
+
+## Working conventions
+
+- Work test-first when adding or changing behaviour. Land behaviour, tests, and docs together.
+- Do not depend on or copy from `biscuit-games-tooling`.
+- `uv.lock` is the pin; never hand-edit it. Runtime dependencies use compatible ranges and dev tools use exact pins in [pyproject.toml](pyproject.toml).
+- Record consequential architectural or tooling choices in [docs/decisions/](docs/decisions/README.md) using the format documented there.
+
+## Authorization
+
+Stop and ask for explicit maintainer authorization before any of these actions:
+
+- Pushing to a remote
+- Opening or merging a pull request
+- Changing GitHub repository or organization settings
+- Publishing a package or release
+
+Authorization for one action does not authorize the next. Never read, print, or commit credentials.
