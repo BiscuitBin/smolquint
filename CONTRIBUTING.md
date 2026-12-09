@@ -32,10 +32,10 @@ just check
 
 `just check` runs every check recipe listed in [Justfile](Justfile) in order, offline (`UV_OFFLINE=1`), and stops at the first failure. Before starting, it snapshots `HEAD`, the git index, and all tracked and non-ignored untracked files; if any step modifies the worktree or index, `just check` fails. Pre-existing uncommitted changes are allowed as long as checks leave them untouched.
 
-Checks never modify files. To apply automatic formatting and lint fixes, run:
+Checks and commit hooks never modify files. To apply automatic repairs (Python, whitespace, line endings, and Markdown), run:
 
 ```sh
-just format
+just fix
 ```
 
 Then rerun `just check`. You can also run individual recipes from `just --list` while iterating.

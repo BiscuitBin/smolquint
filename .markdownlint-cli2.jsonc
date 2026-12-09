@@ -14,5 +14,5 @@
   },
   // Omit "globs" so markdownlint-cli2 only checks the files prek passes,
   // never untracked or gitignored files on disk.
-  "ignores": [".venv", "dist", "build"]
+  "ignores": [".venv", "ai_tmp", "dist", "build"]
 }

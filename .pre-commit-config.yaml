@@ -7,6 +7,7 @@ exclude: >-
   (?x)^(
     \.git/|
     \.venv/|
+    ai_tmp/|
     build/|
     dist/|
     uv\.lock$

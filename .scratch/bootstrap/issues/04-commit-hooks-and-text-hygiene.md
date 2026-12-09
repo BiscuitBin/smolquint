@@ -6,13 +6,13 @@
 
 **Blocked by:** 01 (Installable command behind one green check)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] prek runs the hooks, with third-party hooks pinned to a commit
-- [ ] Hooks cover Python lint and types, file basics (merge markers, large files, valid TOML, YAML and JSON), EditorConfig, markdown, spelling, offline links, shell scripts, GitHub workflows and secrets
-- [ ] The secrets hook is upstream ripsecrets, and its output does not print the secret it found; if upstream cannot do that, choose another scanner and record why
-- [ ] Hooks only report; `just fix` is the one command that repairs
-- [ ] `just initialize` prepares everything the hooks need, so `just check` stays offline
-- [ ] Commits from the primary checkout and from a secondary worktree both run the hooks, and deleting a worktree does not break commits elsewhere
-- [ ] The existing tickets pass the text hooks
-- [ ] The hand-back shows a commit blocked by a lint error and one blocked by a fake secret
+- [x] prek runs the hooks, with third-party hooks pinned to a commit
+- [x] Hooks cover Python lint and types, file basics (merge markers, large files, valid TOML, YAML and JSON), EditorConfig, markdown, spelling, offline links, shell scripts, GitHub workflows and secrets
+- [x] The secrets hook is upstream ripsecrets, and its output does not print the secret it found; if upstream cannot do that, choose another scanner and record why
+- [x] Hooks only report; `just fix` is the one command that repairs
+- [x] `just initialize` prepares everything the hooks need, so `just check` stays offline
+- [x] Commits from the primary checkout and from a secondary worktree both run the hooks, and deleting a worktree does not break commits elsewhere
+- [x] The existing tickets pass the text hooks
+- [x] The hand-back shows a commit blocked by a lint error and one blocked by a fake secret
