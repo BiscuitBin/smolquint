@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from git_helpers import run_git
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMOKE_SCRIPT = REPO_ROOT / "scripts" / "wheel_smoke.py"
 
@@ -22,12 +24,6 @@ def _uv_bin() -> str:
     uv = shutil.which("uv")
     assert uv is not None, "uv executable not found on PATH"
     return uv
-
-
-def _git_bin() -> str:
-    git = shutil.which("git")
-    assert git is not None, "git executable not found on PATH"
-    return git
 
 
 def _clean_env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -260,28 +256,9 @@ def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> N
     (repo / ".github" / "workflows").mkdir(parents=True)
     (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
 
-    git_env = _clean_env(
-        extra={
-            "GIT_AUTHOR_NAME": "Test User",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test User",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-        }
-    )
-    for git_args in (
-        ("init",),
-        ("add", "."),
-        ("commit", "-m", "initial"),
-    ):
-        proc = subprocess.run(
-            [_git_bin(), *git_args],
-            cwd=repo,
-            env=git_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
+    run_git(repo, "init")
+    run_git(repo, "add", ".")
+    run_git(repo, "commit", "-m", "initial")
 
     out_dir = tmp_path / "dist"
     build_proc = subprocess.run(

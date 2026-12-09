@@ -1,9 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Tests for release verification rules and PyPI packaging metadata."""
 
-import os
 import re
-import shutil
 import subprocess
 import sys
 import tomllib
@@ -11,42 +9,16 @@ from pathlib import Path
 
 import pytest
 
+from git_helpers import isolated_git_env, run_git
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_release.py"
 
 _MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 
-def _git_bin() -> str:
-    git = shutil.which("git")
-    assert git is not None, "git executable not found on PATH"
-    return git
-
-
-def _clean_git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "Release Test",
-            "GIT_AUTHOR_EMAIL": "release-test@example.com",
-            "GIT_COMMITTER_NAME": "Release Test",
-            "GIT_COMMITTER_EMAIL": "release-test@example.com",
-        }
-    )
-    return env
-
-
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        [_git_bin(), *args],
-        cwd=cwd,
-        env=_clean_git_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}"
-    return proc.stdout.strip()
+    return run_git(cwd, *args).stdout.strip()
 
 
 def _write_pyproject(repo: Path, version: str) -> None:
@@ -83,7 +55,8 @@ def _run_verify(
     return subprocess.run(
         [sys.executable, "-I", str(VERIFY_SCRIPT), "--repo-root", str(repo), *args],
         cwd=repo,
-        env=_clean_git_env(),
+        env=isolated_git_env(),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
@@ -342,3 +315,65 @@ def test_changelog_exists_and_is_in_sdist_allowlist() -> None:
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     sdist_include = data["tool"]["hatch"]["build"]["targets"]["sdist"]["only-include"]
     assert "CHANGELOG.md" in sdist_include
+
+
+def test_git_helpers_ignore_host_gpg_signing_and_editor_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test Git helpers never invoke host gpg.program or an interactive editor."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    gpg_log = tmp_path / "gpg-calls.log"
+    editor_log = tmp_path / "editor-calls.log"
+
+    fake_gpg = tmp_path / "fake-gpg"
+    fake_gpg.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{gpg_log}"\nexit 1\n',
+        encoding="utf-8",
+    )
+    fake_gpg.chmod(0o755)
+
+    fake_editor = tmp_path / "fake-editor"
+    fake_editor.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{editor_log}"\nexit 1\n',
+        encoding="utf-8",
+    )
+    fake_editor.chmod(0o755)
+
+    hostile_gitconfig = fake_home / ".gitconfig"
+    hostile_gitconfig.write_text(
+        "[commit]\n"
+        "    gpgsign = true\n"
+        "[tag]\n"
+        "    gpgsign = true\n"
+        "[gpg]\n"
+        f"    program = {fake_gpg}\n"
+        "[core]\n"
+        f"    editor = {fake_editor}\n"
+        "    hooksPath = /nonexistent/hooks\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(hostile_gitconfig))
+    monkeypatch.setenv("GIT_EDITOR", str(fake_editor))
+
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    repo, _origin = _init_repo_with_origin(isolated, version="0.0.1")
+    run_git(repo, "tag", "v0.0.1")
+    run_git(repo, "tag", "-a", "v0.0.2", "-m", "annotated")
+
+    assert run_git(repo, "cat-file", "-t", "v0.0.1").stdout.strip() == "commit"
+    assert run_git(repo, "cat-file", "-t", "v0.0.2").stdout.strip() == "tag"
+
+    # An annotated tag without -m would open an editor; GIT_EDITOR=false fails immediately.
+    no_msg = run_git(repo, "tag", "-a", "v0.0.3", check_ok=False)
+    assert no_msg.returncode != 0
+
+    assert not gpg_log.exists(), f"gpg.program was invoked: {gpg_log.read_text(encoding='utf-8')}"
+    assert not editor_log.exists(), (
+        f"core.editor was invoked: {editor_log.read_text(encoding='utf-8')}"
+    )
