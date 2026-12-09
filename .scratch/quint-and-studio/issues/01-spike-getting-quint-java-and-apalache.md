@@ -6,7 +6,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Says whether Quint 0.35's standalone binary, built with `deno compile`, runs without Node
 - [x] Says whether that binary honours `QUINT_HOME` and uses an evaluator and Apalache installed there ahead of time, with no download at run time
