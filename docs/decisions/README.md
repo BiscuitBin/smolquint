@@ -44,3 +44,4 @@ Add the new record to the index below.
 | [0008](0008-ci-workflow-and-check-gate.md) | CI workflow, toolchain setup action, and `check` summary gate |
 | [0009](0009-vulnerability-audit-and-renovate.md) | Vulnerability auditing (`uv audit`) and Renovate configuration |
 | [0010](0010-pypi-release-workflow.md) | PyPI release workflow, trusted publishing, and release guards |
+| [0011](0011-quint-java-apalache-toolchain.md) | Acquiring and running Quint, Java, and Apalache (standalone binary, Temurin 21 JRE, `QUINT_HOME`, exit codes + `--out` JSON) |
