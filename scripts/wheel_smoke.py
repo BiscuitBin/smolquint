@@ -50,6 +50,7 @@ ALLOWED_SDIST_TOP_LEVEL = frozenset(
 FORBIDDEN_SDIST_PARTS = frozenset(
     {
         ".scratch",
+        "ai_tmp",
         "tickets",
         ".github",
         ".git",
@@ -66,7 +67,7 @@ REQUIRED_PACKAGE_FILES = frozenset(
         "smolquint/py.typed",
     }
 )
-DEV_ONLY_MODULES = ("pytest", "mypy", "ruff", "coverage")
+DEV_ONLY_MODULES = ("alliumpy", "pytest", "mypy", "ruff", "coverage")
 STRIPPED_ENV_VARS = frozenset(
     {
         "VIRTUAL_ENV",

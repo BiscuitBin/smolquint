@@ -65,6 +65,10 @@ coverage:
 wheel-smoke *args:
     uv run --frozen python scripts/wheel_smoke.py ${1+"$@"}
 
+# Run the Allium specification gate offline.
+spec-gate *paths:
+    if [ "$#" -eq 0 ]; then UV_OFFLINE=1 uv run --frozen alliumpy gate docs/specs; else UV_OFFLINE=1 uv run --frozen alliumpy gate "$@"; fi
+
 # Run every check offline, stopping at the first failure or worktree change.
 check:
     UV_OFFLINE=1 uv run --frozen python scripts/check.py --just "{{just_executable()}}" \
@@ -72,4 +76,5 @@ check:
         py-lint \
         py-typecheck \
         coverage \
-        wheel-smoke
+        wheel-smoke \
+        spec-gate
