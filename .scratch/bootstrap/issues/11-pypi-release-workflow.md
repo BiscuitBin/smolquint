@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Coverage floor and wheel smoke test), 07 (CI on Linux and macOS)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Only a version tag can publish; a manual run does everything except publish
 - [x] The workflow fails if the tag and package version differ, or the tagged commit is not on `main`
@@ -14,4 +14,4 @@
 - [x] Publishing uses PyPI trusted publishing in a `release` environment, and only that job can request the publishing token
 - [x] A running release is never cancelled by another
 - [x] A changelog exists, and a short release guide covers versioning, tagging and what to do when a release fails
-- [ ] The hand-back links a green manual run
+- [x] The hand-back links a green manual run
