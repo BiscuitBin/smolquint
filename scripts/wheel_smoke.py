@@ -29,6 +29,7 @@ REQUIRED_SDIST_FILES = frozenset(
         "pyproject.toml",
         "README.md",
         "LICENSE",
+        "CHANGELOG.md",
         "src/smolquint/__init__.py",
         "src/smolquint/__main__.py",
         "src/smolquint/cli.py",

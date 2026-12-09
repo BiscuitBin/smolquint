@@ -245,7 +245,7 @@ def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> N
     """Building an sdist from a repo with tickets, .github, and .scratch excludes them all."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    for name in ("pyproject.toml", "README.md", "LICENSE"):
+    for name in ("pyproject.toml", "README.md", "LICENSE", "CHANGELOG.md"):
         shutil.copy2(REPO_ROOT / name, repo / name)
     shutil.copytree(REPO_ROOT / "src", repo / "src")
     shutil.copytree(REPO_ROOT / "tests", repo / "tests")
@@ -314,6 +314,7 @@ def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> N
     assert "pyproject.toml" in rel_names
     assert "README.md" in rel_names
     assert "LICENSE" in rel_names
+    assert "CHANGELOG.md" in rel_names
     assert "src/smolquint/__init__.py" in rel_names
     assert "src/smolquint/py.typed" in rel_names
     for forbidden in (".scratch", "tickets", ".github"):
