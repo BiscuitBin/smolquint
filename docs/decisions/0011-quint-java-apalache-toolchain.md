@@ -23,13 +23,18 @@ This spike ran throwaway experiments (`E1`–`E6`, using shared setup `E0`) agai
 
    In `E3`, with both tools unpacked into a read-only `QUINT_HOME` (`chmod -R a-w`), an empty `HOME`, and outbound HTTP/HTTPS blocked via proxy poisoning, `quint run`, `quint test`, and `quint verify` all succeeded offline with zero downloads and nothing created in `HOME`. `E4` confirmed the negative control: removing either directory (or installing a different evaluator version) causes Quint to attempt a download into `QUINT_HOME` and fail offline.
 
+   This is shown for the tested invocations (`run`, `test`, `verify` with the pinned versions); the Apalache negative control covers a missing directory, not a mismatched one. `smolquint` therefore preflights the cache (both directories present and matching the pin set) before every managed run instead of relying on Quint to stay offline, and passthrough callers who pass their own `--apalache-version` are outside the guarantee.
+
    Operational requirements proved by `E3` and `E6` when invoking Quint:
+   - **Explicit child environment:** every probe started Quint with a cleared environment (`env -i`) plus only `PATH`, `HOME`, `TMPDIR` and `QUINT_HOME`; `smolquint` does the same, with `HOME` and `TMPDIR` pointing at smolquint-owned temporary directories, so no user-level Quint or Java state leaks in. Diagnostics for a failed launch (missing utility, unexecutable binary) are reported as tool errors.
+   - **Normalized `TMPDIR`:** the standalone binary fails to load its own bundled modules (`Cannot find module .../deno-compile-quint/node_modules/...`) when `TMPDIR` contains an interior `//`, as naive joining of macOS's trailing-slash `$TMPDIR` produces (`E7`). `smolquint` passes only normalized absolute paths.
    - **Clean `PATH` with pinned Java first:** Apalache's `apalache-mc` launcher runs `exec java ...` via `PATH` and ignores `JAVA_HOME` (`E3` proved this using `JAVA_HOME=/nonexistent-java-home` and a failing decoy `java` later on `PATH`). Because `apalache-mc` is a `#!/usr/bin/env bash` script calling `dirname`, `readlink`, `mkdir`, and `mktemp`, `smolquint` must prepend the pinned JRE's `bin/` directory to a minimal POSIX `PATH` (e.g. `<jre_bin>:/usr/bin:/bin`).
    - **Dedicated temporary `TMPDIR` and `cwd` for `verify`:** When `TMPDIR` is unset, `apalache-mc` creates `$(pwd)/tmp`; Apalache also writes `_apalache-out/server/...` into the current working directory (`E3`). `smolquint verify` must pass a dedicated temporary `TMPDIR` and run in a temporary working directory (passing absolute spec paths) so user repositories stay clean.
-   - **Fresh loopback endpoint and process-group teardown (`E3`, `E6`):** Pass `--server-endpoint=127.0.0.1:<free_port>` (avoiding `localhost` IPv4/IPv6/`/etc/hosts` ambiguity) and `--apalache-version=<pinned>`. Start `quint verify` in its own session (`start_new_session=True`) and terminate its process group with `SIGTERM` (escalating to `SIGKILL` after a grace period) on failure, timeout, or interruption: `E6` proved that direct `SIGTERM` or process-group `SIGTERM` cleanly stops both Quint and Apalache (`rc=143`, zero leftover processes), whereas direct `SIGINT` stops Apalache but leaves Quint hanging because Quint's `SIGINT` listener suppresses default termination.
+   - **Fresh loopback endpoint and process-group teardown (`E3`, `E6`):** Pass `--server-endpoint=127.0.0.1:<free_port>` (avoiding `localhost` IPv4/IPv6/`/etc/hosts` ambiguity) and `--apalache-version=<pinned>`. Start `quint verify` in its own session (`start_new_session=True`) and terminate its process group with `SIGTERM` (escalating to `SIGKILL` after a grace period) on failure, timeout, or interruption: `E6` proved that direct `SIGTERM` or process-group `SIGTERM` cleanly stops both Quint and Apalache (`rc=143`, zero leftover processes), whereas after a direct `SIGINT` Quint was still running at the 5-second timeout (the probe then sent `SIGKILL` to the group, so it does not show what `SIGINT` alone does to Apalache). `smolquint` therefore never relies on `SIGINT`, applies a wall-clock deadline to every run, reports timeout and cancellation as tool errors, and kills the process group during cleanup even when Quint has already exited.
+   - **Port race:** choosing a free port and then closing the probe socket leaves a window in which another process can take the port. `smolquint` treats a bind failure on the chosen endpoint as retryable (a bounded number of fresh ports) rather than as a spec result, and ticket 07 adds an occupied-port test.
 3. **Install a pinned Eclipse Temurin 21 LTS JRE verified against a shipped SHA-256 checksum (`E2`).**
    Java 21 comes from official Eclipse Temurin 21 LTS HotSpot JRE tarballs published on `adoptium/temurin21-binaries`, pinned initially to **`jdk-21.0.13.1+2`** (~50 MiB on Linux x86_64, ~46 MiB on macOS arm64; no JDK tools and no X11/ALSA/CUPS packages).
-   - **Runtime verification:** `smolquint` ships the exact SHA-256 hex digest per platform in its pin manifest and never trusts a `.sha256.txt` downloaded at runtime from the same host. Downloads stream over HTTPS (TLS 1.2+) to a staging file in the per-user cache, are hashed locally (`hashlib.file_digest(..., "sha256")`, Python 3.11+ per [decision 0002](0002-python-floor.md)), and are deleted on mismatch without leaving a usable file (`E2` tamper check). Only after the digest matches does `smolquint` validate archive members (rejecting absolute paths, `..`, and escaping symlinks) and atomically move the unpacked tree into place.
+   - **Runtime verification:** `smolquint` ships the exact SHA-256 hex digest per platform in its pin manifest and never trusts a `.sha256.txt` downloaded at runtime from the same host. Downloads stream over HTTPS (TLS 1.2+) to a staging file in the per-user cache, are hashed locally (`hashlib.file_digest(..., "sha256")`, Python 3.11+ per [decision 0002](0002-python-floor.md)), and are deleted on mismatch without leaving a usable file (`E2` tamper check). Only after the digest matches does `smolquint` extract the archive into private staging, using one policy for all three archives (JRE, evaluator and Apalache): reject absolute paths, `..` components, links whose target resolves outside the tree, hard links and device or FIFO members; keep executable bits; then atomically move the validated tree into place.
    - **Pin-update verification:** When maintainers bump the Temurin pin, the hash is cross-checked across Adoptium API v3 (`https://api.adoptium.net/v3/assets/latest/21/hotspot?image_type=jre&vendor=eclipse`), Adoptium's `.sha256.txt` asset, GitHub's release asset digest, and a local SHA-256 of the downloaded archive (`E2`).
    - **Platform layout difference:** The Linux JRE tarball unpacks `java` at `jdk-21.0.13.1+2-jre/bin/java`, whereas the macOS arm64 tarball uses the macOS bundle layout `jdk-21.0.13.1+2-jre/Contents/Home/bin/java` (`E2`).
 4. **Map Quint versions to evaluator and Apalache versions via a shipped pin table verified by black-box CLI probes—never by reading Quint's JavaScript (`E3`, `E4`).**
@@ -54,10 +59,11 @@ This spike ran throwaway experiments (`E1`–`E6`, using shared setup `E0`) agai
      - **Deadlock:** exit `1`, `stage == "verifying"`, `status == "violation"`, `message == "reached a deadlock"`. Distinct from an invariant violation; must not satisfy a canary or mutant check.
      - **Not observed (witness missed):** exit `1`, `stage == "verifying"`, `status == "not observed"`.
      - **Tool / spec / backend error:** any other non-zero exit—including `stage` in `{"loading", "parsing", "typechecking"}`, `stage == "verifying"` with `status == "failure"` (e.g. Apalache `Expansion of InfSet[...] is not supported yet`), or a missing/invalid `--out` file (e.g. Apalache failed before gRPC because `java` was missing or the port failed).
+     - **Anything else is a tool error too**, including exit `0` with a missing, stale or malformed `--out` file, or a `status` that does not match what was asked (for example `observed` for an invariant check). Each run writes its report to a fresh path, and a witness counts as observed only when its own name is in `reached`.
 
    Two Quint 0.35.0 `--out` caveats proved by `E5`:
    - Passing `--out` forces Quint's internal verbosity to `0`, suppressing stdout/stderr and spawning Apalache with `stdio: 'ignore'`—so a pre-gRPC Apalache crash writes no `--out` file and empty stderr. `smolquint` therefore treats a missing `--out` file on non-zero exit as a tool error, pre-checks the JRE/Apalache/free port before spawning, and can rerun without `--out` when verbose diagnostics are requested.
-   - Under the Apalache backend, `--out` omits `violated` (`null`/absent even when `--invariants` lists multiple invariants; only the Veil backend populates `violated`, while plain Apalache stdout prints `❌ <inv>` via the Rust evaluator). For single-property mutant and canary checks, passing `--invariant=<single_prop>` with `--out` identifies the violated property unambiguously via `invariants: ["<single_prop>"]` + `status == "violation"` + `message == "found a counterexample"` with zero prose parsing.
+   - Under the Apalache backend, `--out` omits `violated` (`null`/absent even when `--invariants` lists multiple invariants; only the Veil backend populates `violated`, while plain Apalache stdout prints `❌ <inv>` via the Rust evaluator). For single-property mutant and canary checks, `smolquint` passes exactly one `--invariant=<single_prop>`, so `status == "violation"` + `message == "found a counterexample"` names that property by construction, with zero prose parsing. `E5` did not capture the `invariants` field itself, so tickets 08 and 09 must not rely on it without a probe of their own.
 
 ## Consequences
 
@@ -91,7 +97,7 @@ Archive layouts verified on both platforms (via `tar -tzf` and `file`):
 
 ## Experiments
 
-Each snippet below runs under `bash` (compatible with macOS bash 3.2 and Linux bash) and uses `$SPIKE_DIR` (default `/tmp/smolquint-spike-0011`) so nothing is written into the repository. Run `E0` first in your shell, then run `E1` through `E6` in order. Override `PLATFORM=linux-x86_64` or `PLATFORM=darwin-arm64` explicitly if needed; `E0` auto-detects the host.
+Each snippet below runs under `bash` (compatible with macOS bash 3.2 and Linux bash) and uses a fresh `$SPIKE_DIR` created by `mktemp -d` (under `$SPIKE_PARENT` if set) so nothing is written into the repository and no existing directory is touched. Run `E0` first in your shell, then run `E1` through `E5`, `E7` and `E6` in that order. Override `PLATFORM=linux-x86_64` or `PLATFORM=darwin-arm64` explicitly if needed; `E0` auto-detects the host.
 
 ### E0: Shared setup, platform parameters, helpers, and fixture specs
 
@@ -145,9 +151,11 @@ JRE_SHA_URL="${JRE_URL}.sha256.txt"
 APALACHE_URL="https://github.com/apalache-mc/apalache/releases/download/v${APALACHE_VERSION}/${APALACHE_ASSET}"
 APALACHE_SHA_URL="https://github.com/apalache-mc/apalache/releases/download/v${APALACHE_VERSION}/sha256sum.txt"
 
-SPIKE_DIR="${SPIKE_DIR:-/tmp/smolquint-spike-0011}"
-chmod -R u+w "$SPIKE_DIR" 2>/dev/null || true
-rm -rf "$SPIKE_DIR"
+# A fresh private directory every run; set SPIKE_PARENT to choose where it goes.
+SPIKE_PARENT="${SPIKE_PARENT:-${TMPDIR:-/tmp}}"
+SPIKE_PARENT="${SPIKE_PARENT%/}"  # macOS TMPDIR ends in "/"; an interior "//" breaks Quint (E7)
+SPIKE_DIR="$(mktemp -d "$SPIKE_PARENT/smolquint-spike-0011.XXXXXX")"
+echo "SPIKE_DIR=$SPIKE_DIR"
 mkdir -p "$SPIKE_DIR/dl" "$SPIKE_DIR/bin" "$SPIKE_DIR/jre" "$SPIKE_DIR/quint_home" "$SPIKE_DIR/specs"
 
 sha256_file() {
@@ -260,7 +268,8 @@ curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$SPIKE_DIR/dl/$
 curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$SPIKE_DIR/dl/${JRE_ASSET}.sha256.txt" "$JRE_SHA_URL"
 verify_sha256 "$SPIKE_DIR/dl/$JRE_ASSET" "$JRE_SHA256"
 UPSTREAM_JRE_SHA="$(awk '{print $1}' "$SPIKE_DIR/dl/${JRE_ASSET}.sha256.txt")"
-[ "$UPSTREAM_JRE_SHA" = "$JRE_SHA256" ] && echo "Upstream .sha256.txt matches pin: $UPSTREAM_JRE_SHA"
+[ "$UPSTREAM_JRE_SHA" = "$JRE_SHA256" ] || { echo "Upstream .sha256.txt $UPSTREAM_JRE_SHA does not match pin" >&2; exit 1; }
+echo "Upstream .sha256.txt matches pin: $UPSTREAM_JRE_SHA"
 
 cp "$SPIKE_DIR/dl/$JRE_ASSET" "$SPIKE_DIR/dl/tampered.tar.gz"
 printf 'X' >> "$SPIKE_DIR/dl/tampered.tar.gz"
@@ -295,7 +304,8 @@ curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$SPIKE_DIR/dl/$
 curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$SPIKE_DIR/dl/apalache-sha256sum.txt" "$APALACHE_SHA_URL"
 verify_sha256 "$SPIKE_DIR/dl/$APALACHE_ASSET" "$APALACHE_SHA256"
 UPSTREAM_AP_SHA="$(awk '$2 == "apalache.tgz" {print $1}' "$SPIKE_DIR/dl/apalache-sha256sum.txt")"
-[ "$UPSTREAM_AP_SHA" = "$APALACHE_SHA256" ] && echo "Upstream Apalache sha256sum.txt matches pin: $UPSTREAM_AP_SHA"
+[ "$UPSTREAM_AP_SHA" = "$APALACHE_SHA256" ] || { echo "Upstream sha256sum.txt $UPSTREAM_AP_SHA does not match pin" >&2; exit 1; }
+echo "Upstream Apalache sha256sum.txt matches pin: $UPSTREAM_AP_SHA"
 
 echo "Evaluator tar members: $(tar -tzf "$SPIKE_DIR/dl/$EVAL_ASSET" | tr '\n' ' ')"
 mkdir -p "$SPIKE_DIR/quint_home/rust-evaluator-${EVALUATOR_VERSION}" "$SPIKE_DIR/quint_home/apalache-dist-${APALACHE_VERSION}"
@@ -510,6 +520,25 @@ run_e5 verify_no_java      verify    "$NOJAVA_PATH" --main=counter --invariant=i
   | `verify_no_java` | `1` / `1` | `(no --out)` | — | — | — | no | plain stderr: `exec: java: not found`; `--out` stderr: (empty) |
 
 - **Observed (`darwin-arm64`):** identical to the Linux table in all 21 cases: the same exit codes, and the same `stage`, `status`, `message`, `failed` and `reached` values in `--out`.
+
+### E7: `TMPDIR` path shape (found by the coordinator while rerunning on macOS arm64)
+
+Run after `E3` and before `E6` (which removes `$SPIKE_DIR`).
+
+```bash
+mkdir -p "$SPIKE_DIR/e7_tmp" "$SPIKE_DIR/e7_home"
+for t in "$SPIKE_DIR/e7_tmp" "$SPIKE_DIR/e7_tmp/" "$SPIKE_DIR//e7_tmp"; do
+  set +e
+  env -i PATH="/usr/bin:/bin" HOME="$SPIKE_DIR/e7_home" TMPDIR="$t" QUINT_HOME="$SPIKE_DIR/quint_home" \
+    "$SPIKE_DIR/bin/quint" typecheck "$SPIKE_DIR/specs/counter.qnt" >/dev/null 2>"$SPIKE_DIR/e7.err"
+  rc=$?
+  set -e
+  echo "E7 TMPDIR=$t exit=$rc $(grep -o -m1 'Cannot find module' "$SPIKE_DIR/e7.err" || true)"
+done
+```
+
+- **Observed (`darwin-arm64`):** the normalized path and the trailing-slash path exited `0`; the path with an interior `//` exited `1` with `error: Uncaught (in promise) Error: Cannot find module '.../deno-compile-quint/node_modules/.deno/@informalsystems+quint...'`. The same failure occurred with `TMPDIR=/tmp//sq`, and the binary's own path containing `//` did not matter.
+- **Observed (`linux-x86_64`):** not run; the live CI job for ticket 03 covers it.
 
 ### E6: Apalache server teardown under `SIGTERM`, `SIGINT`, and process-group `SIGTERM`
 
