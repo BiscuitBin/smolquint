@@ -2,6 +2,7 @@
 """CLI behaviour tests, in-process via CliRunner and out-of-process as installed."""
 
 import importlib.metadata
+import os
 import shutil
 import subprocess
 import sys
@@ -72,9 +73,21 @@ def test_unknown_command_reports_usage_error() -> None:
 
 
 def run_cli(command: list[str]) -> subprocess.CompletedProcess[str]:
-    """Run a CLI invocation out of process without a shell."""
+    """Run a CLI invocation out of process without a shell, forcing plain output."""
+    env = os.environ.copy()
+    for var in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS", "CLICOLOR_FORCE"):
+        env.pop(var, None)
+    env.update(
+        {
+            "NO_COLOR": "1",
+            "_TYPER_FORCE_DISABLE_TERMINAL": "1",
+            "COLUMNS": "200",
+            "TERMINAL_WIDTH": "200",
+        }
+    )
     return subprocess.run(
         command,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -101,3 +114,20 @@ def test_python_m_smolquint_prints_version() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == version_line()
+
+
+def test_run_cli_forces_plain_help_under_ci_color_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out-of-process `--help` stays plain text even when CI color env vars are set."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("PY_COLORS", "1")
+    script = shutil.which("smolquint", path=str(Path(sys.executable).parent))
+    assert script is not None, f"no smolquint console script beside {sys.executable}"
+
+    result = run_cli([script, "--help"])
+
+    assert result.returncode == 0, result.stderr
+    assert "\x1b[" not in result.stdout
+    assert "--version" in result.stdout
