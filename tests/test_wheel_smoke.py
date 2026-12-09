@@ -172,7 +172,15 @@ def test_smoke_builds_into_fresh_temp_dir_and_leaves_worktree_clean() -> None:
     dist_in_repo = REPO_ROOT / "dist"
     existed_before = dist_in_repo.exists()
 
-    result = _run_smoke(extra_env={"PYTHONPATH": str(REPO_ROOT / "src")})
+    result = _run_smoke(
+        extra_env={
+            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "GITHUB_ACTIONS": "true",
+            "FORCE_COLOR": "1",
+            "PY_COLORS": "1",
+            "CLICOLOR_FORCE": "1",
+        }
+    )
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert dist_in_repo.exists() == existed_before

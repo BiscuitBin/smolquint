@@ -418,8 +418,15 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
 
     expected_line = f"smolquint {importlib.metadata.version('smolquint')}\n"
     cwd = Path.cwd()
-    env = _clean_env(extra={"NO_COLOR": "1", "COLUMNS": "200", "TERMINAL_WIDTH": "200"})
-    for color_var in ("FORCE_COLOR", "CLICOLOR_FORCE", "PY_COLORS"):
+    env = _clean_env(
+        extra={
+            "NO_COLOR": "1",
+            "_TYPER_FORCE_DISABLE_TERMINAL": "1",
+            "COLUMNS": "200",
+            "TERMINAL_WIDTH": "200",
+        }
+    )
+    for color_var in ("GITHUB_ACTIONS", "FORCE_COLOR", "CLICOLOR_FORCE", "PY_COLORS"):
         env.pop(color_var, None)
 
     _assert_cli_exact(
