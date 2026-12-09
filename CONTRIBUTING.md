@@ -88,6 +88,7 @@ git worktree remove ../smolquint-<name>
 - **Tickets:** Work tickets live in `.scratch/<feature>/issues/` and are committed.
 - **Scratch space:** Keep disposable notes and temporary files in `ai_tmp/` (git-ignored).
 - **Decisions:** Architectural and tooling choices live in [docs/decisions/](docs/decisions/README.md).
+- **Releases:** Versioning, PyPI publishing, and failure recovery are documented in [docs/releasing.md](docs/releasing.md) and tracked in [CHANGELOG.md](CHANGELOG.md).
 - **Agent instructions:** Coding-agent rules live in [AGENTS.md](AGENTS.md).
 
 ## License

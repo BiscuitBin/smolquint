@@ -10,6 +10,18 @@ inputs:
       Python version exported via UV_PYTHON, overriding .python-version.
     required: false
     default: '3.14'
+  cache:
+    description: >-
+      Restore and save GitHub Actions caches for uv and prek. Set to 'false' in
+      release build jobs to prevent cache poisoning across runs.
+    required: false
+    default: 'true'
+  initialize:
+    description: >-
+      Run `just initialize` (and manage prek hook caches). Set to 'false' when a
+      job only needs pinned uv and just.
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -23,12 +35,13 @@ runs:
       with:
         version: '0.13.13'
         python-version: ${{ inputs.python-version }}
-        enable-cache: true
+        enable-cache: ${{ inputs.cache == 'true' }}
         cache-dependency-glob: uv.lock
 
     # Pin PREK_HOME outside the repository worktree so `scripts/check.py` never
     # sees hook cache writes and both Linux and macOS use the same cached path.
     - name: Set PREK_HOME
+      if: inputs.initialize == 'true'
       shell: bash
       run: echo "PREK_HOME=$HOME/.cache/prek" >> "$GITHUB_ENV"
 
@@ -46,6 +59,7 @@ runs:
     # uv.lock so incompatible hook environments are never shared across legs.
     - name: Restore prek cache
       id: prek-cache
+      if: inputs.cache == 'true' && inputs.initialize == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/prek
@@ -56,6 +70,7 @@ runs:
     # downloads from GitHub Releases avoid anonymous per-IP rate limits on
     # shared runners.
     - name: Initialize worktree
+      if: inputs.initialize == 'true'
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
@@ -67,6 +82,7 @@ runs:
     # `just check` fails.
     - name: Check whether prek cache was populated
       id: prek-cache-state
+      if: inputs.cache == 'true' && inputs.initialize == 'true'
       shell: bash
       run: |
         if [ -d "$HOME/.cache/prek" ] && [ -n "$(ls -A "$HOME/.cache/prek")" ]; then
@@ -76,7 +92,7 @@ runs:
         fi
 
     - name: Save prek cache
-      if: steps.prek-cache.outputs.cache-hit != 'true' && steps.prek-cache-state.outputs.populated == 'true'
+      if: inputs.cache == 'true' && inputs.initialize == 'true' && steps.prek-cache.outputs.cache-hit != 'true' && steps.prek-cache-state.outputs.populated == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/prek

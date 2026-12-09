@@ -31,6 +31,7 @@ smolquint = "smolquint.cli:app"
 
 [project.urls]
 Repository = "https://github.com/BiscuitBin/smolquint"
+Changelog = "https://github.com/BiscuitBin/smolquint/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 # Exact pins so every contributor and CI run checks against the same tool versions.
@@ -52,6 +53,7 @@ packages = ["src/smolquint"]
 [tool.hatch.build.targets.sdist]
 # Explicit allowlist so tickets, CI config, and scratch files never enter the sdist.
 only-include = [
+  "CHANGELOG.md",
   "LICENSE",
   "README.md",
   "pyproject.toml",

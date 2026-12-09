@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+
+# Deny all token scopes by default; each job requests only what it needs, and
+# only `publish` receives `id-token: write`.
+permissions: {}
+
+# Never cancel an in-progress or queued release run. A unique group per run
+# prevents even a third concurrent release run from cancelling a pending one.
+concurrency:
+  group: release-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  # Fast pre-check before launching the multi-platform CI matrix: confirm
+  # pyproject.toml carries a canonical PEP 440 version, and on tag pushes
+  # enforce that the tag matches [project].version and points to a commit on
+  # `origin/main`.
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release version, tag, and main ancestry
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            python3 -I scripts/verify_release.py \
+              --tag "$REF_NAME" \
+              --commit "$COMMIT_SHA" \
+              --main-ref origin/main
+          else
+            python3 -I scripts/verify_release.py
+          fi
+
+  # Reuse the CI workflow so releases run the exact same `just check` gate on
+  # Linux (Python 3.11 and 3.14) and Apple Silicon macOS (Python 3.14).
+  ci:
+    name: ci
+    needs: [verify]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  # Build the wheel and sdist once without restoring or saving Actions caches
+  # (preventing cache poisoning), smoke-test those exact files, and upload them
+  # for `publish` to release without rebuilding.
+  build:
+    name: build
+    needs: [verify, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pinned uv and just without caches
+        uses: ./.github/actions/setup
+        with:
+          python-version: '3.14'
+          cache: 'false'
+          initialize: 'false'
+      - name: Build wheel and sdist
+        shell: bash
+        run: |
+          dist_dir="${RUNNER_TEMP}/dist"
+          rm -rf "$dist_dir"
+          mkdir -p "$dist_dir"
+          uv build --no-create-gitignore --out-dir "$dist_dir"
+          ls -la "$dist_dir"
+          sha256sum "$dist_dir"/*
+      - name: Sync locked dependencies for offline smoke test
+        shell: bash
+        run: uv sync --locked
+      - name: Verify built distribution filenames
+        shell: bash
+        run: |
+          uv run --frozen python scripts/verify_release.py \
+            --dist-dir "${RUNNER_TEMP}/dist"
+      - name: Smoke-test exact built distributions
+        shell: bash
+        run: just wheel-smoke --dist-dir "${RUNNER_TEMP}/dist"
+      - name: Upload built distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publish the exact smoke-tested artifact to PyPI using Trusted Publishing.
+  # Runs only on a version tag push (skipped on manual runs so the `release`
+  # environment is never entered or auto-created). Checks out no repository
+  # code and holds only `id-token: write`.
+  publish:
+    name: publish
+    needs: [verify, ci, build]
+    if: success() && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://pypi.org/p/smolquint
+    permissions:
+      id-token: write
+    steps:
+      - name: Download smoke-tested distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
