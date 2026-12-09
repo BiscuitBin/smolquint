@@ -1,0 +1,83 @@
+name: Set up the smolquint toolchain
+description: >-
+  Install pinned uv and just, select the requested Python version via
+  UV_PYTHON, cache uv and prek directories, and prepare the worktree through
+  `just initialize`.
+
+inputs:
+  python-version:
+    description: >-
+      Python version exported via UV_PYTHON, overriding .python-version.
+    required: false
+    default: '3.14'
+
+runs:
+  using: composite
+  steps:
+    # Pinned to a commit SHA; Renovate's github-actions manager tracks both the
+    # action digest and the `version` input. Passing `python-version` exports
+    # UV_PYTHON (overriding .python-version) and separates uv caches by Python
+    # version across matrix legs.
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: '0.13.13'
+        python-version: ${{ inputs.python-version }}
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+
+    # Pin PREK_HOME outside the repository worktree so `scripts/check.py` never
+    # sees hook cache writes and both Linux and macOS use the same cached path.
+    - name: Set PREK_HOME
+      shell: bash
+      run: echo "PREK_HOME=$HOME/.cache/prek" >> "$GITHUB_ENV"
+
+    # Install pinned just via uv (cached in UV_CACHE_DIR). Renovate can track
+    # the exact `rust-just==` pin with a PyPI custom regex manager.
+    - name: Install just
+      shell: bash
+      run: |
+        uv tool install rust-just==1.59.0
+        uv tool dir --bin >> "$GITHUB_PATH"
+
+    # Restore prek's cache directory before `just initialize` so hook
+    # environments are reused once prek is configured (and skipped cleanly
+    # until then). Keyed by OS, arch, Python version, hook config files, and
+    # uv.lock so incompatible hook environments are never shared across legs.
+    - name: Restore prek cache
+      id: prek-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/prek
+        key: ${{ runner.os }}-${{ runner.arch }}-prek-py${{ inputs.python-version }}-${{ hashFiles('.pre-commit-*.yaml', '.pre-commit-*.yml', 'prek*.toml', 'pyproject.toml', 'uv.lock') }}
+
+    # Prepare the worktree using the same entry point contributors run.
+    # Pass the job's read-only github.token only here so future hook or tool
+    # downloads from GitHub Releases avoid anonymous per-IP rate limits on
+    # shared runners.
+    - name: Initialize worktree
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: just initialize
+
+    # Save prek's cache immediately after `just initialize` if it was populated
+    # and was not already an exact cache hit. Saving here (rather than in a
+    # post-job hook) keeps hook environments warm even when a subsequent
+    # `just check` fails.
+    - name: Check whether prek cache was populated
+      id: prek-cache-state
+      shell: bash
+      run: |
+        if [ -d "$HOME/.cache/prek" ] && [ -n "$(ls -A "$HOME/.cache/prek")" ]; then
+          echo "populated=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "populated=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save prek cache
+      if: steps.prek-cache.outputs.cache-hit != 'true' && steps.prek-cache-state.outputs.populated == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/prek
+        key: ${{ steps.prek-cache.outputs.cache-primary-key }}
