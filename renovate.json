@@ -1,0 +1,102 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "schedule:earlyMondays",
+    ":dependencyDashboard",
+    ":dependencyDashboardApproval"
+  ],
+  "rangeStrategy": "update-lockfile",
+  "automerge": false,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["* 0-3 * * 1"],
+    "dependencyDashboardApproval": true,
+    "automerge": false
+  },
+  "vulnerabilityAlerts": {
+    "dependencyDashboardApproval": true,
+    "automerge": false
+  },
+  "pre-commit": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "Decision 0002: requires-python is the Python floor and is only moved by hand.",
+      "matchManagers": ["pep621"],
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
+    },
+    {
+      "description": "Decision 0002: .python-version is the development default and is only moved by hand alongside CI.",
+      "matchManagers": ["pyenv"],
+      "enabled": false
+    },
+    {
+      "description": "Group GitHub Actions and setup-uv pins into one update.",
+      "matchManagers": ["github-actions"],
+      "groupName": "github actions"
+    },
+    {
+      "description": "Hold lockfile maintenance for dashboard approval.",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Group hook revisions across both prek configs so markdownlint-cli2 moves together.",
+      "matchFileNames": [".pre-commit-config.yaml", ".pre-commit-fix.yaml"],
+      "groupName": "hook revs",
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Group lychee's commit SHA and LYCHEE_VERSION argument into a single update.",
+      "matchDepNames": ["lycheeverse/lychee"],
+      "groupName": "lychee",
+      "dependencyDashboardApproval": true
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Hook revisions in both prek configs: full commit SHA with a v-prefixed release tag comment.",
+      "managerFilePatterns": ["/^\\.pre-commit-config\\.yaml$/", "/^\\.pre-commit-fix\\.yaml$/"],
+      "matchStrings": [
+        "- repo: https://github\\.com/(?<depName>[^/\\s]+/[^/\\s]+)\\n    rev: (?<currentDigest>[a-f0-9]{40})[ \\t]+#[ \\t]*(?<currentValue>v\\d+(?:\\.\\d+)+)"
+      ],
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "loose",
+      "autoReplaceStringTemplate": "- repo: https://github.com/{{{depName}}}\n    rev: {{{newDigest}}} # {{{newValue}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "lychee hook revision: full commit SHA with lychee-v tag comment; moves with LYCHEE_VERSION.",
+      "managerFilePatterns": ["/^\\.pre-commit-config\\.yaml$/"],
+      "matchStrings": [
+        "- repo: https://github\\.com/lycheeverse/lychee\\n    rev: (?<currentDigest>[a-f0-9]{40})[ \\t]+#[ \\t]*lychee-v(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "lycheeverse/lychee",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^lychee-v(?<version>.*)$",
+      "autoReplaceStringTemplate": "- repo: https://github.com/lycheeverse/lychee\n    rev: {{{newDigest}}} # lychee-v{{{newValue}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "LYCHEE_VERSION argument for the lychee hook; must match the lychee rev comment.",
+      "managerFilePatterns": ["/^\\.pre-commit-config\\.yaml$/"],
+      "matchStrings": ["LYCHEE_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "lycheeverse/lychee",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^lychee-v(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Pinned just version installed from PyPI via uv in the composite setup action.",
+      "managerFilePatterns": ["/^\\.github/actions/setup/action\\.yml$/"],
+      "matchStrings": ["uv tool install rust-just==(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "rust-just",
+      "datasourceTemplate": "pypi"
+    }
+  ]
+}

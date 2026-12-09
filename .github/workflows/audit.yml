@@ -1,0 +1,35 @@
+name: Audit
+
+# Separate from CI because `just audit` (`uv audit --locked`) queries OSV over
+# the network, which can fail independently of a pull request's diff. This
+# workflow is never a required check and must never define a job named `check`.
+# A weekly schedule also catches new advisories against an unchanged `uv.lock`.
+
+on:
+  pull_request:
+  schedule:
+    # Mondays, 06:00 UTC.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up toolchain and worktree
+        uses: ./.github/actions/setup
+      - name: Audit locked dependencies
+        run: just audit

@@ -92,3 +92,10 @@ check:
         coverage \
         wheel-smoke \
         spec-gate
+
+# ------------------------------------------------------------------ audit ---
+
+# Check locked dependencies for known vulnerabilities via OSV.
+# Requires network access, so it is intentionally excluded from `just check`.
+audit *args:
+    uv audit --locked ${1+"$@"}
