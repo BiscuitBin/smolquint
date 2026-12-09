@@ -4,9 +4,9 @@
 
 **Blocked by:** 07 (CI on Linux and macOS)
 
-**Status:** ready-for-human
+**Status:** done
 
-- [ ] `main` requires a pull request and the `check` job, and only that job
-- [ ] Force pushes to `main` and deleting it are blocked
-- [ ] Merged branches are deleted automatically
-- [ ] A direct push to `main` is refused, and a pull request with a red check cannot merge
+- [x] `main` requires a pull request and the `check` job, and only that job
+- [x] Force pushes to `main` and deleting it are blocked
+- [x] Merged branches are deleted automatically
+- [x] A direct push to `main` is refused, and a pull request with a red check cannot merge
