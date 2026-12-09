@@ -13,6 +13,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.coverage
+.coverage.*
 
 # Build and packaging outputs.
 dist/

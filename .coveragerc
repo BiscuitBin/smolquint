@@ -1,0 +1,18 @@
+[run]
+branch = True
+source_pkgs = smolquint
+parallel = True
+# Measure Python subprocesses started by tests (the installed console script,
+# `python -m smolquint`, and isolated import probes).
+patch = subprocess
+
+[report]
+show_missing = True
+precision = 2
+# Single source of truth for the combined line and branch coverage floor.
+fail_under = 95
+exclude_also =
+    if TYPE_CHECKING:
+    if __name__ == .__main__.:
+    raise NotImplementedError
+    @overload
