@@ -20,7 +20,7 @@ cd smolquint
 just initialize
 ```
 
-`just initialize` prepares everything `just check` needs in this worktree. It needs the network and leaves tracked files alone.
+`just initialize` prepares everything `just check` needs in this worktree (the virtual environment, build/runtime wheel caches, shared Git commit hook, and hook tool environments). It needs the network and leaves tracked files alone. The first `just initialize` on a machine downloads and builds the hook tools and can take several minutes; subsequent runs and secondary worktrees reuse the shared cache.
 
 Run `just --list` to view all available recipes.
 
@@ -66,7 +66,7 @@ just initialize
 just check
 ```
 
-Each worktree gets its own `.venv` when you run `just initialize`, so two worktrees never share an environment. When a branch is done, remove the worktree from the primary checkout:
+Each worktree gets its own `.venv` when you run `just initialize`, so two worktrees never share an environment. If committing in a worktree fails with `Failed to spawn: prek`, that worktree has not been initialized yet — run `just initialize` in it to create its `.venv` and fix the error. When a branch is done, remove the worktree from the primary checkout:
 
 ```sh
 git worktree remove ../smolquint-<name>
