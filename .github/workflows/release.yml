@@ -5,6 +5,8 @@ on:
     tags:
       - 'v[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
+  # TEMPORARY: rehearse release workflow on PR branch (publish stays skipped).
+  pull_request:
 
 # Deny all token scopes by default; each job requests only what it needs, and
 # only `publish` receives `id-token: write`.
