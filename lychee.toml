@@ -1,0 +1,8 @@
+# Link checker configuration for lycheeverse/lychee.
+# Caching is disabled so offline runs never write .lycheecache into the worktree.
+cache = false
+max_retries = 2
+max_concurrency = 8
+timeout = 20
+accept = [200, 204, 206, 429]
+exclude_path = [".git", ".venv", "ai_tmp", "build", "dist"]

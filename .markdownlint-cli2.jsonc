@@ -1,0 +1,18 @@
+{
+  "config": {
+    "default": true,
+    // Prose and bootstrap tickets are not wrapped to a fixed column width.
+    "MD013": false,
+    // Repeated subheadings are valid under different parent sections.
+    "MD024": { "siblings_only": true },
+    // Allow YAML frontmatter title alongside a level-one body heading.
+    "MD025": { "front_matter_title": "" },
+    // Allow inline HTML elements (e.g. details, br, badges) in docs.
+    "MD033": false,
+    // Do not require the very first line of every file to be a level-one heading.
+    "MD041": false
+  },
+  // Omit "globs" so markdownlint-cli2 only checks the files prek passes,
+  // never untracked or gitignored files on disk.
+  "ignores": [".venv", "ai_tmp", "dist", "build"]
+}

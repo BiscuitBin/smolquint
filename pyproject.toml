@@ -38,6 +38,7 @@ dev = [
   "alliumpy==3.6.1.post1",
   "coverage==7.18.0",
   "mypy==2.4.1",
+  "prek==0.6.1",
   "pytest==9.2.0",
   "ruff==0.17.6",
 ]

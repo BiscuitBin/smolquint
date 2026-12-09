@@ -1,0 +1,112 @@
+# Read-only commit and repository gate hooks run by prek.
+# Every hook here reports only; automatic repairs live in `just fix`
+# (.pre-commit-fix.yaml and `just format`).
+#
+# uv.lock is a large generated TOML lockfile verified by `just lock-check`.
+exclude: >-
+  (?x)^(
+    \.git/|
+    \.venv/|
+    ai_tmp/|
+    build/|
+    dist/|
+    uv\.lock$
+  )
+
+repos:
+  - repo: local
+    hooks:
+      - id: py-lint
+        name: py-lint
+        entry: just py-lint
+        language: system
+        pass_filenames: false
+        files: ^(.*\.pyi?|ruff\.toml)$
+
+      - id: py-typecheck
+        name: py-typecheck
+        entry: just py-typecheck
+        language: system
+        pass_filenames: false
+        files: ^(.*\.pyi?|mypy\.ini)$
+
+  - repo: builtin
+    hooks:
+      - id: check-added-large-files
+        args: [--maxkb=768, --enforce-all]
+      - id: check-case-conflict
+      - id: check-executables-have-shebangs
+      - id: check-json
+      - id: check-jsonc
+      - id: check-merge-conflict
+        args: [--assume-in-merge]
+      - id: check-shebang-scripts-are-executable
+      - id: check-toml
+      - id: check-yaml
+      - id: detect-private-key
+
+  - repo: https://github.com/editorconfig-checker/editorconfig-checker
+    rev: 0adfdb012938ada0cf563a40f2fceaf9466290ca # v4.0.2
+    hooks:
+      - id: editorconfig-checker
+        name: EditorConfig
+        types: [text]
+
+  - repo: https://github.com/DavidAnson/markdownlint-cli2
+    rev: d4df4cec471ce155946474590d7b95920f623ccb # v0.24.2
+    hooks:
+      - id: markdownlint-cli2
+        name: markdownlint
+
+  - repo: https://github.com/crate-ci/typos
+    rev: 530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+    hooks:
+      - id: typos
+        # Upstream passes --write-changes; override so this gate is report-only.
+        args: [--force-exclude]
+
+  - repo: https://github.com/lycheeverse/lychee
+    rev: 2bba271688c1abb1503097a064e6c3bc1d1b6a9b # lychee-v0.24.2
+    hooks:
+      # LYCHEE_VERSION must be the first argument and match the rev tag comment
+      # above so the hook never runs `git fetch`/`git describe` at commit time
+      # (when GIT_DIR points at this repo instead of lychee's cached checkout).
+      - id: lychee
+        name: lychee (offline links)
+        args:
+          - LYCHEE_VERSION=0.24.2
+          - --offline
+          - --config
+          - lychee.toml
+          - --no-progress
+          - --root-dir
+          - .
+        types: [markdown]
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: 745eface02aef23e168a8afb6b5737818efbea95 # v0.11.0.1
+    hooks:
+      - id: shellcheck
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+    hooks:
+      - id: actionlint
+        files: ^\.github/workflows/.*\.ya?ml$
+
+  # Gitleaks replaces upstream ripsecrets because upstream ripsecrets prints
+  # matched lines/secrets with no redaction option (see decision 0006).
+  # Running `gitleaks dir --redact` over the exact files prek selects scans
+  # staged files during commits and all tracked files during `just check`,
+  # while skipping gitignored files such as local `.env` files.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # v8.30.1
+    hooks:
+      - id: gitleaks
+        name: gitleaks (secrets)
+        entry: >-
+          sh -c 'status=0; for f in "$@"; do
+          gitleaks dir --redact --no-banner --no-color --log-level warn --verbose --gitleaks-ignore-path . -- "$f" || status=1;
+          done; exit "$status"' --
+        types: [text]
+        pass_filenames: true

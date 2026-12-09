@@ -23,5 +23,8 @@ UV_PROJECT_ENVIRONMENT="$warm_dir/venv" \
     || UV_PROJECT_ENVIRONMENT="$warm_dir/venv" \
         uv sync --locked --no-default-groups --no-install-project >/dev/null
 
+# Install the worktree-safe commit hook and prepare hook caches for offline checks.
+uv run --frozen python scripts/install_hooks.py
+
 printf '\n%s\n' 'Ready. Next: just check.'
 printf '%s\n' 'Nothing has been formatted, staged, committed, tagged, or pushed.'

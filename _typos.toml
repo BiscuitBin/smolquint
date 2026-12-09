@@ -1,0 +1,10 @@
+# Repository spelling configuration for crate-ci/typos.
+
+[files]
+extend-exclude = [
+  ".venv/",
+  "ai_tmp/",
+  "build/",
+  "dist/",
+  "uv.lock",
+]
