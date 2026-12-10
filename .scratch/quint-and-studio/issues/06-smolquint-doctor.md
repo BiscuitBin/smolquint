@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Tracer bullet: `smolquint init`, a pinned Quint install, and `smolquint check` that typechecks)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Reports the platform and whether virtualization is available
 - [x] Reports each pinned tool, whether it is installed, and whether the installed copy matches the pin
