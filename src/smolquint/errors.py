@@ -34,6 +34,10 @@ class CacheLocationError(SmolquintError):
     """Raised when the configured tool cache directory resolves inside the project root."""
 
 
+class CacheError(SmolquintError):
+    """Raised when locking, linking, or publishing an entry in the per-user tool cache fails."""
+
+
 class DownloadError(SmolquintError):
     """Raised when downloading a pinned tool artifact fails."""
 
@@ -56,6 +60,10 @@ class ChecksumMismatchError(SmolquintError):
             f"Checksum mismatch for {artifact_name}: "
             f"expected {expected_sha256}, got {actual_sha256}"
         )
+
+
+class ArchiveError(SmolquintError):
+    """Raised when a downloaded tool archive is malformed, unsafe, or missing expected entries."""
 
 
 class ToolExecutionError(SmolquintError):

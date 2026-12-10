@@ -71,6 +71,7 @@ class ToolReport:
     pinned_sha256: str
     path: Path | None
     state: ToolState
+    reason: str | None = None
     error: str | None = None
 
     @property
@@ -93,6 +94,7 @@ class ToolReport:
             "installed": self.installed,
             "matches_pin": self.matches_pin,
             "state": self.state.value,
+            "reason": self.reason,
             "error": self.error,
         }
 
@@ -168,7 +170,7 @@ def _inspect_pin(cache: ToolCache | None, cache_error: str | None, pin: Artifact
 
     tool_path = cache.artifact_path(pin)
     try:
-        cache_state = cache.inspect(pin)
+        inspection = cache.inspect(pin)
     except OSError as exc:
         return ToolReport(
             name=pin.name,
@@ -184,7 +186,8 @@ def _inspect_pin(cache: ToolCache | None, cache_error: str | None, pin: Artifact
         pinned_version=pin.version,
         pinned_sha256=pin.sha256,
         path=tool_path,
-        state=ToolState(cache_state.value),
+        state=ToolState(inspection.state.value),
+        reason=inspection.reason,
         error=None,
     )
 
@@ -213,6 +216,15 @@ def run_doctor(runtime: DoctorRuntime) -> DoctorReport:
         capabilities=capabilities,
         tools=tools,
     )
+
+
+def _format_tool_detail(tool: ToolReport) -> str:
+    """Format the parenthesized state/reason/error detail for a tool row in human output."""
+    if tool.error is not None:
+        return f"error: {tool.error}"
+    if tool.reason is not None:
+        return f"{tool.state.value}: {tool.reason}"
+    return tool.state.value
 
 
 def format_doctor_human(report: DoctorReport) -> str:
@@ -244,7 +256,7 @@ def format_doctor_human(report: DoctorReport) -> str:
         for tool in report.tools:
             installed_label = "yes" if tool.installed else "no"
             matches_label = "yes" if tool.matches_pin else "no"
-            detail = f"error: {tool.error}" if tool.error is not None else tool.state.value
+            detail = _format_tool_detail(tool)
             lines.append(
                 f"  {tool.name}  pinned {tool.pinned_version}  "
                 f"installed: {installed_label}  matches pin: {matches_label} ({detail})"

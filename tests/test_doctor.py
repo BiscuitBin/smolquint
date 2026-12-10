@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 import smolquint
 import smolquint.cli as cli_module
-from smolquint.cache import CacheState, ToolCache
+from smolquint.cache import CacheInspection, CacheState, ToolCache
 from smolquint.capabilities import (
     Feature,
     SystemVirtualizationProbe,
@@ -25,12 +25,13 @@ from smolquint.capabilities import (
 from smolquint.doctor import DoctorRuntime, ToolState, run_doctor
 from smolquint.errors import SmolquintError, StudioUnavailableError, ToolExecutionError
 from smolquint.fakes import FakeDownloader, FakeProcessRunner, FakeVirtualizationProbe
-from smolquint.pins import ArtifactPin, HostPlatform, PinSet, Platform
+from smolquint.pins import ArtifactKind, ArtifactPin, HostPlatform, PinSet, Platform
 from smolquint.process import ProcessRequest, ProcessResult
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
 NON_EXEC_FILE_MODE = 0o644
+EXPECTED_PINNED_TOOL_COUNT = 2
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -61,9 +62,31 @@ def _test_pin_set() -> PinSet:
         sha256=FAKE_QUINT_SHA256,
         filename="quint-macos-arm64",
     )
+    eval_linux = ArtifactPin(
+        name="rust-evaluator",
+        version="v0.8.0",
+        platform=Platform.LINUX_X86_64,
+        url="https://example.invalid/evaluator/v0.8.0/quint_evaluator-linux.tar.gz",
+        sha256=FAKE_QUINT_SHA256,
+        filename="quint_evaluator-linux.tar.gz",
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=(Path("quint_evaluator"),),
+    )
+    eval_darwin = ArtifactPin(
+        name="rust-evaluator",
+        version="v0.8.0",
+        platform=Platform.DARWIN_ARM64,
+        url="https://example.invalid/evaluator/v0.8.0/quint_evaluator-darwin.tar.gz",
+        sha256=FAKE_QUINT_SHA256,
+        filename="quint_evaluator-darwin.tar.gz",
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=(Path("quint_evaluator"),),
+    )
     return PinSet.create(
         quint_version="0.35.0",
         quint={Platform.LINUX_X86_64: linux_pin, Platform.DARWIN_ARM64: darwin_pin},
+        evaluator_version="v0.8.0",
+        evaluator={Platform.LINUX_X86_64: eval_linux, Platform.DARWIN_ARM64: eval_darwin},
     )
 
 
@@ -361,11 +384,13 @@ def _assert_doctor_json_v1_shape(payload: dict[str, object]) -> None:
             "installed",
             "matches_pin",
             "state",
+            "reason",
             "error",
         }
         assert item["state"] in {"missing", "valid", "corrupt", "error"}
         assert isinstance(item["installed"], bool)
         assert isinstance(item["matches_pin"], bool)
+        assert item["reason"] is None or isinstance(item["reason"], str)
 
     features = payload["features"]
     assert isinstance(features, dict)
@@ -453,8 +478,25 @@ def test_doctor_macos_arm64_with_virtualization_and_installed_valid_tool(
                 "installed": True,
                 "matches_pin": True,
                 "state": "valid",
+                "reason": None,
                 "error": None,
-            }
+            },
+            {
+                "name": "rust-evaluator",
+                "pinned_version": "v0.8.0",
+                "pinned_sha256": FAKE_QUINT_SHA256,
+                "path": str(
+                    ToolCache(
+                        cache_dir=runtime.cache_dir,
+                        downloader=FakeDownloader(),
+                    ).artifact_path(runtime.pins.evaluator_for(Platform.DARWIN_ARM64))
+                ),
+                "installed": False,
+                "matches_pin": False,
+                "state": "missing",
+                "reason": None,
+                "error": None,
+            },
         ],
         "features": {
             "check": {
@@ -553,7 +595,8 @@ def test_doctor_linux_without_virtualization_and_corrupt_cached_tool(
     assert "Virtualization: unavailable" in human.stdout
     assert "installed: yes" in human.stdout
     assert "matches pin: no" in human.stdout
-    assert "corrupt" in human.stdout
+    assert "corrupt:" in human.stdout
+    assert "checksum" in human.stdout.lower()
 
     machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
     assert machine.exit_code == 0, machine.output
@@ -565,6 +608,8 @@ def test_doctor_linux_without_virtualization_and_corrupt_cached_tool(
     assert payload["tools"][0]["installed"] is True
     assert payload["tools"][0]["matches_pin"] is False
     assert payload["tools"][0]["state"] == "corrupt"
+    assert isinstance(payload["tools"][0]["reason"], str)
+    assert "checksum" in payload["tools"][0]["reason"].lower()
     assert payload["tools"][0]["error"] is None
     assert payload["features"]["check"]["available"] is True
     assert payload["features"]["verify"]["available"] is True
@@ -649,7 +694,7 @@ def test_doctor_non_exec_cached_binary_is_reported_corrupt_without_chmod(
 
     report = run_doctor(runtime)
 
-    assert len(report.tools) == 1
+    assert len(report.tools) == EXPECTED_PINNED_TOOL_COUNT
     tool = report.tools[0]
     assert tool.installed is True
     assert tool.matches_pin is False
@@ -675,7 +720,7 @@ def test_doctor_symlink_at_cache_path_is_reported_corrupt_without_modifying_targ
 
     report = run_doctor(runtime)
 
-    assert len(report.tools) == 1
+    assert len(report.tools) == EXPECTED_PINNED_TOOL_COUNT
     assert report.tools[0].installed is True
     assert report.tools[0].matches_pin is False
     assert report.tools[0].state is ToolState.CORRUPT
@@ -720,17 +765,25 @@ def test_doctor_routes_inspection_through_tool_cache_inspect(
     runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
     observed: list[str] = []
 
-    def fake_inspect(self: ToolCache, pin: ArtifactPin) -> CacheState:
+    def fake_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
         del self
         observed.append(pin.name)
-        return CacheState.VALID
+        if pin.name == "rust-evaluator":
+            return CacheInspection(
+                state=CacheState.CORRUPT,
+                reason="unexpected file in archive: stray.txt",
+            )
+        return CacheInspection(state=CacheState.VALID)
 
     monkeypatch.setattr(ToolCache, "inspect", fake_inspect)
 
     report = run_doctor(runtime)
 
-    assert observed == ["quint"]
+    assert observed == ["quint", "rust-evaluator"]
     assert report.tools[0].state is ToolState.VALID
+    assert report.tools[0].reason is None
+    assert report.tools[1].state is ToolState.CORRUPT
+    assert report.tools[1].reason == "unexpected file in archive: stray.txt"
     assert report.has_errors is False
 
 
@@ -758,7 +811,7 @@ def test_doctor_cli_unresolvable_cache_dir_reports_error_and_exits_nonzero_on_su
     assert payload["cache_dir"] is None
     assert isinstance(payload["cache_error"], str)
     assert payload["cache_error"]
-    assert len(payload["tools"]) == 1
+    assert len(payload["tools"]) == EXPECTED_PINNED_TOOL_COUNT
     assert payload["tools"][0]["state"] == "error"
     assert payload["tools"][0]["installed"] is False
     assert payload["tools"][0]["matches_pin"] is False
@@ -790,7 +843,7 @@ def test_doctor_cli_cache_dir_regular_file_reports_error_and_exits_nonzero(
     _assert_doctor_json_v1_shape(payload)
     assert payload["cache_dir"] == str(cache_file.resolve())
     assert payload["cache_error"] is None
-    assert len(payload["tools"]) == 1
+    assert len(payload["tools"]) == EXPECTED_PINNED_TOOL_COUNT
     assert payload["tools"][0]["state"] == "error"
     assert payload["tools"][0]["installed"] is False
     assert payload["tools"][0]["matches_pin"] is False
@@ -852,7 +905,7 @@ def test_run_doctor_handles_cache_init_failure_on_direct_runtime() -> None:
     assert report.has_errors is True
     assert report.cache_dir is None
     assert report.cache_error is not None
-    assert len(report.tools) == 1
+    assert len(report.tools) == EXPECTED_PINNED_TOOL_COUNT
     assert report.tools[0].state is ToolState.ERROR
     assert report.tools[0].error == report.cache_error
 
@@ -884,7 +937,12 @@ def test_doctor_reports_every_tool_in_multi_tool_pin_set(tmp_path: Path) -> None
         def tools_for(self, target_platform: Platform) -> tuple[ArtifactPin, ...]:
             return (*super().tools_for(target_platform), extra_pin)
 
-    multi_pins = _MultiToolPinSet(quint_version=base_pins.quint_version, quint=base_pins.quint)
+    multi_pins = _MultiToolPinSet(
+        quint_version=base_pins.quint_version,
+        quint=base_pins.quint,
+        evaluator_version=base_pins.evaluator_version,
+        evaluator=base_pins.evaluator,
+    )
     cache_dir = tmp_path / "multi-cache"
     _install_fake_quint(cache_dir, multi_pins, Platform.LINUX_X86_64)
     runtime = DoctorRuntime(
@@ -898,6 +956,7 @@ def test_doctor_reports_every_tool_in_multi_tool_pin_set(tmp_path: Path) -> None
 
     assert [(t.name, t.installed, t.matches_pin, t.state) for t in report.tools] == [
         ("quint", True, True, ToolState.VALID),
+        ("rust-evaluator", False, False, ToolState.MISSING),
         ("apalache", False, False, ToolState.MISSING),
     ]
 

@@ -1,2 +1,5 @@
 schema_version = 1
 specs = ["specs/counter.qnt"]
+
+[[tests]]
+spec = "specs/counter.qnt"

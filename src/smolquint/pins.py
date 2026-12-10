@@ -5,6 +5,7 @@ import platform as _platform
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 
 from smolquint.errors import UnsupportedPlatformError
@@ -15,6 +16,13 @@ class Platform(StrEnum):
 
     LINUX_X86_64 = "linux-x86_64"
     DARWIN_ARM64 = "darwin-arm64"
+
+
+class ArtifactKind(StrEnum):
+    """Packaging format of a pinned tool artifact in the per-user cache."""
+
+    BINARY = "binary"
+    ARCHIVE = "archive"
 
 
 _SYSTEM_MACHINE_TO_PLATFORM: Mapping[tuple[str, str], Platform] = MappingProxyType(
@@ -90,6 +98,8 @@ class ArtifactPin:
     url: str
     sha256: str
     filename: str
+    kind: ArtifactKind = ArtifactKind.BINARY
+    required_executables: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,25 +108,41 @@ class PinSet:
 
     quint_version: str
     quint: Mapping[Platform, ArtifactPin]
+    evaluator_version: str
+    evaluator: Mapping[Platform, ArtifactPin]
 
     @classmethod
-    def create(cls, *, quint_version: str, quint: Mapping[Platform, ArtifactPin]) -> "PinSet":
-        """Construct an immutable PinSet wrapping its platform table in MappingProxyType."""
+    def create(
+        cls,
+        *,
+        quint_version: str,
+        quint: Mapping[Platform, ArtifactPin],
+        evaluator_version: str,
+        evaluator: Mapping[Platform, ArtifactPin],
+    ) -> "PinSet":
+        """Construct an immutable PinSet wrapping its platform tables in MappingProxyType."""
         return cls(
             quint_version=quint_version,
             quint=MappingProxyType(dict(quint)),
+            evaluator_version=evaluator_version,
+            evaluator=MappingProxyType(dict(evaluator)),
         )
 
     def quint_for(self, target_platform: Platform) -> ArtifactPin:
         """Return the pinned Quint binary descriptor for `target_platform`."""
         return self.quint[target_platform]
 
+    def evaluator_for(self, target_platform: Platform) -> ArtifactPin:
+        """Return the pinned Rust evaluator archive descriptor for `target_platform`."""
+        return self.evaluator[target_platform]
+
     def tools_for(self, target_platform: Platform) -> tuple[ArtifactPin, ...]:
         """Return all pinned tool artifacts shipped for `target_platform`."""
-        return (self.quint_for(target_platform),)
+        return (self.quint_for(target_platform), self.evaluator_for(target_platform))
 
 
 QUINT_VERSION = "0.35.0"
+EVALUATOR_VERSION = "v0.8.0"
 
 SHIPPED_PINS: PinSet = PinSet.create(
     quint_version=QUINT_VERSION,
@@ -131,6 +157,7 @@ SHIPPED_PINS: PinSet = PinSet.create(
             ),
             sha256="97168714b661bda7383383f1104e1482d2fc5bda245ac8f49d292c17464c0b39",
             filename="quint-linux-amd64",
+            kind=ArtifactKind.BINARY,
         ),
         Platform.DARWIN_ARM64: ArtifactPin(
             name="quint",
@@ -142,6 +169,36 @@ SHIPPED_PINS: PinSet = PinSet.create(
             ),
             sha256="1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa",
             filename="quint-macos-arm64",
+            kind=ArtifactKind.BINARY,
+        ),
+    },
+    evaluator_version=EVALUATOR_VERSION,
+    evaluator={
+        Platform.LINUX_X86_64: ArtifactPin(
+            name="rust-evaluator",
+            version=EVALUATOR_VERSION,
+            platform=Platform.LINUX_X86_64,
+            url=(
+                f"https://github.com/quint-co/quint/releases/download/"
+                f"evaluator/{EVALUATOR_VERSION}/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz"
+            ),
+            sha256="774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51",
+            filename="quint_evaluator-x86_64-unknown-linux-gnu.tar.gz",
+            kind=ArtifactKind.ARCHIVE,
+            required_executables=(Path("quint_evaluator"),),
+        ),
+        Platform.DARWIN_ARM64: ArtifactPin(
+            name="rust-evaluator",
+            version=EVALUATOR_VERSION,
+            platform=Platform.DARWIN_ARM64,
+            url=(
+                f"https://github.com/quint-co/quint/releases/download/"
+                f"evaluator/{EVALUATOR_VERSION}/quint_evaluator-aarch64-apple-darwin.tar.gz"
+            ),
+            sha256="cc016a73031f8717f7c7b9f2a54eb21b15d58b2a1f1ee7f1750a225e00a76672",
+            filename="quint_evaluator-aarch64-apple-darwin.tar.gz",
+            kind=ArtifactKind.ARCHIVE,
+            required_executables=(Path("quint_evaluator"),),
         ),
     },
 )

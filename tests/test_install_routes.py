@@ -2,11 +2,13 @@
 """Offline tests for both installation routes (`uvx` and Python dev dependency) using fakes."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -28,8 +30,26 @@ DECISIONS_DIR = REPO_ROOT / "docs" / "decisions"
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary for install-route tests\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
+
+
+def _build_fake_evaluator_tar() -> bytes:
+    buf = io.BytesIO()
+    binary_bytes = b"#!/bin/sh\nexit 0\n"
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="quint_evaluator")
+        info.type = tarfile.REGTYPE
+        info.mode = 0o755
+        info.size = len(binary_bytes)
+        tf.addfile(info, io.BytesIO(binary_bytes))
+    return buf.getvalue()
+
+
+FAKE_EVALUATOR_TAR = _build_fake_evaluator_tar()
+FAKE_EVALUATOR_SHA256 = hashlib.sha256(FAKE_EVALUATOR_TAR).hexdigest()
 POISON_PROXY = "http://127.0.0.1:1"
 EXPECTED_TWO_SPECS = 2
+EXPECTED_TWO_TOOLS = 2
+EXPECTED_TWO_CHECK_CALLS = 2
 
 STRIPPED_ENV_VARS = frozenset(
     {
@@ -76,7 +96,7 @@ def _install_fake_runtime_hook() -> None:
         import smolquint.cli as cli_module
         from smolquint.cache import resolve_cache_dir
         from smolquint.fakes import FakeDownloader, FakeProcessRunner
-        from smolquint.pins import ArtifactPin, PinSet, Platform
+        from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
         from smolquint.process import ProcessRequest, ProcessResult
         from smolquint.workflows import Runtime
 
@@ -84,6 +104,8 @@ def _install_fake_runtime_hook() -> None:
         trace_path = Path(config["trace_path"])
         payload = bytes.fromhex(config["fake_quint_hex"])
         expected_sha = config["fake_quint_sha256"]
+        eval_payload = bytes.fromhex(config["fake_evaluator_hex"])
+        eval_sha = config["fake_evaluator_sha256"]
         fake_platform = Platform(config["platform"])
         fail_specs = set(config.get("fail_specs", []))
 
@@ -103,9 +125,31 @@ def _install_fake_runtime_hook() -> None:
             sha256=expected_sha,
             filename="quint-macos-arm64",
         )
+        eval_linux = ArtifactPin(
+            name="rust-evaluator",
+            version="v0.8.0",
+            platform=Platform.LINUX_X86_64,
+            url="https://example.invalid/evaluator/v0.8.0/quint_evaluator-linux.tar.gz",
+            sha256=eval_sha,
+            filename="quint_evaluator-linux.tar.gz",
+            kind=ArtifactKind.ARCHIVE,
+            required_executables=(Path("quint_evaluator"),),
+        )
+        eval_darwin = ArtifactPin(
+            name="rust-evaluator",
+            version="v0.8.0",
+            platform=Platform.DARWIN_ARM64,
+            url="https://example.invalid/evaluator/v0.8.0/quint_evaluator-darwin.tar.gz",
+            sha256=eval_sha,
+            filename="quint_evaluator-darwin.tar.gz",
+            kind=ArtifactKind.ARCHIVE,
+            required_executables=(Path("quint_evaluator"),),
+        )
         pins = PinSet.create(
             quint_version="0.35.0",
             quint={Platform.LINUX_X86_64: linux_pin, Platform.DARWIN_ARM64: darwin_pin},
+            evaluator_version="v0.8.0",
+            evaluator={Platform.LINUX_X86_64: eval_linux, Platform.DARWIN_ARM64: eval_darwin},
         )
         if not hasattr(cli_module, "_build_runtime"):
             msg = "smolquint.cli._build_runtime seam not found"
@@ -120,6 +164,23 @@ def _install_fake_runtime_hook() -> None:
 
     def fake_handler(request: ProcessRequest) -> ProcessResult:
         spec_name = Path(request.argv[-1]).name
+        if request.argv[1] == "test":
+            for token in request.argv:
+                if token.startswith("--out="):
+                    out_path = Path(token.removeprefix("--out="))
+                    out_path.write_text(
+                        json.dumps(
+                            {
+                                "stage": "testing",
+                                "passed": ["incrementTest"],
+                                "failed": [],
+                                "ignored": [],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    break
+            return ProcessResult(returncode=0, stdout="", stderr="")
         if spec_name in fail_specs:
             return ProcessResult(
                 returncode=1,
@@ -130,7 +191,8 @@ def _install_fake_runtime_hook() -> None:
 
     def fake_build_runtime() -> Runtime:
         pin = pins.quint_for(fake_platform)
-        downloader = FakeDownloader(payloads={pin.url: payload})
+        eval_pin = pins.evaluator_for(fake_platform)
+        downloader = FakeDownloader(payloads={pin.url: payload, eval_pin.url: eval_payload})
         runner = FakeProcessRunner(fake_handler)
         state["downloader"] = downloader
         state["runner"] = runner
@@ -276,6 +338,8 @@ def _write_fake_harness(
                 "trace_path": str(trace_path),
                 "fake_quint_hex": FAKE_QUINT_BYTES.hex(),
                 "fake_quint_sha256": FAKE_QUINT_SHA256,
+                "fake_evaluator_hex": FAKE_EVALUATOR_TAR.hex(),
+                "fake_evaluator_sha256": FAKE_EVALUATOR_SHA256,
                 "platform": platform.value,
                 "fail_specs": list(fail_specs),
             }
@@ -512,16 +576,17 @@ def _exercise_init_and_check_route(
     expected_invocations = 5
     assert len(traces) == expected_invocations
     cold_trace, warm_trace, fail_trace = traces[2], traces[3], traces[4]
-    assert len(cold_trace["download_urls"]) == 1
-    assert len(cold_trace["process_calls"]) == 1
+    assert len(cold_trace["download_urls"]) == EXPECTED_TWO_TOOLS
+    assert len(cold_trace["process_calls"]) == EXPECTED_TWO_CHECK_CALLS
     cold_call = cold_trace["process_calls"][0]
     assert Path(cold_call["argv"][0]).is_relative_to(harness.cache_dir.resolve())
     assert cold_call["argv"][1] == "typecheck"
     assert cold_call["argv"][2] == str((project / "specs" / "counter.qnt").resolve())
     assert cold_call["env_keys"] == ["HOME", "PATH", "QUINT_HOME", "TMPDIR"]
+    assert cold_trace["process_calls"][1]["argv"][1] == "test"
 
     assert warm_trace["download_urls"] == []
-    assert len(warm_trace["process_calls"]) == 1
+    assert len(warm_trace["process_calls"]) == EXPECTED_TWO_CHECK_CALLS
 
     assert fail_trace["download_urls"] == []
     assert len(fail_trace["process_calls"]) == EXPECTED_TWO_SPECS
@@ -579,7 +644,7 @@ def test_both_install_routes_share_per_user_cache(
     built_wheel: tuple[Path, Path],
     tmp_path: Path,
 ) -> None:
-    """A Quint binary cached by `uvx` is reused with zero downloads by a dev-dep project."""
+    """Quint and evaluator cached by `uvx` are reused with zero downloads by a dev-dep project."""
     _dist_dir, wheel_path = built_wheel
     non_python = tmp_path / "non-python"
     python_dev = tmp_path / "python-dev"
@@ -603,7 +668,7 @@ def test_both_install_routes_share_per_user_cache(
     traces = harness.read_traces()
     uvx_check_trace = traces[1]
     dev_check_trace = traces[3]
-    assert len(uvx_check_trace["download_urls"]) == 1
+    assert len(uvx_check_trace["download_urls"]) == EXPECTED_TWO_TOOLS
     assert dev_check_trace["download_urls"] == []
     assert (
         uvx_check_trace["process_calls"][0]["argv"][0]

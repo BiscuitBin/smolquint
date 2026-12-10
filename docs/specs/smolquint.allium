@@ -5,12 +5,14 @@
 -- Scope
 --   The command-line behaviour of `smolquint`: reporting the installed package
 --   version (`--version` / `version`), initializing a project (`init`),
---   typechecking configured Quint specs with a pinned, checksum-verified Quint
---   binary stored in a per-user cache (`check`), identically whether invoked
---   as a standalone tool (`uvx` or `pipx`) or as a Python dev dependency, and
---   diagnosing host platform, virtualization availability, pinned tool cache
---   status, and runnable features (`doctor` plus the reusable Studio
---   capability check).
+--   running the pinned Quint binary directly with isolated `QUINT_HOME` and
+--   byte-for-byte passthrough (`quint`), typechecking configured Quint specs
+--   followed by running configured `quint test` targets with a pinned,
+--   checksum-verified Quint binary and Rust evaluator stored in a per-user
+--   cache (`check`), identically whether invoked as a standalone tool (`uvx`
+--   or `pipx`) or as a Python dev dependency, and diagnosing host platform,
+--   virtualization availability, pinned tool cache status, and runnable
+--   features (`doctor` plus the reusable Studio capability check).
 --
 -- Includes
 --   - Two equally supported installation routes (`standalone_tool` via `uvx`
@@ -19,20 +21,35 @@
 --     and sharing the per-user tool cache without writing Python packaging
 --     files into non-Python projects.
 --   - `--version` flag and `version` subcommand (`smolquint <version>`, exit 0).
---   - `smolquint init`: writes `smolquint.toml` and a starter spec that
---     typechecks using exclusive creation (never truncating concurrent files,
---     rolling back only files created by the current run on failure), enforces
---     project containment on the starter spec path, and refuses to overwrite an
---     existing config or starter spec.
---   - `smolquint check`: validates `smolquint.toml` (including UTF-8 and NUL
---     checks) and configured spec paths, refuses cache directories inside the
---     project root, resolves the shipped Quint pin for the host platform (Linux
---     x86_64 or macOS arm64), verifies downloads by SHA-256 into a per-user
+--   - `smolquint init`: writes `smolquint.toml` (with a starter `[[tests]]`
+--     target) and a starter spec (`specs/counter.qnt`) that typechecks and has
+--     a passing spec test, using exclusive creation (never truncating
+--     concurrent files, rolling back only files created by the current run on
+--     failure), enforcing project containment on the starter spec path, and
+--     refusing to overwrite an existing config or starter spec.
+--   - `smolquint quint ...`: resolves the project root (nearest ancestor with
+--     `smolquint.toml`, or a global cache key when outside any project), refuses
+--     cache directories inside a discovered project root, resolves the shipped
+--     Quint and Rust evaluator pins for the host platform (Linux x86_64 or macOS
+--     arm64), verifies downloads by SHA-256 and extracts the Rust evaluator
+--     archive safely into the per-user cache, pre-installs the Rust evaluator
+--     into the managed `QUINT_HOME` outside the project tree, and executes Quint
+--     with a cleared environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`, plus
+--     allow-listed terminal/locale variables) and inherited stdio, forwarding
+--     arguments, signals (`SIGINT`/`SIGTERM`/`SIGHUP`), stdin/stdout/stderr, and
+--     exit code through unchanged.
+--   - `smolquint check`: validates `smolquint.toml` (including UTF-8, NUL
+--     checks, `specs`, and optional `[[tests]]` targets) and configured spec
+--     paths, refuses cache directories inside the project root, resolves the
+--     shipped Quint and Rust evaluator pins for the host platform, verifies
+--     downloads by SHA-256 and archive extraction safety into the per-user
 --     cache (recovering corrupt or non-regular cached entries by removing and
---     re-downloading, and reusing valid concurrently published entries), reuses
---     cached binaries on subsequent runs, and checks every configured spec,
---     reporting each typecheck failure or per-spec tool error (launch failure,
---     timeout, or signal exit) against its spec.
+--     re-downloading, and reusing valid concurrently published entries),
+--     pre-installs the Rust evaluator into the project's managed `QUINT_HOME`,
+--     reuses cached tools on subsequent runs, typechecks every configured spec,
+--     and — once all specs typecheck — runs every configured `quint test`
+--     target via exit code plus `--out <file.json>`, naming each failing test
+--     and reporting every per-spec or per-target tool error.
 --   - `smolquint doctor`: read-only diagnostic command (human-readable or
 --     `--json`) reporting the host platform, hardware virtualization
 --     availability behind a probe seam, each shipped pinned tool's installation
@@ -44,9 +61,8 @@
 --     Studio commands can reuse it directly.
 --
 -- Excludes
---   Help output, usage errors, argument parsing mechanics, `quint` passthrough,
---   spec tests, Apalache verification execution, Quint Studio execution, and VM
---   behaviour.
+--   Help output, usage errors, argument parsing mechanics, Apalache
+--   verification execution, Quint Studio execution, and VM behaviour.
 --
 -- Vocabulary
 --   operator: the person or script running `smolquint`.
@@ -56,17 +72,23 @@
 --   installed version: the package version in the distribution's metadata,
 --     also exposed as `smolquint.__version__`.
 --   project: the directory containing (or to contain) `smolquint.toml`,
---     whether or not it is a Python project.
+--     whether or not it is a Python project (or absent when running
+--     `smolquint quint` outside any project).
 --   pin set: the single release-shipped table mapping each supported platform
---     to its pinned Quint version, HTTPS URL, and SHA-256 digest.
+--     to its pinned Quint binary and Rust evaluator archive versions, HTTPS
+--     URLs, and SHA-256 digests.
 --   per-user cache: a user-scoped directory outside any project or worktree,
 --     keyed by tool, version, platform, and SHA-256 checksum.
+--   project QUINT_HOME: a per-project (or global outside-project) directory
+--     inside the per-user cache (never inside a project or worktree)
+--     pre-populated with the pinned Rust evaluator so Quint never downloads it
+--     at run time and no user-level Quint state leaks in.
 --   virtualization probe: seam reporting whether host hardware virtualization
 --     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
 --
 -- Black box functions (pure): installed_version, format_version_line,
--- starter_spec_path, shipped_quint_pin, verify_sha256, host_matches_platform,
--- tool_cache_state.
+-- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin, verify_sha256,
+-- host_matches_platform, tool_cache_state.
 -- Their contracts are stated where they are used.
 
 ------------------------------------------------------------
@@ -85,6 +107,8 @@ enum InitOutcome { created | refused_existing | path_error }
 
 enum SpecOutcome { passed | typecheck_failed | tool_error }
 
+enum TestOutcome { passed | test_failed | tool_error }
+
 enum CheckOutcome {
     passed
     | check_failed
@@ -94,6 +118,18 @@ enum CheckOutcome {
     | unsupported_platform
     | download_failed
     | checksum_mismatch
+    | archive_error
+}
+
+enum QuintOutcome {
+    completed_ok
+    | completed_nonzero
+    | cache_location_error
+    | unsupported_platform
+    | download_failed
+    | checksum_mismatch
+    | archive_error
+    | tool_error
 }
 
 enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
@@ -136,6 +172,7 @@ entity Project {
     starter_path_contained: Boolean
     config_valid: Boolean
     specs: Set<SpecFile>
+    test_targets: Set<TestTarget>
 }
 
 -- A Quint specification path declared in `smolquint.toml`.
@@ -146,6 +183,15 @@ entity SpecFile {
     expected_outcome: SpecOutcome
 }
 
+-- A `quint test` target declared under `[[tests]]` in `smolquint.toml`.
+entity TestTarget {
+    project: Project
+    spec_path: String
+    spec_exists_on_disk: Boolean
+    expected_outcome: TestOutcome
+    failed_test_names: Set<String>
+}
+
 -- A per-user cached Quint binary keyed by version, platform, and SHA-256.
 entity CachedQuint {
     pin: ArtifactPin
@@ -154,6 +200,25 @@ entity CachedQuint {
     usable: Boolean
     checksum_valid: Boolean
     download_count: Integer
+}
+
+-- A per-user cached Rust evaluator archive extracted and verified by SHA-256.
+entity CachedEvaluator {
+    pin: ArtifactPin
+    outside_project: Boolean
+    present: Boolean
+    usable: Boolean
+    checksum_valid: Boolean
+    archive_valid: Boolean
+    download_count: Integer
+}
+
+-- A project's managed `QUINT_HOME` directory inside the per-user cache.
+entity ProjectQuintHome {
+    project: Project
+    outside_project: Boolean
+    evaluator_pin: ArtifactPin
+    evaluator_installed: Boolean
 }
 
 -- One version request and its outcome.
@@ -190,6 +255,22 @@ entity SpecTypecheckResult {
     outcome: SpecOutcome
 }
 
+-- Per-target test result emitted during a `smolquint check` run.
+entity SpecTestResult {
+    invocation: CheckInvocation
+    target: TestTarget
+    outcome: TestOutcome
+    failed_test_names: Set<String>
+}
+
+-- One `smolquint quint ...` passthrough invocation and its outcome.
+entity QuintInvocation {
+    operator: Operator
+    project: Project
+    outcome: QuintOutcome
+    exit_code: ExitCode
+}
+
 -- One `smolquint doctor` invocation and its reported capabilities.
 entity DoctorInvocation {
     operator: Operator
@@ -216,7 +297,6 @@ entity StudioCapabilityEvaluation {
     host: HostEnvironment
     allowed: Boolean
 }
-
 ------------------------------------------------------------
 -- Rules
 ------------------------------------------------------------
@@ -266,7 +346,15 @@ rule InitProject {
         exists_on_disk: true,
         expected_outcome: passed
     )
+    ensures: starter_test = TestTarget.created(
+        project: project,
+        spec_path: starter_spec_path(),
+        spec_exists_on_disk: true,
+        expected_outcome: passed,
+        failed_test_names: {}
+    )
     ensures: project.specs = {starter}
+    ensures: project.test_targets = {starter_test}
     ensures: InitInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -276,12 +364,14 @@ rule InitProject {
     )
 
     @guidance
-        -- Writes `specs/counter.qnt` and `smolquint.toml` using exclusive
-        -- creation (open mode "x") so concurrent files are never truncated,
-        -- rolling back only files created by this invocation if the second
-        -- write fails. Works identically in Python and non-Python projects
-        -- without creating a Python manifest or virtual environment. Prints
-        -- created paths to stdout, writes nothing to stderr, and exits 0.
+        -- Writes `specs/counter.qnt` (containing a passing starter test) and
+        -- `smolquint.toml` (declaring `specs` and a starter `[[tests]]` entry)
+        -- using exclusive creation (open mode "x") so concurrent files are
+        -- never truncated, rolling back only files created by this invocation
+        -- if the second write fails. Works identically in Python and
+        -- non-Python projects without creating a Python manifest or virtual
+        -- environment. Prints created paths to stdout, writes nothing to
+        -- stderr, and exits 0.
 }
 
 rule RefuseInitWhenStarterEscapesProject {
@@ -320,7 +410,7 @@ rule RefuseInitWhenConfigOrStarterExists {
 }
 
 rule CheckFailsOnInvalidOrEmptyConfig {
-    when: OperatorRunsCheck(operator, project, platform, cache)
+    when: OperatorRunsCheck(operator, project, platform, cache, eval_cache, quint_home)
     requires: not project.has_config or not project.config_valid or project.specs.count = 0
     ensures: CheckInvocation.created(
         operator: operator,
@@ -334,13 +424,15 @@ rule CheckFailsOnInvalidOrEmptyConfig {
         -- Fails before downloading or running Quint when `smolquint.toml` is
         -- missing, invalid UTF-8, malformed TOML, uses an unsupported
         -- schema_version or unknown keys, has invalid/NUL/escaping/duplicate
-        -- spec paths, or configures no specs.
+        -- spec paths or invalid `[[tests]]` targets, or configures no specs.
 }
 
 rule CheckFailsOnMissingSpec {
-    when: OperatorRunsCheck(operator, project, platform, cache)
+    when: OperatorRunsCheck(operator, project, platform, cache, eval_cache, quint_home)
     requires: project.has_config and project.config_valid and project.specs.count > 0
-    requires: exists s in project.specs with not s.exists_on_disk
+    requires:
+        (exists s in project.specs with not s.exists_on_disk)
+        or (exists t in project.test_targets with not t.spec_exists_on_disk)
     ensures: CheckInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -351,14 +443,16 @@ rule CheckFailsOnMissingSpec {
 
     @guidance
         -- Fails before downloading or running Quint when any configured spec
-        -- file is missing on disk, naming each missing spec on stderr.
+        -- or `[[tests]]` spec file is missing on disk, naming each missing
+        -- path on stderr.
 }
 
 rule CheckFailsOnCacheInsideProject {
-    when: OperatorRunsCheck(operator, project, platform, cache)
+    when: OperatorRunsCheck(operator, project, platform, cache, eval_cache, quint_home)
     requires: project.has_config and project.config_valid and project.specs.count > 0
     requires: for s in project.specs: s.exists_on_disk
-    requires: not cache.outside_project
+    requires: for t in project.test_targets: t.spec_exists_on_disk
+    requires: not cache.outside_project or not eval_cache.outside_project or not quint_home.outside_project
     ensures: CheckInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -376,6 +470,7 @@ rule CheckFailsOnUnsupportedPlatform {
     when: OperatorRunsCheckUnsupportedPlatform(operator, project)
     requires: project.has_config and project.config_valid and project.specs.count > 0
     requires: for s in project.specs: s.exists_on_disk
+    requires: for t in project.test_targets: t.spec_exists_on_disk
     ensures: CheckInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -435,10 +530,102 @@ rule DownloadPinnedQuintChecksumMismatch {
         -- leaving a usable or partial file in the cache.
 }
 
+rule RecoverCorruptCachedEvaluator {
+    when: EvictCorruptCachedEvaluator(eval_cache)
+    requires: eval_cache.outside_project
+    requires: eval_cache.present and (not eval_cache.checksum_valid or not eval_cache.archive_valid)
+    ensures: eval_cache.present = false
+    ensures: eval_cache.usable = false
+
+    @guidance
+        -- When the managed extracted Rust evaluator entry is a symlink, a
+        -- non-directory, missing or extra directory/file/symlink, tampered or
+        -- escaping symlink, missing `quint_evaluator`, or fails manifest
+        -- verification, remove it under the per-artifact lock without
+        -- following symlinks and treat it as a cache miss so a fresh verified
+        -- download can recover.
+}
+
+rule DownloadPinnedEvaluatorSucceeds {
+    when: DownloadPinnedEvaluator(eval_cache, downloaded_sha256, archive_safe)
+    requires: eval_cache.outside_project
+    requires: not eval_cache.present
+    requires: verify_sha256(downloaded_sha256, eval_cache.pin.sha256)
+    requires: archive_safe
+    ensures: eval_cache.present = true
+    ensures: eval_cache.usable = true
+    ensures: eval_cache.checksum_valid = true
+    ensures: eval_cache.archive_valid = true
+    ensures: eval_cache.download_count = eval_cache.download_count + 1
+
+    @guidance
+        -- Serializes per-artifact cache mutations under an exclusive
+        -- `fcntl.flock` lock, downloads the pinned Rust evaluator archive into
+        -- private staging, verifies its SHA-256 before extraction, extracts it
+        -- under the single archive safety policy (rejecting absolute paths,
+        -- `..`, escaping symlinks via `os.path.realpath` containment, hard
+        -- links, and device/FIFO members while keeping executable bits),
+        -- verifies `quint_evaluator` is present and executable, records its
+        -- complete manifest (directories, file digests, and symlinks), and
+        -- atomically moves the directory into the per-user cache. Nothing is
+        -- written into the project tree.
+}
+
+rule DownloadPinnedEvaluatorChecksumMismatch {
+    when: DownloadPinnedEvaluator(eval_cache, downloaded_sha256, archive_safe)
+    requires: eval_cache.outside_project
+    requires: not eval_cache.present
+    requires: not verify_sha256(downloaded_sha256, eval_cache.pin.sha256)
+    ensures: eval_cache.present = false
+    ensures: eval_cache.usable = false
+    ensures: eval_cache.checksum_valid = false
+    ensures: eval_cache.archive_valid = false
+    ensures: eval_cache.download_count = eval_cache.download_count + 1
+
+    @guidance
+        -- Deletes the staged archive on SHA-256 mismatch before extraction and
+        -- fails without leaving a usable or partial entry in the cache.
+}
+
+rule DownloadPinnedEvaluatorArchiveInvalid {
+    when: DownloadPinnedEvaluator(eval_cache, downloaded_sha256, archive_safe)
+    requires: eval_cache.outside_project
+    requires: not eval_cache.present
+    requires: verify_sha256(downloaded_sha256, eval_cache.pin.sha256)
+    requires: not archive_safe
+    ensures: eval_cache.present = false
+    ensures: eval_cache.usable = false
+    ensures: eval_cache.checksum_valid = true
+    ensures: eval_cache.archive_valid = false
+    ensures: eval_cache.download_count = eval_cache.download_count + 1
+
+    @guidance
+        -- Rejects unsafe or malformed archives (path traversal, escaping
+        -- symlinks including chained realpath escapes, hard links, device/FIFO
+        -- members, or missing `quint_evaluator`), removes staging files, and
+        -- leaves nothing usable in the cache.
+}
+
+rule PrepareProjectQuintHome {
+    when: InstallEvaluatorIntoQuintHome(eval_cache, quint_home)
+    requires: eval_cache.outside_project and eval_cache.usable
+    requires: quint_home.outside_project
+    requires: quint_home.evaluator_pin = eval_cache.pin
+    ensures: quint_home.evaluator_installed = true
+
+    @guidance
+        -- Links `$QUINT_HOME/rust-evaluator-<evaluator_version>` inside the
+        -- managed `QUINT_HOME` directory (stored inside the per-user cache,
+        -- keyed per canonical project root when `smolquint.toml` is found or
+        -- a fixed global key outside any project) to the verified cached Rust
+        -- evaluator directory before any Quint process starts.
+}
+
 rule CheckFailsOnDownloadError {
     when: OperatorCheckDownloadFails(operator, project, cache)
     requires: project.has_config and project.config_valid and project.specs.count > 0
     requires: for s in project.specs: s.exists_on_disk
+    requires: for t in project.test_targets: t.spec_exists_on_disk
     requires: cache.outside_project
     requires: not cache.present
     ensures: cache.present = false
@@ -452,15 +639,16 @@ rule CheckFailsOnDownloadError {
     )
 
     @guidance
-        -- If a download fails after another process concurrently published a
-        -- valid binary at the target path, reuse that valid binary instead of
-        -- failing; otherwise fail without leaving a partial file.
+        -- Re-checks cache validity under the per-artifact lock so concurrent
+        -- callers reuse a valid entry published by a peer instead of deleting
+        -- or re-downloading it; otherwise fails without leaving a partial file.
 }
 
 rule CheckFailsOnChecksumMismatch {
     when: OperatorCheckChecksumFails(operator, project, cache)
     requires: project.has_config and project.config_valid and project.specs.count > 0
     requires: for s in project.specs: s.exists_on_disk
+    requires: for t in project.test_targets: t.spec_exists_on_disk
     requires: cache.outside_project
     requires: not cache.present and not cache.checksum_valid
     ensures: CheckInvocation.created(
@@ -472,14 +660,35 @@ rule CheckFailsOnChecksumMismatch {
     )
 }
 
-rule CheckPassesWhenAllSpecsTypecheck {
-    when: OperatorRunsCheck(operator, project, platform, cache)
+rule CheckFailsOnArchiveError {
+    when: OperatorCheckArchiveFails(operator, project, eval_cache)
     requires: project.has_config and project.config_valid and project.specs.count > 0
     requires: for s in project.specs: s.exists_on_disk
-    requires: cache.outside_project
+    requires: for t in project.test_targets: t.spec_exists_on_disk
+    requires: eval_cache.outside_project
+    requires: not eval_cache.present and not eval_cache.archive_valid
+    ensures: CheckInvocation.created(
+        operator: operator,
+        install_route: operator.install_route,
+        project: project,
+        outcome: archive_error,
+        exit_code: failed
+    )
+}
+
+rule CheckPassesWhenAllSpecsAndTestsPass {
+    when: OperatorRunsCheck(operator, project, platform, cache, eval_cache, quint_home)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    requires: for t in project.test_targets: t.spec_exists_on_disk
+    requires: cache.outside_project and eval_cache.outside_project and quint_home.outside_project
     requires: cache.pin = shipped_quint_pin(platform)
+    requires: eval_cache.pin = shipped_evaluator_pin(platform)
     requires: cache.present and cache.usable and cache.checksum_valid
+    requires: eval_cache.present and eval_cache.usable and eval_cache.checksum_valid and eval_cache.archive_valid
+    requires: quint_home.project = project and quint_home.evaluator_pin = eval_cache.pin and quint_home.evaluator_installed
     requires: for s in project.specs: s.expected_outcome = passed
+    requires: for t in project.test_targets: t.expected_outcome = passed
     ensures: inv = CheckInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -494,22 +703,36 @@ rule CheckPassesWhenAllSpecsTypecheck {
                 spec: s,
                 outcome: passed
             )
+    ensures:
+        for t in project.test_targets:
+            SpecTestResult.created(
+                invocation: inv,
+                target: t,
+                outcome: passed,
+                failed_test_names: {}
+            )
 
     @guidance
-        -- Runs `quint typecheck` with a cleared child environment containing
-        -- only normalized `PATH`, `HOME`, `TMPDIR`, and `QUINT_HOME` paths
-        -- against every configured spec. Subsequent runs with a valid cached
-        -- binary — including across installation routes — reuse the per-user
-        -- cache without downloading again.
+        -- Runs `quint typecheck` for every configured spec, then runs
+        -- `quint test --out <fresh.json>` for every configured `[[tests]]`
+        -- target using the same cleared child environment (`PATH`, `HOME`,
+        -- `TMPDIR`, and the project's pre-populated `QUINT_HOME`). Subsequent
+        -- runs with valid cached tools — including across installation routes
+        -- — reuse the per-user cache completely offline without downloading
+        -- again.
 }
 
 rule CheckFailsAndReportsEverySpecResult {
-    when: OperatorRunsCheck(operator, project, platform, cache)
+    when: OperatorRunsCheck(operator, project, platform, cache, eval_cache, quint_home)
     requires: project.has_config and project.config_valid and project.specs.count > 0
     requires: for s in project.specs: s.exists_on_disk
-    requires: cache.outside_project
+    requires: for t in project.test_targets: t.spec_exists_on_disk
+    requires: cache.outside_project and eval_cache.outside_project and quint_home.outside_project
     requires: cache.pin = shipped_quint_pin(platform)
+    requires: eval_cache.pin = shipped_evaluator_pin(platform)
     requires: cache.present and cache.usable and cache.checksum_valid
+    requires: eval_cache.present and eval_cache.usable and eval_cache.checksum_valid and eval_cache.archive_valid
+    requires: quint_home.project = project and quint_home.evaluator_pin = eval_cache.pin and quint_home.evaluator_installed
     requires: exists s in project.specs with s.expected_outcome != passed
     ensures: inv = CheckInvocation.created(
         operator: operator,
@@ -530,7 +753,174 @@ rule CheckFailsAndReportsEverySpecResult {
         -- Never aborts early on a spec failure or per-spec tool error:
         -- typechecks every configured spec and reports each typecheck failure,
         -- launch failure, timeout, or signal termination against its spec
-        -- path with its cause, exiting 1.
+        -- path with its cause, skipping the `quint test` phase and exiting 1.
+}
+
+rule CheckFailsAndReportsEveryTestResult {
+    when: OperatorRunsCheck(operator, project, platform, cache, eval_cache, quint_home)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    requires: for t in project.test_targets: t.spec_exists_on_disk
+    requires: cache.outside_project and eval_cache.outside_project and quint_home.outside_project
+    requires: cache.pin = shipped_quint_pin(platform)
+    requires: eval_cache.pin = shipped_evaluator_pin(platform)
+    requires: cache.present and cache.usable and cache.checksum_valid
+    requires: eval_cache.present and eval_cache.usable and eval_cache.checksum_valid and eval_cache.archive_valid
+    requires: quint_home.project = project and quint_home.evaluator_pin = eval_cache.pin and quint_home.evaluator_installed
+    requires: for s in project.specs: s.expected_outcome = passed
+    requires: exists t in project.test_targets with t.expected_outcome != passed
+    ensures: inv = CheckInvocation.created(
+        operator: operator,
+        install_route: operator.install_route,
+        project: project,
+        outcome: check_failed,
+        exit_code: failed
+    )
+    ensures:
+        for s in project.specs:
+            SpecTypecheckResult.created(
+                invocation: inv,
+                spec: s,
+                outcome: passed
+            )
+    ensures:
+        for t in project.test_targets:
+            SpecTestResult.created(
+                invocation: inv,
+                target: t,
+                outcome: t.expected_outcome,
+                failed_test_names: t.failed_test_names
+            )
+
+    @guidance
+        -- After all specs typecheck, runs every configured `[[tests]]` target
+        -- without aborting on the first failure. Decides pass/fail strictly
+        -- from exit code plus `--out <file.json>` (never console prose
+        -- regexes): counts a run as spec test failure only when `returncode =
+        -- 1`, `stage = "testing"`, and `failed` is non-empty, naming every
+        -- failing test from `failed`; every other non-zero exit, missing or
+        -- malformed `--out`, non-testing stage, zero matched tests, launch
+        -- error, timeout, or signal exit is reported as a tool error against
+        -- that target, exiting 1.
+}
+
+rule RunQuintPassthroughSucceeds {
+    when: OperatorRunsQuint(operator, project, platform, cache, eval_cache, quint_home, child_succeeded)
+    requires: cache.outside_project and eval_cache.outside_project and quint_home.outside_project
+    requires: cache.pin = shipped_quint_pin(platform)
+    requires: eval_cache.pin = shipped_evaluator_pin(platform)
+    requires: cache.present and cache.usable and cache.checksum_valid
+    requires: eval_cache.present and eval_cache.usable and eval_cache.checksum_valid and eval_cache.archive_valid
+    requires: quint_home.project = project and quint_home.evaluator_pin = eval_cache.pin and quint_home.evaluator_installed
+    requires: child_succeeded
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: completed_ok,
+        exit_code: ok
+    )
+
+    @guidance
+        -- Executes the pinned Quint binary through the process seam in
+        -- inherited-stdio mode (passing stdin, stdout, stderr byte for byte
+        -- with no decoding and no wrapper banners), forwarding all arguments
+        -- verbatim (including `--help`, `--version`, and `--`) and forwarding
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group inside a
+        -- controlled environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`, plus
+        -- allow-listed terminal/locale variables), and returning exit code 0.
+}
+
+rule RunQuintPassthroughNonZero {
+    when: OperatorRunsQuint(operator, project, platform, cache, eval_cache, quint_home, child_succeeded)
+    requires: cache.outside_project and eval_cache.outside_project and quint_home.outside_project
+    requires: cache.pin = shipped_quint_pin(platform)
+    requires: eval_cache.pin = shipped_evaluator_pin(platform)
+    requires: cache.present and cache.usable and cache.checksum_valid
+    requires: eval_cache.present and eval_cache.usable and eval_cache.checksum_valid and eval_cache.archive_valid
+    requires: quint_home.project = project and quint_home.evaluator_pin = eval_cache.pin and quint_home.evaluator_installed
+    requires: not child_succeeded
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: completed_nonzero,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Returns Quint's exact non-zero exit code (or `128 + signal` when
+        -- terminated by a POSIX signal) without modifying stdout or stderr.
+}
+
+rule QuintFailsOnCacheInsideProject {
+    when: OperatorRunsQuint(operator, project, platform, cache, eval_cache, quint_home, child_succeeded)
+    requires: not cache.outside_project or not eval_cache.outside_project or not quint_home.outside_project
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: cache_location_error,
+        exit_code: failed
+    )
+}
+
+rule QuintFailsOnUnsupportedPlatform {
+    when: OperatorRunsQuintUnsupportedPlatform(operator, project)
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: unsupported_platform,
+        exit_code: failed
+    )
+}
+
+rule QuintFailsOnDownloadError {
+    when: OperatorQuintDownloadFails(operator, project, cache)
+    requires: cache.outside_project
+    requires: not cache.present
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: download_failed,
+        exit_code: failed
+    )
+}
+
+rule QuintFailsOnChecksumMismatch {
+    when: OperatorQuintChecksumFails(operator, project, cache)
+    requires: cache.outside_project
+    requires: not cache.present and not cache.checksum_valid
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: checksum_mismatch,
+        exit_code: failed
+    )
+}
+
+rule QuintFailsOnArchiveError {
+    when: OperatorQuintArchiveFails(operator, project, eval_cache)
+    requires: eval_cache.outside_project
+    requires: not eval_cache.present and not eval_cache.archive_valid
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: archive_error,
+        exit_code: failed
+    )
+}
+
+rule QuintFailsOnToolError {
+    when: OperatorQuintLaunchFails(operator, project, cache, eval_cache, quint_home)
+    requires: cache.usable and eval_cache.usable and quint_home.evaluator_installed
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: tool_error,
+        exit_code: failed
+    )
+
+    @guidance
+        -- When Quint cannot be launched or times out, writes a clear error to
+        -- stderr and exits 1.
 }
 
 rule DoctorReportsSupportedHost {
@@ -562,11 +952,11 @@ rule DoctorReportsSupportedHost {
         -- (`lstat` regular-file check plus `O_NOFOLLOW | O_NONBLOCK` and
         -- `fstat`) so FIFOs or symlinks are reported as `corrupt` without
         -- blocking. Reports platform, virtualization availability via the
-        -- probe seam, each pinned tool's installation and pin-match status
-        -- (`missing`, `valid`, or `corrupt`), and whether `check`, `verify`,
-        -- and `studio` can run on this host. Writes human-readable text by
-        -- default or structured JSON when `--json` is passed, writes nothing
-        -- to stderr, and exits 0.
+        -- probe seam, each pinned tool's installation, pin-match status
+        -- (`missing`, `valid`, or `corrupt`), and diagnostic `reason` when
+        -- corrupt, and whether `check`, `verify`, and `studio` can run on this
+        -- host. Writes human-readable text by default or structured JSON when
+        -- `--json` is passed, writes nothing to stderr, and exits 0.
 }
 
 rule DoctorReportsSupportedHostCacheError {
@@ -672,9 +1062,25 @@ invariant CheckOutcomeMatchesExitCode {
         or (c.outcome != passed and c.exit_code = failed)
 }
 
+invariant QuintOutcomeMatchesExitCode {
+    for q in QuintInvocations:
+        (q.outcome = completed_ok and q.exit_code = ok)
+        or (q.outcome != completed_ok and q.exit_code = failed)
+}
+
 invariant UsableCacheRequiresValidChecksum {
     for c in CachedQuints:
         c.usable implies (c.outside_project and c.present and c.checksum_valid)
+}
+
+invariant UsableEvaluatorRequiresValidChecksumAndArchive {
+    for e in CachedEvaluators:
+        e.usable implies (e.outside_project and e.present and e.checksum_valid and e.archive_valid)
+}
+
+invariant InstalledQuintHomeRequiresOutsideProject {
+    for qh in ProjectQuintHomes:
+        qh.evaluator_installed implies qh.outside_project
 }
 
 invariant SupportedInstallRoutes {
@@ -724,12 +1130,22 @@ surface CliCommands {
         OperatorRequestsVersionFlag(operator)
         OperatorRequestsVersionCommand(operator)
         OperatorRunsInit(operator, project)
-        OperatorRunsCheck(operator, project, platform, cache)
+        OperatorRunsCheck(operator, project, platform, cache, eval_cache, quint_home)
         OperatorRunsCheckUnsupportedPlatform(operator, project)
+        OperatorRunsQuint(operator, project, platform, cache, eval_cache, quint_home, child_succeeded)
+        OperatorRunsQuintUnsupportedPlatform(operator, project)
         EvictCorruptCachedQuint(cache)
         DownloadPinnedQuint(cache, downloaded_sha256)
+        EvictCorruptCachedEvaluator(eval_cache)
+        DownloadPinnedEvaluator(eval_cache, downloaded_sha256, archive_safe)
+        InstallEvaluatorIntoQuintHome(eval_cache, quint_home)
         OperatorCheckDownloadFails(operator, project, cache)
         OperatorCheckChecksumFails(operator, project, cache)
+        OperatorCheckArchiveFails(operator, project, eval_cache)
+        OperatorQuintDownloadFails(operator, project, cache)
+        OperatorQuintChecksumFails(operator, project, cache)
+        OperatorQuintArchiveFails(operator, project, eval_cache)
+        OperatorQuintLaunchFails(operator, project, cache, eval_cache, quint_home)
         OperatorRunsDoctor(operator, host, platform, cache, output_format)
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
@@ -758,22 +1174,40 @@ surface CliCommands {
         -- path, creates files exclusively without truncating concurrent files,
         -- rolls back only its own files on partial failure, never overwrites
         -- an existing `smolquint.toml` or starter spec, and creates a starter
-        -- spec that passes `quint typecheck`.
+        -- spec that passes `quint typecheck` and a starter spec test.
 
     @guarantee PinnedCacheIsolation
-        -- `smolquint check` refuses cache directories resolving inside the
-        -- project root, uses only the single release-shipped Quint pin set
-        -- (macOS arm64 and Linux x86_64), verifies downloads by SHA-256 before
-        -- use without leaving a usable file on mismatch, recovers corrupt or
-        -- non-regular cached entries by removing and re-downloading, reuses
-        -- valid cached (or concurrently published) entries, and stores
-        -- downloads only in the per-user cache.
+        -- `smolquint check` and `smolquint quint` refuse cache directories
+        -- resolving inside the project root, use only the single
+        -- release-shipped Quint and Rust evaluator pin set (macOS arm64 and
+        -- Linux x86_64), verify downloads by SHA-256 and safe archive
+        -- extraction before use without leaving a usable file on mismatch or
+        -- invalid archive, recover corrupt or non-regular cached entries by
+        -- removing and re-downloading, reuse valid cached (or concurrently
+        -- published) entries, and store downloads and project `QUINT_HOME`
+        -- only in the per-user cache.
 
-    @guarantee CheckReportsEverySpec
+    @guarantee EvaluatorPreinstalledInQuintHome
+        -- Before every managed or passthrough Quint invocation, the pinned
+        -- Rust evaluator is installed into the project's isolated `QUINT_HOME`
+        -- and Quint runs with a cleared child environment (`PATH`, `HOME`,
+        -- `TMPDIR`, `QUINT_HOME`), so no user-level Quint state leaks in and
+        -- Quint never downloads the evaluator at run time.
+
+    @guarantee QuintPassthroughUnchanged
+        -- `smolquint quint ...` passes its arguments, stdin/stdout/stderr
+        -- (byte for byte via inherited stdio in the process seam), and exit
+        -- code through unchanged while keeping session and process-group
+        -- lifecycle cleanup.
+
+    @guarantee CheckReportsEverySpecAndTest
         -- `smolquint check` fails when no specs are configured or any
-        -- configured spec is missing, and otherwise runs every configured spec
-        -- and reports each typecheck failure or per-spec tool error (launch
-        -- error, timeout, or signal termination) against its spec.
+        -- configured spec or test spec is missing; otherwise it typechecks
+        -- every configured spec (reporting each failure or tool error against
+        -- its spec) and, once all specs typecheck, runs every configured
+        -- `[[tests]]` target via exit code plus `--out <file.json>`, naming
+        -- every failing test and reporting every target error without stopping
+        -- early.
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,
@@ -848,6 +1282,27 @@ surface SpecTypecheckOutput {
         result.outcome
 }
 
+surface SpecTestOutput {
+    facing operator: Operator
+    context result: SpecTestResult where invocation.operator = operator
+
+    exposes:
+        result.invocation
+        result.target
+        result.outcome
+        result.failed_test_names
+}
+
+surface QuintOutput {
+    facing operator: Operator
+    context invocation: QuintInvocation where operator = operator
+
+    exposes:
+        invocation.project
+        invocation.outcome
+        invocation.exit_code
+}
+
 surface CacheStatus {
     facing operator: Operator
     context cache: CachedQuint
@@ -859,6 +1314,31 @@ surface CacheStatus {
         cache.usable
         cache.checksum_valid
         cache.download_count
+}
+
+surface EvaluatorCacheStatus {
+    facing operator: Operator
+    context eval_cache: CachedEvaluator
+
+    exposes:
+        eval_cache.pin
+        eval_cache.outside_project
+        eval_cache.present
+        eval_cache.usable
+        eval_cache.checksum_valid
+        eval_cache.archive_valid
+        eval_cache.download_count
+}
+
+surface ProjectQuintHomeStatus {
+    facing operator: Operator
+    context quint_home: ProjectQuintHome
+
+    exposes:
+        quint_home.project
+        quint_home.outside_project
+        quint_home.evaluator_pin
+        quint_home.evaluator_installed
 }
 
 surface DoctorOutput {
