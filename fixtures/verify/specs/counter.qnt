@@ -22,6 +22,7 @@ module counter {
     }
   }
 
+  val non_negative = count >= 0
   val bounded_ok = count >= 0 and count <= 3
   val too_small = count < 2
   val canary_reaches_one = count < 1

@@ -30,3 +30,8 @@ trim_trailing_whitespace = false
 
 [*.{py,pyi}]
 indent_size = 4
+
+# Unified diff patches carry a leading diff-marker column (+/-/space).
+[*.patch]
+indent_size = unset
+trim_trailing_whitespace = false

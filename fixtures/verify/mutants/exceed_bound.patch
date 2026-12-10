@@ -1,0 +1,11 @@
+# property: bounded_ok
+--- a/specs/counter.qnt
++++ b/specs/counter.qnt
+@@ -17,6 +17,6 @@
+   action step = {
+     if (count < 3) {
+-      count' = count + 1
++      count' = count + 2
+     } else {
+       count' = 3
+     }

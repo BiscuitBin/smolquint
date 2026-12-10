@@ -45,6 +45,7 @@ class VerifyCheckKind(StrEnum):
     INSTANCE = "instance"
     CANARY = "canary"
     WITNESS = "witness"
+    MUTANT = "mutant"
 
 
 class QuintVerifyStatus(StrEnum):
