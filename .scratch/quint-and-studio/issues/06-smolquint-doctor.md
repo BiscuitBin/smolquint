@@ -8,9 +8,9 @@
 
 **Status:** ready-for-agent
 
-- [ ] Reports the platform and whether virtualization is available
-- [ ] Reports each pinned tool, whether it is installed, and whether the installed copy matches the pin
-- [ ] Reports which features can run here: check, verify and Studio
-- [ ] Has a machine-readable output as well as the human one
-- [ ] Exposes the capability check so Studio commands can reuse it to refuse with a clear message
-- [ ] Tests cover macOS arm64 with and without virtualization, and Linux, through fakes
+- [x] Reports the platform and whether virtualization is available
+- [x] Reports each pinned tool, whether it is installed, and whether the installed copy matches the pin
+- [x] Reports which features can run here: check, verify and Studio
+- [x] Has a machine-readable output as well as the human one
+- [x] Exposes the capability check so Studio commands can reuse it to refuse with a clear message
+- [x] Tests cover macOS arm64 with and without virtualization, and Linux, through fakes

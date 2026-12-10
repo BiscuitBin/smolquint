@@ -24,20 +24,60 @@ _SYSTEM_MACHINE_TO_PLATFORM: Mapping[tuple[str, str], Platform] = MappingProxyTy
     }
 )
 
+_PLATFORM_TO_SYSTEM_MACHINE: Mapping[Platform, tuple[str, str]] = MappingProxyType(
+    {
+        Platform.LINUX_X86_64: ("Linux", "x86_64"),
+        Platform.DARWIN_ARM64: ("Darwin", "arm64"),
+    }
+)
 
-def detect_platform(*, system: str | None = None, machine: str | None = None) -> Platform:
-    """Detect the host platform or raise UnsupportedPlatformError if unsupported."""
+
+@dataclass(frozen=True)
+class HostPlatform:
+    """Detected host OS, CPU architecture, and supported Platform if shipped."""
+
+    system: str
+    machine: str
+    platform: Platform | None
+
+    @property
+    def supported(self) -> bool:
+        """Return True when the host matches a supported shipped platform."""
+        return self.platform is not None
+
+    @property
+    def label(self) -> str:
+        """Return the canonical platform id if supported, otherwise `<system>/<machine>`."""
+        if self.platform is not None:
+            return self.platform.value
+        return f"{self.system}/{self.machine}"
+
+    @classmethod
+    def from_platform(cls, target_platform: Platform) -> "HostPlatform":
+        """Build a HostPlatform corresponding to a known supported Platform."""
+        system, machine = _PLATFORM_TO_SYSTEM_MACHINE[target_platform]
+        return cls(system=system, machine=machine, platform=target_platform)
+
+
+def detect_host_platform(*, system: str | None = None, machine: str | None = None) -> HostPlatform:
+    """Detect host OS/architecture and resolve its supported Platform if available."""
     resolved_system = _platform.system() if system is None else system
     resolved_machine = _platform.machine() if machine is None else machine
     detected = _SYSTEM_MACHINE_TO_PLATFORM.get((resolved_system, resolved_machine))
-    if detected is None:
+    return HostPlatform(system=resolved_system, machine=resolved_machine, platform=detected)
+
+
+def detect_platform(*, system: str | None = None, machine: str | None = None) -> Platform:
+    """Detect the host platform or raise UnsupportedPlatformError if unsupported."""
+    host = detect_host_platform(system=system, machine=machine)
+    if host.platform is None:
         supported = ", ".join(p.value for p in Platform)
         msg = (
-            f"Unsupported platform: {resolved_system}/{resolved_machine}. "
+            f"Unsupported platform: {host.system}/{host.machine}. "
             f"Supported platforms: {supported}."
         )
         raise UnsupportedPlatformError(msg)
-    return detected
+    return host.platform
 
 
 @dataclass(frozen=True)
@@ -70,6 +110,10 @@ class PinSet:
     def quint_for(self, target_platform: Platform) -> ArtifactPin:
         """Return the pinned Quint binary descriptor for `target_platform`."""
         return self.quint[target_platform]
+
+    def tools_for(self, target_platform: Platform) -> tuple[ArtifactPin, ...]:
+        """Return all pinned tool artifacts shipped for `target_platform`."""
+        return (self.quint_for(target_platform),)
 
 
 QUINT_VERSION = "0.35.0"
