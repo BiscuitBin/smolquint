@@ -1953,17 +1953,24 @@ surface CliCommands {
         -- `smolquint.toml` (each referencing a declared `instance` and a
         -- contained relative `patch` path), requires each patch header to name
         -- exactly one valid Quint property belonging to the referenced
-        -- instance's `invariants`, copies project specs to a temporary
-        -- directory outside the project root, applies each patch through the
-        -- patch seam without modifying the project's own files, runs
-        -- `quint verify` against the patched copy with ONLY the named property
-        -- passed as `--invariant`, removes the temporary copy even on failure
-        -- or `SIGTERM`, passes a mutant (`outcome = held`) only on a verified
-        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
-        -- non-empty trace), fails verify (`outcome = violated`, exit 1) on
-        -- surviving or deadlocking mutants, and reports missing patches,
-        -- missing/invalid headers, non-applying patches, missing traces, and
-        -- tool errors clearly (`tool_error`, exit 3).
+        -- instance's `invariants`, snapshots only the canonical project-relative
+        -- allowlist derived from configured specs and their transitive Quint
+        -- imports into a temporary directory outside the project root (checking
+        -- destination containment before any write and preserving canonical
+        -- entry paths so relative imports resolve identically to baseline
+        -- `verify`), applies each patch through the patch seam with full diff
+        -- body, bounded hunk-number, dual-range, EOF-newline, and allowlist
+        -- validation without modifying the project's own files, runs
+        -- `quint verify` against the patched canonical entry spec with ONLY the
+        -- named property passed as `--invariant`, defers cancellation across
+        -- temp-directory allocation/registration and cleanup (reporting
+        -- persistent cleanup failures as `tool_error` exit 3), passes a mutant
+        -- (`outcome = held`) only on a verified violation (exit 1,
+        -- `status = "violation"`, `"found a counterexample"`, non-empty trace),
+        -- fails verify (`outcome = violated`, exit 1) on surviving or
+        -- deadlocking mutants, and reports missing patches, missing/invalid
+        -- headers, non-applying or malformed patches, missing traces, and tool
+        -- errors clearly (`tool_error`, exit 3).
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,

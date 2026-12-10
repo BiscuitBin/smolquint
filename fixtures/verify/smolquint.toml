@@ -8,7 +8,7 @@ main = "counter"
 init = "init"
 step = "step"
 max_steps = 5
-invariants = ["bounded_ok"]
+invariants = ["non_negative", "bounded_ok"]
 
 [[verify.instances]]
 name = "counter_violated"

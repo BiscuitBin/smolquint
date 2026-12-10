@@ -572,8 +572,8 @@ def _check_verify_mutants(
     cache_dir: Path,
     offline_env: dict[str, str],
 ) -> None:
-    """Exercise live `smolquint verify` on a caught mutant (exit 0) and surviving mutant (1)."""
-    # 1. Caught mutant: `exceed_bound.patch` breaks `bounded_ok`, exiting 0 without touching specs.
+    """Exercise live `smolquint verify` on a caught mutant (0) and wrong-property survivor (1)."""
+    # 1. Caught mutant: `exceed_bound.patch` breaks `bounded_ok` (while `non_negative` holds).
     caught_copy = work_root / "fixture-verify-mutant-caught"
     shutil.copytree(VERIFY_FIXTURE_DIR, caught_copy)
     spec_path = caught_copy / "specs" / "counter.qnt"
@@ -585,7 +585,7 @@ def _check_verify_mutants(
         'name = "counter_holds"\n'
         'spec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
-        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'max_steps = 5\ninvariants = ["non_negative", "bounded_ok"]\n'
         "[[verify.mutants]]\n"
         'name = "exceed_bound"\n'
         'instance = "counter_holds"\n'
@@ -612,7 +612,8 @@ def _check_verify_mutants(
         "live: caught mutant (exceed_bound) verified HELD (exit 0), specs untouched\n"
     )
 
-    # 2. Surviving mutant: `surviving_tighter_cap.patch` keeps `bounded_ok` holding -> exit 1.
+    # 2. Surviving wrong-property mutant: same mutation violates `bounded_ok`, but header names
+    # `non_negative` (which still holds), so verify must fail with exit 1 as surviving.
     surv_copy = work_root / "fixture-verify-mutant-surviving"
     shutil.copytree(VERIFY_FIXTURE_DIR, surv_copy)
     surv_spec_path = surv_copy / "specs" / "counter.qnt"
@@ -623,19 +624,19 @@ def _check_verify_mutants(
         'name = "counter_holds"\n'
         'spec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
-        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'max_steps = 5\ninvariants = ["non_negative", "bounded_ok"]\n'
         "[[verify.mutants]]\n"
-        'name = "surviving_tighter_cap"\n'
+        'name = "surviving_wrong_property"\n'
         'instance = "counter_holds"\n'
-        'patch = "mutants/surviving_tighter_cap.patch"\n',
+        'patch = "mutants/surviving_wrong_property.patch"\n',
         encoding="utf-8",
     )
     surv_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=surv_copy, env=offline_env)
     if (
         surv_proc.returncode != VERIFY_EXIT_VIOLATION
         or "HELD instance:counter_holds" not in surv_proc.stdout
-        or "VIOLATED mutant:counter_holds:surviving_tighter_cap" not in surv_proc.stderr
-        or "mutant survived" not in surv_proc.stderr
+        or "VIOLATED mutant:counter_holds:surviving_wrong_property" not in surv_proc.stderr
+        or "mutant survived: property 'non_negative' was not violated" not in surv_proc.stderr
     ):
         msg = (
             f"surviving-mutant verify expected exit {VERIFY_EXIT_VIOLATION}, "
@@ -648,7 +649,8 @@ def _check_verify_mutants(
         raise _LiveSmokeError(msg)
     _assert_no_leftover_server(cache_dir)
     sys.stdout.write(
-        "live: surviving mutant (surviving_tighter_cap) failed verify VIOLATED (exit 1)\n"
+        "live: surviving wrong-property mutant (surviving_wrong_property) failed verify "
+        "VIOLATED (exit 1)\n"
     )
 
 

@@ -1083,8 +1083,27 @@ def test_verify_mutant_refuses_tmpdir_inside_project_root(
 def test_verify_mutant_copies_sibling_qnt_files_and_skips_git_and_escaping_symlinks(
     tmp_path: Path,
 ) -> None:
-    """Temp spec copy includes imported sibling `.qnt` files while skipping `.git` and escapes."""
-    project = _make_mutant_project(tmp_path)
+    """Temp spec copy includes imported `.qnt` files while skipping unconfigured/escaping files."""
+    project = _make_mutant_project(
+        tmp_path,
+        patch_text=(
+            "# property: bounded_ok\n"
+            "--- a/specs/counter.qnt\n"
+            "+++ b/specs/counter.qnt\n"
+            "@@ -9,6 +9,6 @@\n"
+            "   action step = {\n"
+            "     if (count < 3) {\n"
+            "-      count' = count + 1\n"
+            "+      count' = count + 2\n"
+            "     } else {\n"
+            "       count' = 3\n"
+            "     }\n"
+        ),
+    )
+    (project / "specs" / "counter.qnt").write_text(
+        'import helper.* from "./helper"\n' + COUNTER_SPEC,
+        encoding="utf-8",
+    )
     (project / "specs" / "helper.qnt").write_text("module helper {}\n", encoding="utf-8")
     (project / ".git").mkdir()
     (project / ".git" / "ignored.qnt").write_text("ignored\n", encoding="utf-8")
@@ -1284,14 +1303,18 @@ def test_mutant_live_fixtures_and_decision_0022_contract(tmp_path: Path) -> None
     mutants_dir = verify_fixture / "mutants"
 
     caught_patch = mutants_dir / "exceed_bound.patch"
-    surviving_patch = mutants_dir / "surviving_tighter_cap.patch"
+    surviving_patch = mutants_dir / "surviving_wrong_property.patch"
     assert caught_patch.is_file()
     assert surviving_patch.is_file()
 
-    for patch_file in (caught_patch, surviving_patch):
+    expected_props = {
+        caught_patch: "bounded_ok",
+        surviving_patch: "non_negative",
+    }
+    for patch_file, expected_prop in expected_props.items():
         text = patch_file.read_text(encoding="utf-8")
         prop = parse_mutant_header(text, patch_path=patch_file.relative_to(verify_fixture))
-        assert prop == "bounded_ok"
+        assert prop == expected_prop
 
         copy_dir = tmp_path / patch_file.stem
         (copy_dir / "specs").mkdir(parents=True)
@@ -1309,3 +1332,582 @@ def test_mutant_live_fixtures_and_decision_0022_contract(tmp_path: Path) -> None
     adr = "0022-mutant-checks-and-patch-seam.md"
     assert (decisions_dir / adr).is_file()
     assert adr in (decisions_dir / "README.md").read_text(encoding="utf-8")
+
+
+# ------------------------------------------- coordinator review regressions ---
+
+
+def test_finding_1_symlinked_dir_with_dotdot_stays_canonical_inside_temp_copy(
+    tmp_path: Path,
+) -> None:
+    """In-project symlink + `..` copies to canonical path inside temp root without escaping."""
+    project = tmp_path / "project"
+    real_dir = project / "d1" / "d2" / "d3"
+    real_dir.mkdir(parents=True)
+    (real_dir / "counter.qnt").write_text(COUNTER_SPEC, encoding="utf-8")
+    (project / "shortcut").symlink_to(Path("d1/d2/d3"))
+    (project / "mutants").mkdir()
+    patch_text = (
+        "# property: bounded_ok\n"
+        "--- a/d1/d2/d3/counter.qnt\n"
+        "+++ b/d1/d2/d3/counter.qnt\n"
+        "@@ -8,6 +8,6 @@\n"
+        "   action step = {\n"
+        "     if (count < 3) {\n"
+        "-      count' = count + 1\n"
+        "+      count' = count + 2\n"
+        "     } else {\n"
+        "       count' = 3\n"
+        "     }\n"
+    )
+    (project / "mutants" / "m.patch").write_text(patch_text, encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["shortcut/../../d2/d3/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_holds"\n'
+        'spec = "shortcut/../../d2/d3/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        "[[verify.mutants]]\n"
+        'name = "m"\ninstance = "counter_holds"\npatch = "mutants/m.patch"\n',
+        encoding="utf-8",
+    )
+
+    seen_specs: list[Path] = []
+
+    def quint_handler(request: ProcessRequest) -> ProcessResult:
+        spec_path = Path(request.argv[-1])
+        seen_specs.append(spec_path)
+        assert spec_path.as_posix().endswith("/d1/d2/d3/counter.qnt")
+        assert "count' = count + 2" in spec_path.read_text(encoding="utf-8")
+        _write_json_out(
+            request,
+            {
+                "stage": "verifying",
+                "status": "violation",
+                "message": "found a counterexample",
+                "trace": NON_EMPTY_TRACE,
+            },
+        )
+        return ProcessResult(returncode=1, stdout="", stderr="")
+
+    cfg = load_config(project)
+    res = verify_mutant(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instance=cfg.verify.instances[0],
+        mutant=cfg.verify.mutants[0],
+        runner=_VerifyFakeRunner(quint_handler),
+        port_allocator=FakePortAllocator(start=43_600),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert res.outcome is VerifyOutcome.HELD
+    assert len(seen_specs) == 1
+    copy_root = seen_specs[0].parents[3]
+    assert not copy_root.exists()
+    assert not (copy_root.parent / "d2").exists()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_finding_2_signal_during_tempdir_allocation_still_removes_temp_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sig: signal.Signals,
+) -> None:
+    """SIGTERM/SIGHUP arriving during TemporaryDirectory creation still cleans up the copy."""
+    import tempfile as _tempfile  # noqa: PLC0415  Wrap TemporaryDirectory to inject signal.
+
+    project = _make_mutant_project(tmp_path)
+    cfg = load_config(project)
+    real_tempdir = _tempfile.TemporaryDirectory
+    created_paths: list[Path] = []
+
+    def signaling_tempdir(
+        suffix: str | None = None,
+        prefix: str | None = None,
+        dir: str | Path | None = None,  # noqa: A002  Matches tempfile.TemporaryDirectory signature.
+    ) -> _tempfile.TemporaryDirectory[str]:
+        td = real_tempdir(suffix=suffix, prefix=prefix, dir=dir)
+        created_paths.append(Path(td.name))
+        os.kill(os.getpid(), sig)
+        return td
+
+    monkeypatch.setattr(_tempfile, "TemporaryDirectory", signaling_tempdir)
+
+    with pytest.raises(CancellationError), cancellation_scope():
+        verify_mutant(
+            toolchain=_make_toolchain(tmp_path),
+            project_root=cfg.root,
+            instance=cfg.verify.instances[0],
+            mutant=cfg.verify.mutants[0],
+            runner=_VerifyFakeRunner(),
+            port_allocator=FakePortAllocator(start=43_650),
+            patch_applier=UnifiedDiffPatchApplier(),
+            configured_specs=cfg.specs,
+        )
+
+    assert len(created_paths) == 1
+    assert not created_paths[0].exists()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_finding_2_signal_during_verification_removes_temp_copy(
+    tmp_path: Path,
+    sig: signal.Signals,
+) -> None:
+    """Both SIGTERM and SIGHUP during mutant verification remove the temporary spec copy."""
+    project = _make_mutant_project(tmp_path)
+    cfg = load_config(project)
+    captured_roots: list[Path] = []
+
+    def signal_during_quint(request: ProcessRequest) -> ProcessResult:
+        captured_roots.append(Path(request.argv[-1]).parent.parent)
+        os.kill(os.getpid(), sig)
+        return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
+
+    with pytest.raises(CancellationError), cancellation_scope():
+        verify_mutant(
+            toolchain=_make_toolchain(tmp_path),
+            project_root=cfg.root,
+            instance=cfg.verify.instances[0],
+            mutant=cfg.verify.mutants[0],
+            runner=_VerifyFakeRunner(signal_during_quint),
+            port_allocator=FakePortAllocator(start=43_680),
+            patch_applier=UnifiedDiffPatchApplier(),
+            configured_specs=cfg.specs,
+        )
+
+    assert len(captured_roots) == 1
+    assert not captured_roots[0].exists()
+
+
+def test_finding_2_persistent_cleanup_oserror_fails_with_tool_error_exit_3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If temp-copy removal fails and leaves the copy behind, verify fails with exit 3."""
+    import tempfile as _tempfile  # noqa: PLC0415  Wrap TemporaryDirectory.cleanup.
+
+    project = _make_mutant_project(tmp_path)
+    real_tempdir = _tempfile.TemporaryDirectory
+    leaked_inners: list[_tempfile.TemporaryDirectory[str]] = []
+
+    class _FailingCleanupTempDir:
+        def __init__(
+            self,
+            suffix: str | None = None,
+            prefix: str | None = None,
+            dir: str | Path | None = None,  # noqa: A002  Matches TemporaryDirectory signature.
+        ) -> None:
+            self._inner = real_tempdir(suffix=suffix, prefix=prefix, dir=dir)
+            self.name = self._inner.name
+            self._fail = prefix == "smolquint-mutant-"
+            if self._fail:
+                leaked_inners.append(self._inner)
+
+        def cleanup(self) -> None:
+            if self._fail:
+                msg = "device or resource busy"
+                raise OSError(msg)
+            self._inner.cleanup()
+
+    monkeypatch.setattr(_tempfile, "TemporaryDirectory", _FailingCleanupTempDir)
+
+    def caught_handler(request: ProcessRequest) -> ProcessResult:
+        spec_path = Path(request.argv[-1])
+        if spec_path.resolve().is_relative_to(project.resolve()):
+            _write_json_out(request, {"stage": "verifying", "status": "ok"})
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        _write_json_out(
+            request,
+            {
+                "stage": "verifying",
+                "status": "violation",
+                "message": "found a counterexample",
+                "trace": NON_EMPTY_TRACE,
+            },
+        )
+        return ProcessResult(returncode=1, stdout="", stderr="")
+
+    runtime = _make_runtime(tmp_path, process_runner=_VerifyFakeRunner(caught_handler))
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+    monkeypatch.chdir(project)
+
+    try:
+        cli_res = _cli_runner().invoke(cli_module.app, ["verify"])
+        assert cli_res.exit_code == VERIFY_EXIT_TOOL_ERROR
+        assert "TOOL_ERROR mutant:counter_holds:exceed_bound" in cli_res.stderr
+        assert "Failed to remove temporary mutant directory" in cli_res.stderr
+    finally:
+        for inner in leaked_inners:
+            inner.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("source_text", "patch_text", "match"),
+    [
+        # Surplus hunk lines after declared counts
+        (
+            "a\nb\nc\n",
+            ("# property: p\n--- a/s.qnt\n+++ b/s.qnt\n@@ -1,1 +1,1 @@\n-a\n+x\n+surplus_line\n"),
+            "Unexpected|surplus",
+        ),
+        (
+            "a\nb\nc\n",
+            ("# property: p\n--- a/s.qnt\n+++ b/s.qnt\n@@ -1,1 +1,1 @@\n-a\n+x\n b\n"),
+            "Unexpected|surplus",
+        ),
+        # Garbage trailing line after hunk
+        (
+            "a\nb\n",
+            "# property: p\n--- a/s.qnt\n+++ b/s.qnt\n@@ -1,1 +1,1 @@\n-a\n+x\ngarbage\n",
+            "Unexpected|surplus",
+        ),
+        # Mismatched new-side start line
+        (
+            "a\nb\nc\n",
+            "# property: p\n--- a/s.qnt\n+++ b/s.qnt\n@@ -1,1 +9,1 @@\n-a\n+x\n",
+            "new-side range",
+        ),
+        # Second hunk has wrong new-side start line (fails to account for +1 delta)
+        (
+            "a\nb\nc\n",
+            (
+                "# property: p\n--- a/s.qnt\n+++ b/s.qnt\n"
+                "@@ -1,1 +1,2 @@\n-a\n+a1\n+a2\n"
+                "@@ -3,1 +3,1 @@\n-c\n+c2\n"
+            ),
+            "new-side range",
+        ),
+        # Overlapping / out-of-order hunks
+        (
+            "a\nb\nc\n",
+            (
+                "# property: p\n--- a/s.qnt\n+++ b/s.qnt\n"
+                "@@ -2,1 +2,1 @@\n-b\n+B\n"
+                "@@ -1,1 +1,1 @@\n-a\n+A\n"
+            ),
+            "out of order|overlap",
+        ),
+        # Old-side no-newline marker disagrees with source that DOES end with newline
+        (
+            "a\nb\n",
+            (
+                "# property: p\n--- a/s.qnt\n+++ b/s.qnt\n"
+                "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+B\n"
+            ),
+            "trailing newline",
+        ),
+        # Missing old-side no-newline marker disagrees with source that has NO trailing newline
+        (
+            "a\nb",
+            "# property: p\n--- a/s.qnt\n+++ b/s.qnt\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n",
+            "trailing newline",
+        ),
+        # No-newline marker on non-EOF hunk
+        (
+            "a\nb\nc\n",
+            (
+                "# property: p\n--- a/s.qnt\n+++ b/s.qnt\n"
+                "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+A\n"
+            ),
+            "not at EOF",
+        ),
+    ],
+)
+def test_finding_3_strict_diff_body_ranges_and_eof_newline_validation(
+    tmp_path: Path,
+    source_text: str,
+    patch_text: str,
+    match: str,
+) -> None:
+    """Surplus lines, bad new-side ranges, and EOF newline mismatches raise PatchApplyError."""
+    target = tmp_path / "s.qnt"
+    target.write_text(source_text, encoding="utf-8")
+
+    with pytest.raises(PatchApplyError, match=match):
+        UnifiedDiffPatchApplier().apply(
+            patch_text=patch_text,
+            target_root=tmp_path,
+            patch_path=Path("mutants/bad.patch"),
+        )
+    assert target.read_text(encoding="utf-8") == source_text
+
+
+def test_finding_4_patch_targets_restricted_to_configured_specs_and_imports(
+    tmp_path: Path,
+) -> None:
+    """Only configured specs and their transitive imports are copied and patchable."""
+    project = tmp_path / "project"
+    (project / "specs").mkdir(parents=True)
+    (project / "mutants").mkdir()
+    (project / "specs" / "helper.qnt").write_text(
+        "module helper {\n  val step_inc = 1\n}\n", encoding="utf-8"
+    )
+    (project / "specs" / "counter.qnt").write_text(
+        'import helper.* from "./helper"\n' + COUNTER_SPEC,
+        encoding="utf-8",
+    )
+    (project / "specs" / "unrelated.qnt").write_text(
+        "module unrelated {\n  val x = 1\n}\n", encoding="utf-8"
+    )
+
+    # 1. Patch targeting an unconfigured file is rejected with TOOL_ERROR
+    bad_patch = (
+        "# property: bounded_ok\n"
+        "--- a/specs/unrelated.qnt\n"
+        "+++ b/specs/unrelated.qnt\n"
+        "@@ -1,3 +1,3 @@\n"
+        " module unrelated {\n"
+        "-  val x = 1\n"
+        "+  val x = 2\n"
+        " }\n"
+    )
+    (project / "mutants" / "hit_unrelated.patch").write_text(bad_patch, encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_holds"\nspec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        "[[verify.mutants]]\n"
+        'name = "hit_unrelated"\ninstance = "counter_holds"\n'
+        'patch = "mutants/hit_unrelated.patch"\n',
+        encoding="utf-8",
+    )
+
+    cfg = load_config(project)
+    res = verify_mutant(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instance=cfg.verify.instances[0],
+        mutant=cfg.verify.mutants[0],
+        runner=_VerifyFakeRunner(),
+        port_allocator=FakePortAllocator(),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert res.outcome is VerifyOutcome.TOOL_ERROR
+    assert res.detail is not None
+    assert "not an allowed" in res.detail
+
+    # 2. Direct applier enforces allowed_targets even when the regular file exists in target_root
+    with pytest.raises(PatchApplyError, match="not an allowed"):
+        UnifiedDiffPatchApplier().apply(
+            patch_text=bad_patch,
+            target_root=project,
+            patch_path=Path("mutants/hit_unrelated.patch"),
+            allowed_targets=frozenset({Path("specs/counter.qnt"), Path("specs/helper.qnt")}),
+        )
+
+    # 3. Patch targeting the imported helper IS allowed and unrelated.qnt is NOT copied
+    helper_patch = (
+        "# property: bounded_ok\n"
+        "--- a/specs/helper.qnt\n"
+        "+++ b/specs/helper.qnt\n"
+        "@@ -1,3 +1,3 @@\n"
+        " module helper {\n"
+        "-  val step_inc = 1\n"
+        "+  val step_inc = 2\n"
+        " }\n"
+    )
+    (project / "mutants" / "hit_helper.patch").write_text(helper_patch, encoding="utf-8")
+    copied_sets: list[set[str]] = []
+
+    def inspect_copy(request: ProcessRequest) -> ProcessResult:
+        copy_root = Path(request.argv[-1]).parent.parent
+        copied_sets.append(
+            {p.relative_to(copy_root).as_posix() for p in copy_root.rglob("*") if p.is_file()}
+        )
+        _write_json_out(
+            request,
+            {
+                "stage": "verifying",
+                "status": "violation",
+                "message": "found a counterexample",
+                "trace": NON_EMPTY_TRACE,
+            },
+        )
+        return ProcessResult(returncode=1, stdout="", stderr="")
+
+    helper_mutant = VerifyMutantConfig(
+        name="hit_helper",
+        instance="counter_holds",
+        patch=Path("mutants/hit_helper.patch"),
+        timeout_seconds=30.0,
+    )
+    ok_res = verify_mutant(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instance=cfg.verify.instances[0],
+        mutant=helper_mutant,
+        runner=_VerifyFakeRunner(inspect_copy),
+        port_allocator=FakePortAllocator(start=43_700),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert ok_res.outcome is VerifyOutcome.HELD
+    assert copied_sets == [{"specs/counter.qnt", "specs/helper.qnt"}]
+
+
+def test_finding_5_symlinked_entry_spec_preserves_canonical_path_for_relative_import(
+    tmp_path: Path,
+) -> None:
+    """Symlinked entry spec keeps its canonical path in the snapshot so `./helper` resolves."""
+    project = tmp_path / "project"
+    (project / "specs" / "real").mkdir(parents=True)
+    (project / "mutants").mkdir()
+    (project / "specs" / "real" / "helper.qnt").write_text(
+        "module helper {\n  val k = 1\n}\n",
+        encoding="utf-8",
+    )
+    entry_text = 'import helper.* from "./helper"\n' + COUNTER_SPEC
+    (project / "specs" / "real" / "entry.qnt").write_text(entry_text, encoding="utf-8")
+    (project / "specs" / "alias.qnt").symlink_to(Path("real/entry.qnt"))
+
+    patch_text = (
+        "# property: bounded_ok\n"
+        "--- a/specs/real/entry.qnt\n"
+        "+++ b/specs/real/entry.qnt\n"
+        "@@ -9,6 +9,6 @@\n"
+        "   action step = {\n"
+        "     if (count < 3) {\n"
+        "-      count' = count + 1\n"
+        "+      count' = count + 2\n"
+        "     } else {\n"
+        "       count' = 3\n"
+        "     }\n"
+    )
+    (project / "mutants" / "m.patch").write_text(patch_text, encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/alias.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_holds"\nspec = "specs/alias.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        "[[verify.mutants]]\n"
+        'name = "m"\ninstance = "counter_holds"\npatch = "mutants/m.patch"\n',
+        encoding="utf-8",
+    )
+
+    def check_canonical_layout(request: ProcessRequest) -> ProcessResult:
+        spec_path = Path(request.argv[-1])
+        assert spec_path.as_posix().endswith("/specs/real/entry.qnt")
+        # Relative import `./helper` exists right next to the canonical entry spec!
+        assert (spec_path.parent / "helper.qnt").is_file()
+        assert "count' = count + 2" in spec_path.read_text(encoding="utf-8")
+        _write_json_out(
+            request,
+            {
+                "stage": "verifying",
+                "status": "violation",
+                "message": "found a counterexample",
+                "trace": NON_EMPTY_TRACE,
+            },
+        )
+        return ProcessResult(returncode=1, stdout="", stderr="")
+
+    cfg = load_config(project)
+    res = verify_mutant(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instance=cfg.verify.instances[0],
+        mutant=cfg.verify.mutants[0],
+        runner=_VerifyFakeRunner(check_canonical_layout),
+        port_allocator=FakePortAllocator(start=43_720),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert res.outcome is VerifyOutcome.HELD
+    assert res.spec == Path("specs/alias.qnt")
+
+
+@pytest.mark.parametrize("huge_digits", ["9" * 5000, "999999999999"])
+def test_finding_6_oversized_hunk_header_number_returns_patch_error_exit_3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    huge_digits: str,
+) -> None:
+    """Oversized hunk header numbers raise PatchApplyError (never ValueError) and exit 3."""
+    bad_patch = (
+        "# property: bounded_ok\n"
+        "--- a/specs/counter.qnt\n"
+        "+++ b/specs/counter.qnt\n"
+        f"@@ -1,{huge_digits} +1,1 @@\n"
+        "-module counter {\n"
+        "+module counter {\n"
+    )
+    project = _make_mutant_project(tmp_path, patch_text=bad_patch)
+
+    with pytest.raises(PatchApplyError, match=r"exceed_bound\.patch"):
+        UnifiedDiffPatchApplier().apply(
+            patch_text=bad_patch,
+            target_root=project,
+            patch_path=Path("mutants/exceed_bound.patch"),
+        )
+
+    def ok_handler(request: ProcessRequest) -> ProcessResult:
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runtime = _make_runtime(tmp_path, process_runner=_VerifyFakeRunner(ok_handler))
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+    monkeypatch.chdir(project)
+
+    cli_res = _cli_runner().invoke(cli_module.app, ["verify"])
+    assert cli_res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "TOOL_ERROR mutant:counter_holds:exceed_bound" in cli_res.stderr
+    assert "exceed_bound.patch" in cli_res.stderr
+
+
+def test_finding_7_wrong_property_mutant_violates_other_invariant_but_fails_verify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mutant breaking `bounded_ok` while header names `non_negative` fails verify as surviving."""
+    wrong_prop_patch = EXCEED_BOUND_PATCH.replace(
+        "# property: bounded_ok",
+        "# property: non_negative",
+    )
+    project = _make_mutant_project(
+        tmp_path,
+        patch_text=wrong_prop_patch,
+        invariants='["non_negative", "bounded_ok"]',
+    )
+
+    def spec_aware_quint_handler(request: ProcessRequest) -> ProcessResult:
+        spec_text = Path(request.argv[-1]).read_text(encoding="utf-8")
+        checked_invs = set(_extract_flag(request.argv, "--invariant=").split(","))
+        mutated_exceeds_bound = "count' = count + 2" in spec_text
+        # `bounded_ok` is violated on the mutated spec, whereas `non_negative` still holds!
+        if mutated_exceeds_bound and "bounded_ok" in checked_invs:
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runner = _VerifyFakeRunner(spec_aware_quint_handler)
+    runtime = _make_runtime(tmp_path, process_runner=runner)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+    monkeypatch.chdir(project)
+
+    cli_res = _cli_runner().invoke(cli_module.app, ["verify"])
+    assert cli_res.exit_code == VERIFY_EXIT_VIOLATION
+    assert "HELD instance:counter_holds" in cli_res.stdout
+    assert "VIOLATED mutant:counter_holds:exceed_bound" in cli_res.stderr
+    assert "mutant survived: property 'non_negative' was not violated" in cli_res.stderr
+    # Confirm instance checked both invariants while mutant checked ONLY `non_negative`.
+    invs_passed = [_extract_flag(call.argv, "--invariant=") for call in runner.quint_calls]
+    assert invs_passed == ["non_negative,bounded_ok", "non_negative"]

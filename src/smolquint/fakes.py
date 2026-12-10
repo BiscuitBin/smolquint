@@ -186,6 +186,7 @@ class PatchCall:
     patch_text: str
     target_root: Path
     patch_path: Path
+    allowed_targets: frozenset[Path] | None = None
 
 
 class FakePatchApplier:
@@ -202,10 +203,22 @@ class FakePatchApplier:
         self._error = error
         self.calls: list[PatchCall] = []
 
-    def apply(self, *, patch_text: str, target_root: Path, patch_path: Path) -> None:
+    def apply(
+        self,
+        *,
+        patch_text: str,
+        target_root: Path,
+        patch_path: Path,
+        allowed_targets: frozenset[Path] | None = None,
+    ) -> None:
         """Record the call and raise the configured error or invoke the optional handler."""
         self.calls.append(
-            PatchCall(patch_text=patch_text, target_root=target_root, patch_path=patch_path)
+            PatchCall(
+                patch_text=patch_text,
+                target_root=target_root,
+                patch_path=patch_path,
+                allowed_targets=allowed_targets,
+            )
         )
         if self._error is not None:
             raise self._error

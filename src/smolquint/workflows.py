@@ -254,6 +254,7 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
                 runner=runtime.process_runner,
                 port_allocator=runtime.port_allocator,
                 patch_applier=runtime.patch_applier,
+                configured_specs=config.specs,
             )
             for mutant in config.verify.mutants
         )
