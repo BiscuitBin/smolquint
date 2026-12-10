@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Tracer bullet: `smolquint init`, a pinned Quint install, and `smolquint check` that typechecks)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `smolquint quint …` passes its arguments, exit code and output through unchanged
 - [x] Quint runs with a clean environment and the project's `QUINT_HOME`, so no user-level Quint state leaks in
