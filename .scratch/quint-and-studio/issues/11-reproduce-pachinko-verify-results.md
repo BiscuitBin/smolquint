@@ -8,7 +8,7 @@
 
 **Status:** ready-for-agent
 
-- [ ] A `smolquint.toml` covers every instance, canary, witness and mutant in pachinko's verify run
-- [ ] Each result matches `verify.txt`, or the difference is explained
-- [ ] The hand-back compares run time with pachinko's scripts
-- [ ] Each gap found is filed as a follow-up ticket
+- [x] A `smolquint.toml` covers every instance, canary, witness and mutant in pachinko's verify run
+- [x] Each result matches `verify.txt`, or the difference is explained
+- [x] The hand-back compares run time with pachinko's scripts
+- [x] Each gap found is filed as a follow-up ticket
