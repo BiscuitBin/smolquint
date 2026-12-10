@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Tracer bullet: `smolquint init`, a pinned Quint install, and `smolquint check` that typechecks)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] The pinned Java runtime and Apalache install into the user cache with verified checksums
 - [x] Each instance names its main module, init, step, max steps and the invariants to check
