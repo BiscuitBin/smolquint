@@ -6,7 +6,7 @@
 
 **Blocked by:** 07 (Verify one instance with Apalache)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Mutant patches are listed in `smolquint.toml` and each header names one property
 - [x] Each patch is applied to a temporary copy, and the copy is removed afterwards
