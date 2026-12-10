@@ -186,6 +186,7 @@ class _FakeLiveSmokeRunner:
     ) -> None:
         self.verify_overrides = verify_overrides or {}
         self.verify_configs: list[list[dict[str, object]]] = []
+        self.verify_mutant_names: list[str] = []
         self.built_wheel: Path | None = None
 
     @staticmethod
@@ -365,6 +366,31 @@ class _FakeLiveSmokeRunner:
             rc, out, err = self.verify_overrides[names[0]]
             return self._completed(cmd, returncode=rc, stdout=out, stderr=err)
 
+        mutant_names = tuple(str(item["name"]) for item in parsed["verify"].get("mutants", []))
+        self.verify_mutant_names.extend(mutant_names)
+        mutant_responses: dict[tuple[str, ...], tuple[int, str, str]] = {
+            ("exceed_bound",): (
+                0,
+                (
+                    "HELD instance:counter_holds\n"
+                    "HELD canary:counter_holds:canary_reaches_one\n"
+                    "HELD mutant:counter_holds:exceed_bound\n"
+                ),
+                "",
+            ),
+            ("surviving_wrong_property",): (
+                1,
+                ("HELD instance:counter_holds\nHELD canary:counter_holds:canary_reaches_one\n"),
+                (
+                    "VIOLATED mutant:counter_holds:surviving_wrong_property: "
+                    "mutant survived: property 'non_negative' was not violated\n"
+                ),
+            ),
+        }
+        if mutant_names:
+            rc, out, err = mutant_responses[mutant_names]
+            return self._completed(cmd, returncode=rc, stdout=out, stderr=err)
+
         responses: dict[tuple[str, ...], tuple[int, str, str]] = {
             ("counter_holds", "counter_violated"): (
                 1,
@@ -483,6 +509,9 @@ def test_live_smoke_main_runs_vacuous_canary_and_unreachable_witness_cases(
     assert "counter_bad_cw" in by_name
     assert by_name["counter_bad_cw"]["canary"] == "no_such_canary"
     assert by_name["counter_bad_cw"]["witnesses"] == ["no_such_witness"]
+
+    # Ticket 09's mutant smoke cases run through the same driver after the merge.
+    assert runner.verify_mutant_names == ["exceed_bound", "surviving_wrong_property"]
 
 
 @pytest.mark.parametrize(
