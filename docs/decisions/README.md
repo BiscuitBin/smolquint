@@ -49,3 +49,4 @@ Add the new record to the index below.
 | [0013](0013-per-user-tool-cache.md) | Per-user tool cache keyed by version and checksum |
 | [0014](0014-single-shipped-pin-set.md) | One shipped pin set per release |
 | [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes |
+| [0016](0016-quint-passthrough-evaluator-and-spec-tests.md) | Quint passthrough (`StdioMode.INHERIT`), pre-installed Rust evaluator in project `QUINT_HOME`, and `smolquint check` spec tests |
