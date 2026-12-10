@@ -1,0 +1,58 @@
+# Copyright 2026 Steven Cutting
+"""Domain exception hierarchy for smolquint."""
+
+from pathlib import Path
+
+
+class SmolquintError(Exception):
+    """Base error for user-facing configuration, installation, and execution failures."""
+
+
+class ConfigError(SmolquintError):
+    """Raised when `smolquint.toml` is missing, unreadable, or invalid."""
+
+
+class ConfigExistsError(ConfigError):
+    """Raised when `smolquint init` would overwrite an existing config or starter spec."""
+
+
+class MissingSpecsError(ConfigError):
+    """Raised when one or more specs declared in `smolquint.toml` do not exist on disk."""
+
+    def __init__(self, missing_specs: tuple[Path, ...]) -> None:
+        """Record the missing relative spec paths and format a clear error message."""
+        self.missing_specs = missing_specs
+        joined = ", ".join(spec.as_posix() for spec in missing_specs)
+        super().__init__(f"Configured spec(s) not found: {joined}")
+
+
+class UnsupportedPlatformError(SmolquintError):
+    """Raised when the host OS/architecture has no shipped tool pin."""
+
+
+class DownloadError(SmolquintError):
+    """Raised when downloading a pinned tool artifact fails."""
+
+
+class ChecksumMismatchError(SmolquintError):
+    """Raised when a downloaded or cached artifact's SHA-256 does not match its pin."""
+
+    def __init__(
+        self,
+        *,
+        artifact_name: str,
+        expected_sha256: str,
+        actual_sha256: str,
+    ) -> None:
+        """Record expected and observed digests and format a diagnostic message."""
+        self.artifact_name = artifact_name
+        self.expected_sha256 = expected_sha256
+        self.actual_sha256 = actual_sha256
+        super().__init__(
+            f"Checksum mismatch for {artifact_name}: "
+            f"expected {expected_sha256}, got {actual_sha256}"
+        )
+
+
+class ToolExecutionError(SmolquintError):
+    """Raised when a managed external tool process cannot be started."""

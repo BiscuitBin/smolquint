@@ -1,0 +1,160 @@
+# Copyright 2026 Steven Cutting
+"""Project configuration (`smolquint.toml`) initialization and validation (decision 0012)."""
+
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from smolquint.errors import ConfigError, ConfigExistsError
+
+CONFIG_FILENAME = "smolquint.toml"
+SCHEMA_VERSION = 1
+STARTER_SPEC_RELPATH = Path("specs/counter.qnt")
+
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs"})
+
+STARTER_CONFIG_TEMPLATE = (
+    f'schema_version = {SCHEMA_VERSION}\nspecs = ["{STARTER_SPEC_RELPATH.as_posix()}"]\n'
+)
+
+STARTER_SPEC_TEMPLATE = (
+    "module counter {\n"
+    "  var count: int\n"
+    "\n"
+    "  action init = {\n"
+    "    count' = 0\n"
+    "  }\n"
+    "\n"
+    "  action step = {\n"
+    "    count' = count + 1\n"
+    "  }\n"
+    "\n"
+    "  val non_negative = count >= 0\n"
+    "}\n"
+)
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    """Validated project configuration loaded from `smolquint.toml`."""
+
+    root: Path
+    config_path: Path
+    schema_version: int
+    specs: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class InitResult:
+    """Paths written by `smolquint init`."""
+
+    config_path: Path
+    spec_path: Path
+
+
+def _path_occupied(path: Path) -> bool:
+    """Return True if `path` exists or is a symlink (even a dangling one)."""
+    return path.exists() or path.is_symlink()
+
+
+def init_project(project_dir: Path) -> InitResult:
+    """Write `smolquint.toml` and a starter spec without overwriting existing files."""
+    if not project_dir.is_dir():
+        msg = f"Project directory does not exist: {project_dir}"
+        raise ConfigError(msg)
+
+    config_path = project_dir / CONFIG_FILENAME
+    if _path_occupied(config_path):
+        msg = f"{CONFIG_FILENAME} already exists at {config_path}; refusing to overwrite."
+        raise ConfigExistsError(msg)
+
+    spec_path = project_dir / STARTER_SPEC_RELPATH
+    if _path_occupied(spec_path):
+        msg = (
+            f"Starter spec {STARTER_SPEC_RELPATH.as_posix()} already exists at {spec_path}; "
+            "refusing to overwrite."
+        )
+        raise ConfigExistsError(msg)
+
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_path.write_text(STARTER_SPEC_TEMPLATE, encoding="utf-8")
+    config_path.write_text(STARTER_CONFIG_TEMPLATE, encoding="utf-8")
+    return InitResult(config_path=config_path, spec_path=spec_path)
+
+
+def _validate_schema_version(raw: object, config_path: Path) -> int:
+    """Validate optional `schema_version`, rejecting booleans and unsupported integers."""
+    if raw is None:
+        return SCHEMA_VERSION
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw != SCHEMA_VERSION:
+        msg = (
+            f"Unsupported schema_version {raw!r} in {config_path}: "
+            f"expected integer {SCHEMA_VERSION}."
+        )
+        raise ConfigError(msg)
+    return raw
+
+
+def _validate_specs(raw: object, *, project_root: Path, config_path: Path) -> tuple[Path, ...]:
+    """Validate the configured `specs` list and ensure paths stay inside the project root."""
+    if raw is None:
+        msg = f"No specs configured in {config_path}: add a non-empty `specs = [...]` list."
+        raise ConfigError(msg)
+    if not isinstance(raw, list):
+        msg = f"`specs` in {config_path} must be a list of relative file paths."
+        raise ConfigError(msg)
+    if not raw:
+        msg = f"No specs configured in {config_path}: `specs` list is empty."
+        raise ConfigError(msg)
+
+    parsed: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            msg = f"Every entry in `specs` in {config_path} must be a non-empty string."
+            raise ConfigError(msg)
+        rel = Path(entry)
+        if rel.is_absolute():
+            msg = f"Spec path {entry!r} in {config_path} must be relative to the project root."
+            raise ConfigError(msg)
+        resolved = (project_root / rel).resolve()
+        if not resolved.is_relative_to(project_root):
+            msg = f"Spec path {entry!r} in {config_path} escapes the project directory."
+            raise ConfigError(msg)
+        if resolved in seen_resolved:
+            msg = f"Duplicate spec path {entry!r} in {config_path}."
+            raise ConfigError(msg)
+        seen_resolved.add(resolved)
+        parsed.append(rel)
+
+    return tuple(parsed)
+
+
+def load_config(project_dir: Path) -> ProjectConfig:
+    """Load and validate `smolquint.toml` from `project_dir`."""
+    root = project_dir.resolve()
+    config_path = root / CONFIG_FILENAME
+    if not config_path.is_file():
+        msg = f"Configuration file not found: {config_path}. Run `smolquint init` to create one."
+        raise ConfigError(msg)
+
+    try:
+        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        msg = f"Invalid TOML in {config_path}: {exc}"
+        raise ConfigError(msg) from exc
+
+    unknown_keys = sorted(set(data) - ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_keys:
+        joined = ", ".join(unknown_keys)
+        msg = f"Unknown top-level key(s) in {config_path}: {joined}."
+        raise ConfigError(msg)
+
+    schema_version = _validate_schema_version(data.get("schema_version"), config_path)
+    specs = _validate_specs(data.get("specs"), project_root=root, config_path=config_path)
+    return ProjectConfig(
+        root=root,
+        config_path=config_path,
+        schema_version=schema_version,
+        specs=specs,
+    )
