@@ -47,8 +47,11 @@ class ProcessRunner(Protocol):
 
 
 def _signal_process_group(pgid: int, sig: int) -> None:
-    """Send `sig` to process group `pgid`, ignoring processes that have already exited."""
-    with contextlib.suppress(ProcessLookupError):
+    """Send `sig` to process group `pgid`, ignoring processes that have already exited.
+
+    macOS reports EPERM rather than ESRCH when the group holds only zombies, so both mean gone.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, sig)
 
 
@@ -56,7 +59,7 @@ def _process_group_alive(pgid: int) -> bool:
     """Return True if at least one process still belongs to process group `pgid`."""
     try:
         os.killpg(pgid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
     return True
 
