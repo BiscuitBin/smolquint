@@ -6,7 +6,7 @@
 
 **Blocked by:** 08 (Canary and witness checks), 09 (Mutant checks)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Instance, canary, witness and mutant checks are split into stable, deterministic parts
 - [x] Each part writes a receipt naming the checks it ran, their results, and the config and pin set they ran against
