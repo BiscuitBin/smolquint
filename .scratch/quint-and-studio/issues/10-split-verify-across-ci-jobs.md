@@ -8,7 +8,7 @@
 
 **Status:** ready-for-agent
 
-- [ ] Instance, canary, witness and mutant checks are split into stable, deterministic parts
-- [ ] Each part writes a receipt naming the checks it ran, their results, and the config and pin set they ran against
-- [ ] The join step fails on a missing, duplicated or failed check, or receipts from different configs or pin sets
-- [ ] A documented GitHub Actions example shows a project using smolquint with split verify
+- [x] Instance, canary, witness and mutant checks are split into stable, deterministic parts
+- [x] Each part writes a receipt naming the checks it ran, their results, and the config and pin set they ran against
+- [x] The join step fails on a missing, duplicated or failed check, or receipts from different configs or pin sets
+- [x] A documented GitHub Actions example shows a project using smolquint with split verify

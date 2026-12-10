@@ -90,3 +90,7 @@ class MutantHeaderError(SmolquintError):
 
 class PatchApplyError(SmolquintError):
     """Raised when a mutant unified diff fails to apply cleanly to the temporary spec copy."""
+
+
+class ReceiptError(SmolquintError):
+    """Raised when a split-verify receipt cannot be validated, written, or loaded."""
