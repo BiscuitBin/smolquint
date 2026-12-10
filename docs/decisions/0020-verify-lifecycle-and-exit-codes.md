@@ -1,4 +1,4 @@
-# 0020: Verify server lifecycle, port allocation, archive cache, and exit codes
+# 0020: Verify server lifecycle, port allocation, `QUINT_HOME` wiring, and exit codes
 
 ## Status
 
@@ -6,9 +6,9 @@ Accepted
 
 ## Context
 
-`smolquint verify` manages three pinned artifacts (Quint, Eclipse Temurin 21 JRE, and Apalache) and runs Quint against an Apalache gRPC server per verification check ([decision 0011](0011-quint-java-apalache-toolchain.md)). Five operational details need explicit contracts so runs stay isolated, never connect to foreign servers, leak zero background JVM processes, distinguish model-checking violations from tool failures, and remain 100% testable offline ([decision 0015](0015-process-and-download-seams.md)):
+`smolquint verify` manages three pinned artifacts (Quint, Eclipse Temurin 21 JRE, and Apalache) via the shared locked per-user tool cache ([decision 0013](0013-per-user-tool-cache.md), [decision 0016](0016-quint-passthrough-evaluator-and-spec-tests.md)) and runs Quint against an Apalache gRPC server per verification check ([decision 0011](0011-quint-java-apalache-toolchain.md)). Five operational details need explicit contracts so runs stay isolated, never connect to foreign servers, leak zero background JVM processes, distinguish model-checking violations from tool failures, and remain 100% testable offline ([decision 0015](0015-process-and-download-seams.md)):
 
-1. **Archive extraction and cache integrity:** JRE and Apalache ship as `.tar.gz` / `.tgz` archives rather than single binaries; once unpacked, re-checking integrity cannot hash the original archive file.
+1. **Shared archive cache, `QUINT_HOME` wiring, and doctor visibility:** JRE and Apalache ship as `.tar.gz` / `.tgz` archives; they must reuse the single locked `ToolCache.ensure_archive` and `ToolCache.link_into_quint_home` implementation rather than duplicating extraction/manifest code, and must be reported by `smolquint doctor` ([decision 0018](0018-doctor-and-capability-checks.md)).
 2. **Server ownership and TOCTOU port race:** Quint 0.35 connects to an already-running compatible server at `--server-endpoint` before starting its own, and closing a probe socket leaves a window where another process can grab the port. Letting Quint manage the server cannot prove our pinned Apalache process owns the listener.
 3. **Per-instance deadline across retries:** Retrying fresh ports on a bind conflict must not multiply the configured per-instance timeout, and process teardown must remain separately bounded even when the run deadline expires.
 4. **Whole-command cancellation and uninterruptible teardown:** Apalache runs as a managed process group alongside Quint. Default `SIGTERM` kills Python immediately without unwinding cleanup handlers, and raising immediately from a signal handler can interrupt process registration or the `SIGTERM`-to-`SIGKILL` grace period, skipping `SIGKILL`.
@@ -16,11 +16,12 @@ Accepted
 
 ## Decision
 
-- **Verified archive bundles in the per-user cache:** Extend `ToolCache` ([decision 0013](0013-per-user-tool-cache.md)) with `ensure_archive` and `inspect_archive` storing extracted archives at `<cache_root>/tools/<tool>/<version>/<platform>/<sha256>/bundle/` containing `tree/` (exact upstream files) and `manifest.json` (archive SHA-256, directory list, relative symlinks, and per-file SHA-256 digests and executable flags).
-  - Verify the downloaded archive's SHA-256 before extraction, enforce Decision 0011's safe-extraction rules in private staging, verify the pinned entrypoint, write `manifest.json`, and atomically publish `bundle/` via `os.rename`.
+- **Single shared archive cache, `QUINT_HOME` link, and doctor reporting:**
+  - Ship the pinned Temurin 21 JRE (`ArtifactKind.ARCHIVE`, platform-specific `required_executables` for `bin/java` vs. `Contents/Home/bin/java`) and Apalache (`ArtifactKind.ARCHIVE`, `platform=None`, `required_executables=(Path("apalache/bin/apalache-mc"),)`) in `SHIPPED_PINS` (`PinSet.tools_for(platform)`).
+  - Install JRE and Apalache exclusively via `ToolCache.ensure_archive` (per-pin `fcntl.flock`, `.smolquint-archive.json` manifest of directories/files/symlinks, realpath containment checks, hard-link rejection, corrupt recovery) and link Apalache into the isolated per-project `QUINT_HOME` via `ToolCache.link_into_quint_home(project_root, entry_name=f"apalache-dist-{version}", target_dir=apalache_dir)`. Both pins are automatically inspected as `missing`/`valid`/`corrupt` by `ToolCache.inspect(pin)` and surfaced by `smolquint doctor`.
 - **Direct Apalache server ownership, port seam, and single monotonic deadline:**
   - Add a `PortAllocator` protocol (`LoopbackPortAllocator` / `FakePortAllocator`) and `ProcessRunner.start` returning a `ManagedProcess` handle in its own session (`start_new_session=True`), redirecting server stdio to temporary capture files to prevent pipe-buffer deadlock.
-  - For each verify instance, compute one monotonic deadline (`start + instance.timeout_seconds`). Each attempt allocates a fresh loopback port, starts the pinned `apalache-mc server --port=<port>` directly with pinned JRE first on `PATH` inside a dedicated temporary `cwd`, `HOME`, `TMPDIR`, and read-only `QUINT_HOME`, and waits (within the remaining deadline) until a process in that server's process group owns the TCP `LISTEN` socket on `<port>` (verified via `/proc/net/tcp{,6}` + `/proc/<pid>/fd` on Linux and `lsof` on macOS).
+  - For each verify instance, compute one monotonic deadline (`start + instance.timeout_seconds`). Each attempt allocates a fresh loopback port, starts the pinned `apalache-mc server --port=<port>` directly with pinned JRE first on `PATH` inside a dedicated temporary `cwd`, `HOME`, `TMPDIR`, and the managed `QUINT_HOME` (via `build_quint_env`), and waits (within the remaining deadline) until a process in that server's process group owns the TCP `LISTEN` socket on `<port>` (verified via `/proc/net/tcp{,6}` + `/proc/<pid>/fd` on Linux and `lsof` on macOS).
   - On a bind conflict before listener ownership (such as a competing listener on `<port>`), tear down the failed server process group and retry with a fresh port up to 3 attempts total (`DEFAULT_MAX_PORT_ATTEMPTS = 3`) while the single monotonic deadline still has time remaining; stop immediately if the deadline expires.
   - Once our server process group owns `<port>`, run `quint verify --backend=apalache --apalache-version=<pinned> --server-endpoint=127.0.0.1:<port> --out=<fresh_json> ...` with the remaining deadline as `timeout_seconds`, and always tear down both Quint's and Apalache's process groups using separately bounded `SIGTERM`-then-`SIGKILL` grace windows.
 - **Whole-command cancellation with deferred registration/teardown critical sections:** Install a scoped `SIGTERM`/`SIGINT` cancellation handler around the entire `smolquint verify` command. Inside process spawn/registration and process-group teardown (`SIGTERM` grace period + `SIGKILL` escalation + pipe drain), defer raising the signal-triggered `CancellationError` until the critical section finishes so a signal arriving during registration or teardown can never skip `SIGKILL` or orphan Apalache. After cleanup unwinds, exit `3`.
@@ -31,6 +32,7 @@ Accepted
 
 ## Consequences
 
+- One archive download/extraction/verification code path serves Rust evaluator, Temurin 21 JRE, and Apalache uniformly, and `smolquint doctor` reports all four pinned tools without special cases.
 - `smolquint verify` never connects to a foreign Apalache server on a contested port, never multiplies timeouts across port retries, leaves the project directory clean of `_apalache-out/`, and guarantees Apalache `SIGKILL` escalation completes even if `SIGTERM` arrives mid-teardown.
 - Per-instance setup failures are attributed to the failing instance without masking subsequent instances or colliding with violation exit code `1`.
 - Scripts and CI workflows can reliably distinguish "all invariants held" (`0`), "specification violation found" (`1`), "CLI misuse" (`2`), and "tooling/config/infrastructure failure" (`3`) without scraping console prose.

@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from smolquint.capabilities import VirtualizationStatus
 from smolquint.errors import DownloadError
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
 
@@ -149,3 +150,29 @@ class FakePortAllocator:
             self._next += 1
         self.allocated.append(port)
         return port
+
+
+class FakeVirtualizationProbe:
+    """In-memory VirtualizationProbe fake returning a scripted availability result."""
+
+    def __init__(
+        self,
+        *,
+        available: bool,
+        detail: str | None = None,
+    ) -> None:
+        """Configure the scripted availability flag and optional diagnostic detail."""
+        self._available = available
+        self._detail = (
+            detail
+            if detail is not None
+            else (
+                "fake virtualization available" if available else "fake virtualization unavailable"
+            )
+        )
+        self.calls: list[str] = []
+
+    def probe(self, *, system: str) -> VirtualizationStatus:
+        """Record the probed OS name and return the scripted VirtualizationStatus."""
+        self.calls.append(system)
+        return VirtualizationStatus(available=self._available, detail=self._detail)

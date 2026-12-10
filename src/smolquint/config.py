@@ -15,7 +15,8 @@ SCHEMA_VERSION = 1
 STARTER_SPEC_RELPATH = Path("specs/counter.qnt")
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 300.0
 
-ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs", "verify"})
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs", "tests", "verify"})
+ALLOWED_TEST_KEYS = frozenset({"spec", "main", "match", "name", "max_samples"})
 ALLOWED_VERIFY_KEYS = frozenset({"instances", "timeout_seconds"})
 ALLOWED_VERIFY_INSTANCE_KEYS = frozenset(
     {"name", "spec", "main", "init", "step", "max_steps", "invariants", "timeout_seconds"}
@@ -64,7 +65,11 @@ _QUINT_RESERVED_WORDS = frozenset(
 )
 
 STARTER_CONFIG_TEMPLATE = (
-    f'schema_version = {SCHEMA_VERSION}\nspecs = ["{STARTER_SPEC_RELPATH.as_posix()}"]\n'
+    f"schema_version = {SCHEMA_VERSION}\n"
+    f'specs = ["{STARTER_SPEC_RELPATH.as_posix()}"]\n'
+    "\n"
+    "[[tests]]\n"
+    f'spec = "{STARTER_SPEC_RELPATH.as_posix()}"\n'
 )
 
 STARTER_SPEC_TEMPLATE = (
@@ -80,8 +85,35 @@ STARTER_SPEC_TEMPLATE = (
     "  }\n"
     "\n"
     "  val non_negative = count >= 0\n"
+    "\n"
+    "  run incrementTest = init.then(step).expect(count == 1)\n"
     "}\n"
 )
+
+
+@dataclass(frozen=True)
+class SpecTestTarget:
+    """One configured `quint test` target from `[[tests]]` in `smolquint.toml`."""
+
+    spec: Path
+    main: str | None = None
+    match: str | None = None
+    name: str | None = None
+    max_samples: int | None = None
+
+    @property
+    def label(self) -> str:
+        """Return a human-readable label identifying this test target in reports."""
+        if self.name is not None:
+            return self.name
+        parts: list[str] = []
+        if self.main is not None:
+            parts.append(f"main={self.main}")
+        if self.match is not None:
+            parts.append(f"match={self.match}")
+        if parts:
+            return f"{self.spec.as_posix()} ({', '.join(parts)})"
+        return self.spec.as_posix()
 
 
 @dataclass(frozen=True)
@@ -114,6 +146,7 @@ class ProjectConfig:
     config_path: Path
     schema_version: int
     specs: tuple[Path, ...]
+    tests: tuple[SpecTestTarget, ...] = ()
     verify: VerifyConfig = VerifyConfig()
 
 
@@ -123,6 +156,15 @@ class InitResult:
 
     config_path: Path
     spec_path: Path
+
+
+def find_project_root(start_dir: Path) -> Path | None:
+    """Walk upward from `start_dir` for `smolquint.toml`, returning None when none is found."""
+    resolved = start_dir.resolve()
+    for candidate in (resolved, *resolved.parents):
+        if (candidate / CONFIG_FILENAME).is_file():
+            return candidate
+    return None
 
 
 def _path_occupied(path: Path) -> bool:
@@ -282,6 +324,111 @@ def _validate_specs(raw: object, *, project_root: Path, config_path: Path) -> tu
         parsed.append(rel)
 
     return tuple(parsed)
+
+
+def _validate_optional_str(
+    raw: object,
+    *,
+    field_name: str,
+    config_path: Path,
+) -> str | None:
+    """Validate an optional non-empty string field without NUL characters."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        msg = f"`tests.{field_name}` in {config_path} must be a non-empty string."
+        raise ConfigError(msg)
+    if "\x00" in raw:
+        msg = f"`tests.{field_name}` in {config_path} contains a NUL character."
+        raise ConfigError(msg)
+    return raw
+
+
+def _validate_optional_positive_int(
+    raw: object,
+    *,
+    field_name: str,
+    config_path: Path,
+) -> int | None:
+    """Validate an optional positive integer field (rejecting booleans and <= 0)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        msg = f"`tests.{field_name}` in {config_path} must be a positive integer."
+        raise ConfigError(msg)
+    return raw
+
+
+def _validate_tests(
+    raw: object,
+    *,
+    project_root: Path,
+    config_path: Path,
+) -> tuple[SpecTestTarget, ...]:
+    """Validate optional `[[tests]]` targets declared in `smolquint.toml`."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        msg = f"`tests` in {config_path} must be a list of `[[tests]]` tables."
+        raise ConfigError(msg)
+
+    targets: list[SpecTestTarget] = []
+    seen_keys: set[tuple[Path, str | None, str | None]] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            msg = f"Every entry in `tests` in {config_path} must be a `[[tests]]` table."
+            raise ConfigError(msg)
+        unknown_keys = sorted(set(entry) - ALLOWED_TEST_KEYS)
+        if unknown_keys:
+            joined = ", ".join(unknown_keys)
+            msg = f"Unknown key(s) in `[[tests]]` in {config_path}: {joined}."
+            raise ConfigError(msg)
+        if "spec" not in entry:
+            msg = f"Every `[[tests]]` entry in {config_path} must declare a `spec` path."
+            raise ConfigError(msg)
+
+        rel, resolved = _validate_spec_entry(
+            entry["spec"],
+            project_root=project_root,
+            config_path=config_path,
+        )
+        main = _validate_optional_str(
+            entry.get("main"),
+            field_name="main",
+            config_path=config_path,
+        )
+        match = _validate_optional_str(
+            entry.get("match"),
+            field_name="match",
+            config_path=config_path,
+        )
+        name = _validate_optional_str(
+            entry.get("name"),
+            field_name="name",
+            config_path=config_path,
+        )
+        max_samples = _validate_optional_positive_int(
+            entry.get("max_samples"),
+            field_name="max_samples",
+            config_path=config_path,
+        )
+
+        dedup_key = (resolved, main, match)
+        if dedup_key in seen_keys:
+            msg = f"Duplicate `[[tests]]` target for spec {rel.as_posix()!r} in {config_path}."
+            raise ConfigError(msg)
+        seen_keys.add(dedup_key)
+        targets.append(
+            SpecTestTarget(
+                spec=rel,
+                main=main,
+                match=match,
+                name=name,
+                max_samples=max_samples,
+            )
+        )
+
+    return tuple(targets)
 
 
 def _validate_timeout(raw: object, *, default: float, location: str) -> float:
@@ -495,11 +642,13 @@ def load_config(project_dir: Path) -> ProjectConfig:
 
     schema_version = _validate_schema_version(data.get("schema_version"), config_path)
     specs = _validate_specs(data.get("specs"), project_root=root, config_path=config_path)
+    tests = _validate_tests(data.get("tests"), project_root=root, config_path=config_path)
     verify = _validate_verify(data.get("verify"), project_root=root, config_path=config_path)
     return ProjectConfig(
         root=root,
         config_path=config_path,
         schema_version=schema_version,
         specs=specs,
+        tests=tests,
         verify=verify,
     )

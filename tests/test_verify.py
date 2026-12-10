@@ -25,7 +25,7 @@ from smolquint.fakes import (
     FakePortAllocator,
     FakeProcessRunner,
 )
-from smolquint.pins import ArtifactPin, PinSet, Platform
+from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import (
     CancellationError,
     ProcessRequest,
@@ -136,7 +136,8 @@ def _test_verify_pin_set(
                 url="https://example.invalid/jre-linux.tar.gz",
                 sha256=hashlib.sha256(ljre).hexdigest(),
                 filename="jre-linux.tar.gz",
-                entrypoint="jdk-21.0.13.1+2-jre/bin/java",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("jdk-21.0.13.1+2-jre/bin/java"),),
             ),
             Platform.DARWIN_ARM64: ArtifactPin(
                 name="jre",
@@ -145,7 +146,8 @@ def _test_verify_pin_set(
                 url="https://example.invalid/jre-darwin.tar.gz",
                 sha256=hashlib.sha256(djre).hexdigest(),
                 filename="jre-darwin.tar.gz",
-                entrypoint="jdk-21.0.13.1+2-jre/Contents/Home/bin/java",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("jdk-21.0.13.1+2-jre/Contents/Home/bin/java"),),
             ),
         },
         apalache=ArtifactPin(
@@ -155,7 +157,8 @@ def _test_verify_pin_set(
             url="https://example.invalid/apalache.tgz",
             sha256=hashlib.sha256(apal).hexdigest(),
             filename="apalache.tgz",
-            entrypoint="apalache/bin/apalache-mc",
+            kind=ArtifactKind.ARCHIVE,
+            required_executables=(Path("apalache/bin/apalache-mc"),),
         ),
     )
     payloads = {
@@ -215,13 +218,19 @@ def _make_runtime(
     return runtime, active_downloader, runner, ports
 
 
-def _make_fake_apalache_tree(tmp_path: Path, script_body: str) -> Path:
+def _make_fake_apalache_mc(tmp_path: Path, script_body: str) -> tuple[Path, Path]:
+    """Create a fake `apalache-mc` launcher and `QUINT_HOME` linking `apalache-dist-0.62.4`."""
     ap_tree = tmp_path / "ap-tree"
     launcher = ap_tree / "apalache" / "bin" / "apalache-mc"
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_text(script_body, encoding="utf-8")
     launcher.chmod(0o755)
-    return ap_tree
+    quint_home = tmp_path / "quint-home"
+    quint_home.mkdir(parents=True, exist_ok=True)
+    dist_link = quint_home / "apalache-dist-0.62.4"
+    if not dist_link.exists() and not dist_link.is_symlink():
+        dist_link.symlink_to(ap_tree)
+    return quint_home, launcher
 
 
 def test_cli_help_lists_verify() -> None:
@@ -473,7 +482,7 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
     )
     monkeypatch.chdir(project)
 
-    observed_quint_homes: list[bool] = []
+    observed_quint_homes: list[Path] = []
     started_handles: list[FakeManagedProcess] = []
 
     def start_server(request: ProcessRequest) -> FakeManagedProcess:
@@ -485,9 +494,10 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
     def handle(request: ProcessRequest) -> ProcessResult:
         assert request.env is not None
         qh = Path(request.env["QUINT_HOME"])
-        observed_quint_homes.append(
-            (qh / "apalache-dist-0.62.4" / "apalache" / "bin" / "apalache-mc").is_file()
-        )
+        observed_quint_homes.append(qh)
+        dist_link = qh / "apalache-dist-0.62.4"
+        assert dist_link.is_symlink()
+        assert (dist_link / "apalache" / "bin" / "apalache-mc").is_file()
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return ProcessResult(returncode=0, stdout="", stderr="")
 
@@ -508,7 +518,10 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
     assert len(downloader.calls) == EXPECTED_THREE_DOWNLOADS
     assert len(proc_runner.started_calls) == EXPECTED_TWO_CHECKS
     assert len(proc_runner.calls) == EXPECTED_TWO_CHECKS
-    assert observed_quint_homes == [True, True]
+    assert len(observed_quint_homes) == EXPECTED_TWO_CHECKS
+    assert observed_quint_homes[0] == observed_quint_homes[1]
+    assert observed_quint_homes[0].is_relative_to(runtime.cache_dir.resolve())
+    assert not observed_quint_homes[0].is_relative_to(project.resolve())
     assert all(h.terminated for h in started_handles)
     assert sorted(p.relative_to(project) for p in project.rglob("*")) == before_entries
 
@@ -782,7 +795,7 @@ def test_verify_competing_listener_triggers_port_retry_and_real_server_ownership
 
     # Real fake `apalache-mc` script: tries to bind 127.0.0.1:<port> without SO_REUSEADDR,
     # prints the real Apalache bind-conflict line on EADDRINUSE, or serves until terminated.
-    ap_tree = _make_fake_apalache_tree(
+    quint_home, apalache_mc = _make_fake_apalache_mc(
         tmp_path,
         (
             f"#!{sys.executable}\n"
@@ -829,8 +842,9 @@ def test_verify_competing_listener_triggers_port_retry_and_real_server_ownership
     )
     toolchain = VerifyToolchain(
         quint_binary=quint_bin,
+        quint_home=quint_home,
         java_bin_dir=jre_bin,
-        apalache_tree=ap_tree,
+        apalache_mc=apalache_mc,
         apalache_version="0.62.4",
     )
     runner = SubprocessRunner(terminate_grace_seconds=0.3)
@@ -883,7 +897,7 @@ def test_verify_non_bind_apalache_server_crash_fails_immediately_without_retry(
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
-    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 1\n")
+    quint_home, apalache_mc = _make_fake_apalache_mc(tmp_path, "#!/bin/sh\nexit 1\n")
     quint_bin = tmp_path / "quint"
     quint_bin.write_bytes(FAKE_QUINT_BYTES)
     inst = VerifyInstanceConfig(
@@ -907,8 +921,9 @@ def test_verify_non_bind_apalache_server_crash_fails_immediately_without_retry(
     res = verify_instance(
         toolchain=VerifyToolchain(
             quint_binary=quint_bin,
+            quint_home=quint_home,
             java_bin_dir=jre_bin,
-            apalache_tree=ap_tree,
+            apalache_mc=apalache_mc,
             apalache_version="0.62.4",
         ),
         project_root=project,
@@ -931,7 +946,7 @@ def test_verify_single_monotonic_deadline_shared_across_port_retries(
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
-    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_home, apalache_mc = _make_fake_apalache_mc(tmp_path, "#!/bin/sh\nexit 0\n")
     quint_bin = tmp_path / "quint"
     quint_bin.write_bytes(FAKE_QUINT_BYTES)
     inst = VerifyInstanceConfig(
@@ -946,8 +961,9 @@ def test_verify_single_monotonic_deadline_shared_across_port_retries(
     )
     toolchain = VerifyToolchain(
         quint_binary=quint_bin,
+        quint_home=quint_home,
         java_bin_dir=jre_bin,
-        apalache_tree=ap_tree,
+        apalache_mc=apalache_mc,
         apalache_version="0.62.4",
     )
 
@@ -1028,7 +1044,7 @@ def test_verify_hung_server_is_terminated_when_deadline_expires(
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
-    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_home, apalache_mc = _make_fake_apalache_mc(tmp_path, "#!/bin/sh\nexit 0\n")
     quint_bin = tmp_path / "quint"
     quint_bin.write_bytes(FAKE_QUINT_BYTES)
     inst = VerifyInstanceConfig(
@@ -1060,8 +1076,9 @@ def test_verify_hung_server_is_terminated_when_deadline_expires(
     hung_res = verify_instance(
         toolchain=VerifyToolchain(
             quint_binary=quint_bin,
+            quint_home=quint_home,
             java_bin_dir=jre_bin,
-            apalache_tree=ap_tree,
+            apalache_mc=apalache_mc,
             apalache_version="0.62.4",
         ),
         project_root=project,
@@ -1086,7 +1103,7 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
     quint_desc_pid_file = tmp_path / "quint-desc.pid"
 
     # Fake Apalache server: binds port and ignores SIGTERM so SIGKILL escalation is exercised.
-    ap_tree = _make_fake_apalache_tree(
+    quint_home, apalache_mc = _make_fake_apalache_mc(
         tmp_path,
         (
             f"#!{sys.executable}\n"
@@ -1138,8 +1155,9 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
     result = verify_instance(
         toolchain=VerifyToolchain(
             quint_binary=fail_script,
+            quint_home=quint_home,
             java_bin_dir=jre_bin,
-            apalache_tree=ap_tree,
+            apalache_mc=apalache_mc,
             apalache_version="0.62.4",
         ),
         project_root=project,
@@ -1178,8 +1196,9 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
         verify_instance(
             toolchain=VerifyToolchain(
                 quint_binary=sigterm_script,
+                quint_home=quint_home,
                 java_bin_dir=jre_bin,
-                apalache_tree=ap_tree,
+                apalache_mc=apalache_mc,
                 apalache_version="0.62.4",
             ),
             project_root=project,
@@ -1422,7 +1441,7 @@ def test_verify_result_model_supports_receipt_serialization(tmp_path: Path) -> N
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
-    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_home, apalache_mc = _make_fake_apalache_mc(tmp_path, "#!/bin/sh\nexit 0\n")
     quint_bin = tmp_path / "quint"
     quint_bin.write_bytes(FAKE_QUINT_BYTES)
     inst = VerifyInstanceConfig(
@@ -1443,8 +1462,9 @@ def test_verify_result_model_supports_receipt_serialization(tmp_path: Path) -> N
     res = verify_instance(
         toolchain=VerifyToolchain(
             quint_binary=quint_bin,
+            quint_home=quint_home,
             java_bin_dir=jre_bin,
-            apalache_tree=ap_tree,
+            apalache_mc=apalache_mc,
             apalache_version="0.62.4",
         ),
         project_root=project,
@@ -1473,11 +1493,11 @@ def test_verify_result_model_supports_receipt_serialization(tmp_path: Path) -> N
     }
 
 
-def test_verify_edge_cases_thread_json_diagnostics_and_missing_jre_entrypoint(
+def test_verify_edge_cases_thread_json_diagnostics_and_missing_required_executables(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cover non-main-thread cancellation guard, non-object/empty JSON, stdio, and JRE pin."""
+    """Cover non-main-thread cancellation, malformed JSON, stdio, and missing pin executables."""
     import threading  # noqa: PLC0415  Local import for worker-thread guard check.
 
     ran_in_thread = False
@@ -1527,36 +1547,66 @@ def test_verify_edge_cases_thread_json_diagnostics_and_missing_jre_entrypoint(
     assert "extra stdout line" in noisy_res.stderr
     assert "extra stderr" in noisy_res.stderr
 
-    # A custom PinSet whose JRE pin lacks an entrypoint raises ArchiveError -> CLI exits 3.
+    # A custom PinSet whose JRE or Apalache pin lacks required_executables -> CLI exits 3.
     pins, payloads = _test_verify_pin_set()
     linux_jre = pins.jre_for(Platform.LINUX_X86_64)
-    jre_no_entry = ArtifactPin(
+    jre_no_exec = ArtifactPin(
         name=linux_jre.name,
         version=linux_jre.version,
         platform=linux_jre.platform,
         url=linux_jre.url,
         sha256=linux_jre.sha256,
         filename=linux_jre.filename,
-        entrypoint=None,
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=(),
     )
-    bad_pins = PinSet.create(
+    bad_jre_pins = PinSet.create(
         quint_version=pins.quint_version,
         quint=pins.quint,
         jre={
-            Platform.LINUX_X86_64: jre_no_entry,
+            Platform.LINUX_X86_64: jre_no_exec,
             Platform.DARWIN_ARM64: pins.jre_for(Platform.DARWIN_ARM64),
         },
         apalache=pins.apalache,
     )
-    bad_rt = Runtime(
+    bad_jre_rt = Runtime(
         platform=Platform.LINUX_X86_64,
-        cache_dir=tmp_path / "jre-no-entry-cache",
+        cache_dir=tmp_path / "jre-no-exec-cache",
         downloader=FakeDownloader(payloads=payloads),
         process_runner=FakeProcessRunner(),
-        pins=bad_pins,
+        pins=bad_jre_pins,
         port_allocator=FakePortAllocator(),
     )
-    monkeypatch.setattr(cli_module, "_build_runtime", lambda: bad_rt)
-    bad_res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
-    assert bad_res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "missing its entrypoint" in bad_res.stderr
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: bad_jre_rt)
+    bad_jre_res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+    assert bad_jre_res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "missing its required executable" in bad_jre_res.stderr
+
+    apalache_no_exec = ArtifactPin(
+        name=pins.apalache.name,
+        version=pins.apalache.version,
+        platform=pins.apalache.platform,
+        url=pins.apalache.url,
+        sha256=pins.apalache.sha256,
+        filename=pins.apalache.filename,
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=(),
+    )
+    bad_ap_pins = PinSet.create(
+        quint_version=pins.quint_version,
+        quint=pins.quint,
+        jre=pins.jre,
+        apalache=apalache_no_exec,
+    )
+    bad_ap_rt = Runtime(
+        platform=Platform.LINUX_X86_64,
+        cache_dir=tmp_path / "ap-no-exec-cache",
+        downloader=FakeDownloader(payloads=payloads),
+        process_runner=FakeProcessRunner(),
+        pins=bad_ap_pins,
+        port_allocator=FakePortAllocator(),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: bad_ap_rt)
+    bad_ap_res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+    assert bad_ap_res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "missing its required executable" in bad_ap_res.stderr

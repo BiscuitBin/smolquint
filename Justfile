@@ -102,7 +102,7 @@ audit *args:
 
 # ------------------------------------------------------------------- live ---
 
-# Download pinned Quint, JRE, and Apalache and run real check/verify smoke tests on fixtures.
+# Download pinned Quint, Rust evaluator, JRE, and Apalache and run live passthrough, check, and verify smoke tests.
 # Requires network access, so it is intentionally excluded from `just check`.
 live *args:
     uv run --frozen python scripts/live_smoke.py ${1+"$@"}

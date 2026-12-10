@@ -11,7 +11,9 @@ from smolquint.config import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     SCHEMA_VERSION,
     STARTER_SPEC_RELPATH,
+    SpecTestTarget,
     VerifyInstanceConfig,
+    find_project_root,
     init_project,
     load_config,
 )
@@ -19,7 +21,7 @@ from smolquint.errors import ConfigError, ConfigExistsError
 
 
 def test_init_project_writes_config_and_starter_spec(tmp_path: Path) -> None:
-    """`init_project` creates a valid `smolquint.toml` and starter spec."""
+    """`init_project` creates a valid `smolquint.toml` with starter spec and test target."""
     result = init_project(tmp_path)
 
     assert result.config_path == tmp_path.resolve() / CONFIG_FILENAME
@@ -32,9 +34,11 @@ def test_init_project_writes_config_and_starter_spec(tmp_path: Path) -> None:
     assert cfg.config_path == tmp_path.resolve() / CONFIG_FILENAME
     assert cfg.schema_version == SCHEMA_VERSION
     assert cfg.specs == (STARTER_SPEC_RELPATH,)
+    assert cfg.tests == (SpecTestTarget(spec=STARTER_SPEC_RELPATH),)
 
     spec_text = result.spec_path.read_text(encoding="utf-8")
     assert "module counter" in spec_text
+    assert "run incrementTest" in spec_text
 
 
 def test_init_project_refuses_to_overwrite_existing_config(tmp_path: Path) -> None:
@@ -400,3 +404,112 @@ def test_load_config_rejects_invalid_verify_configs(
 
     with pytest.raises(ConfigError, match=match):
         load_config(tmp_path)
+
+
+def test_load_config_parses_optional_test_targets_and_labels(tmp_path: Path) -> None:
+    """`[[tests]]` targets are parsed in declared order with human-readable labels."""
+    (tmp_path / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "\n"
+        "[[tests]]\n"
+        'spec = "specs/counter.qnt"\n'
+        "\n"
+        "[[tests]]\n"
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\n'
+        'match = "passTest"\n'
+        "max_samples = 25\n"
+        "\n"
+        "[[tests]]\n"
+        'name = "smoke-suite"\n'
+        'spec = "specs/counter.qnt"\n'
+        'match = "smoke"\n',
+        encoding="utf-8",
+    )
+
+    cfg = load_config(tmp_path)
+
+    expected_max_samples = 25
+    assert cfg.tests == (
+        SpecTestTarget(spec=Path("specs/counter.qnt")),
+        SpecTestTarget(
+            spec=Path("specs/counter.qnt"),
+            main="counter",
+            match="passTest",
+            max_samples=expected_max_samples,
+        ),
+        SpecTestTarget(
+            spec=Path("specs/counter.qnt"),
+            match="smoke",
+            name="smoke-suite",
+        ),
+    )
+    assert cfg.tests[0].label == "specs/counter.qnt"
+    assert cfg.tests[1].label == "specs/counter.qnt (main=counter, match=passTest)"
+    assert cfg.tests[2].label == "smoke-suite"
+
+
+def test_load_config_allows_empty_or_omitted_tests(tmp_path: Path) -> None:
+    """Configs without `tests` or with `tests = []` remain valid with empty test tuple."""
+    (tmp_path / CONFIG_FILENAME).write_text('specs = ["specs/a.qnt"]\n', encoding="utf-8")
+    assert load_config(tmp_path).tests == ()
+
+    (tmp_path / CONFIG_FILENAME).write_text(
+        'specs = ["specs/a.qnt"]\ntests = []\n',
+        encoding="utf-8",
+    )
+    assert load_config(tmp_path).tests == ()
+
+
+@pytest.mark.parametrize(
+    ("toml_text", "match"),
+    [
+        ('specs = ["a.qnt"]\ntests = "nope"\n', "list"),
+        ('specs = ["a.qnt"]\ntests = ["a.qnt"]\n', "table"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "a.qnt"\nextra = 1\n', "Unknown"),
+        ('specs = ["a.qnt"]\n[[tests]]\nmain = "counter"\n', "spec"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "../escape.qnt"\n', "escapes"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "/abs.qnt"\n', "relative"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "a.qnt"\nmain = "  "\n', "main"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "a.qnt"\nmatch = "bad\\u0000"\n', "NUL"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "a.qnt"\nname = 42\n', "name"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "a.qnt"\nmax_samples = 0\n', "max_samples"),
+        ('specs = ["a.qnt"]\n[[tests]]\nspec = "a.qnt"\nmax_samples = true\n', "max_samples"),
+        (
+            (
+                'specs = ["a.qnt"]\n'
+                '[[tests]]\nspec = "a.qnt"\nmatch = "t"\n'
+                '[[tests]]\nspec = "./a.qnt"\nmatch = "t"\n'
+            ),
+            "Duplicate",
+        ),
+    ],
+)
+def test_load_config_rejects_invalid_test_targets(
+    tmp_path: Path,
+    toml_text: str,
+    match: str,
+) -> None:
+    """Invalid `[[tests]]` entries fail with clear ConfigError diagnostics."""
+    (tmp_path / CONFIG_FILENAME).write_text(toml_text, encoding="utf-8")
+
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path)
+
+
+def test_find_project_root_walks_up_to_smolquint_toml_or_returns_none(
+    tmp_path: Path,
+) -> None:
+    """`find_project_root` locates nearest ancestor `smolquint.toml`, or returns None."""
+    project = tmp_path / "proj"
+    nested = project / "specs" / "sub"
+    nested.mkdir(parents=True)
+    (project / CONFIG_FILENAME).write_text('specs = ["specs/a.qnt"]\n', encoding="utf-8")
+
+    assert find_project_root(nested) == project.resolve()
+    assert find_project_root(project) == project.resolve()
+
+    standalone = tmp_path / "no-project"
+    standalone.mkdir()
+    assert find_project_root(standalone) is None

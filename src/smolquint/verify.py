@@ -27,10 +27,7 @@ VERIFY_EXIT_VIOLATION = 1
 VERIFY_EXIT_TOOL_ERROR = 3
 
 DEFAULT_MAX_PORT_ATTEMPTS = 3
-DEFAULT_APALACHE_ENTRYPOINT = "apalache/bin/apalache-mc"
 APALACHE_BACKEND = "apalache"
-_QUINT_HOME_RO_MODE = 0o555
-_QUINT_HOME_RW_MODE = 0o755
 _SERVER_POLL_INTERVAL_SECONDS = 0.02
 _BIND_CONFLICT_MARKERS = (
     "address already in use",
@@ -71,19 +68,14 @@ class VerifyOutcome(StrEnum):
 
 @dataclass(frozen=True)
 class VerifyToolchain:
-    """Resolved, verified Quint, Temurin JRE, and Apalache locations for verification runs."""
+    """Resolved, verified Quint, `QUINT_HOME`, Temurin JRE, and Apalache locations."""
 
     quint_binary: Path
+    quint_home: Path
     java_bin_dir: Path
-    apalache_tree: Path
+    apalache_mc: Path
     apalache_version: str
-    apalache_entrypoint: str = DEFAULT_APALACHE_ENTRYPOINT
     max_port_attempts: int = DEFAULT_MAX_PORT_ATTEMPTS
-
-    @property
-    def apalache_mc(self) -> Path:
-        """Return the pinned `apalache-mc` executable path inside `apalache_tree`."""
-        return self.apalache_tree / self.apalache_entrypoint
 
 
 @dataclass(frozen=True)
@@ -354,14 +346,13 @@ class _ScratchWorkspace:
 
 @contextlib.contextmanager
 def _verify_workspace(toolchain: VerifyToolchain) -> Iterator[_ScratchWorkspace]:
-    """Create an isolated scratch workspace with read-only `QUINT_HOME` and clean it up."""
+    """Create an isolated per-attempt scratch workspace (`HOME`, `TMPDIR`, `cwd`) and clean up."""
     try:
         temp_dir = tempfile.TemporaryDirectory(prefix="smolquint-verify-")
     except OSError as exc:
         raise _WorkspaceSetupError(str(exc)) from exc
 
     scratch_root = Path(temp_dir.name)
-    quint_home = scratch_root / "quint_home"
     try:
         try:
             home_dir = scratch_root / "home"
@@ -370,15 +361,10 @@ def _verify_workspace(toolchain: VerifyToolchain) -> Iterator[_ScratchWorkspace]
             home_dir.mkdir()
             tmp_dir.mkdir()
             cwd_dir.mkdir()
-            quint_home.mkdir()
-            (quint_home / f"apalache-dist-{toolchain.apalache_version}").symlink_to(
-                toolchain.apalache_tree.resolve()
-            )
-            quint_home.chmod(_QUINT_HOME_RO_MODE)
             env = build_quint_env(
                 home_dir=home_dir,
                 tmp_dir=tmp_dir,
-                quint_home=quint_home,
+                quint_home=toolchain.quint_home,
                 extra_path_entries=(toolchain.java_bin_dir,),
             )
             workspace = _ScratchWorkspace(
@@ -390,8 +376,6 @@ def _verify_workspace(toolchain: VerifyToolchain) -> Iterator[_ScratchWorkspace]
             raise _WorkspaceSetupError(str(exc)) from exc
         yield workspace
     finally:
-        with contextlib.suppress(OSError):
-            quint_home.chmod(_QUINT_HOME_RW_MODE)
         with contextlib.suppress(OSError):
             temp_dir.cleanup()
 

@@ -4,21 +4,64 @@
 
 ## Status
 
-Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec), `smolquint check` (installing the release-pinned Quint binary into a per-user cache with SHA-256 verification and typechecking every configured spec), `smolquint verify` (installing the release-pinned Eclipse Temurin 21 JRE and Apalache into the per-user cache and model-checking explicitly configured instances), and `--version` / `version` (`smolquint.__version__`). Spec tests, canary/witness/mutant verification checks, split CI verification, Quint Studio, and VM features are not built yet.
+Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec with a passing test), `smolquint quint …` (passing any command through to the pinned Quint binary with an isolated `QUINT_HOME` and pre-installed Rust evaluator), `smolquint check` (installing the release-pinned Quint binary and Rust evaluator into a per-user cache with SHA-256 verification, typechecking every configured spec, and running configured `[[tests]]` targets), `smolquint verify` (installing the release-pinned Eclipse Temurin 21 JRE and Apalache into the per-user cache and model-checking explicitly configured instances), `smolquint doctor` (reporting platform, virtualization availability, pinned tool cache state, and runnable features in human or `--json` form), and `--version` / `version` (`smolquint.__version__`). Canary/witness/mutant verification checks, split CI verification, Quint Studio, and VM features are not built yet.
 
-## Usage
+## Installation and usage
 
-In any project directory (Python or not):
+`smolquint` supports two equally supported ways to install and run it — with the same commands (`doctor`, `init`, `quint`, `check`, `verify`, `--version`, `version`) and the same per-user Quint tool cache outside your project.
+
+### Option 1: Standalone tool (`uvx` or `pipx`) — any project
+
+Use this route in non-Python projects (Rust, Go, TypeScript, spec-only repositories) or anywhere you do not want to add `smolquint` to a `pyproject.toml`. No `pyproject.toml` or virtual environment is created in your project.
+
+With [`uvx`](https://docs.astral.sh/uv/guides/tools/):
 
 ```sh
+uvx smolquint init
+uvx smolquint check
+uvx smolquint verify
+```
+
+With [`pipx`](https://pipx.pypa.io/):
+
+```sh
+pipx run smolquint init
+pipx run smolquint check
+pipx run smolquint verify
+```
+
+You can also install it globally once with `uv tool install smolquint` or `pipx install smolquint` and then run `smolquint init`, `smolquint check`, and `smolquint verify` directly.
+
+### Option 2: Python dev dependency — Python projects
+
+Use this route when your project already manages Python tooling in `pyproject.toml` (for example under `[dependency-groups].dev`).
+
+With [`uv`](https://docs.astral.sh/uv/):
+
+```sh
+uv add --dev smolquint
+uv run smolquint init
+uv run smolquint check
+uv run smolquint verify
+```
+
+Or install into your project's virtual environment (for example `pip install --group dev smolquint` or `pip install smolquint`) and run the same commands directly:
+
+```sh
+smolquint doctor
 smolquint init
 smolquint check
 smolquint verify
+smolquint quint --version
 ```
 
-- `smolquint init` writes `smolquint.toml` and `specs/counter.qnt`, and refuses to overwrite an existing config or starter spec.
-- `smolquint check` downloads the single release-pinned Quint binary for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies its SHA-256 digest before use, reuses the cache on later runs, and typechecks every spec listed in `smolquint.toml`.
-- `smolquint verify` installs the pinned Quint binary, Eclipse Temurin 21 JRE, and Apalache archive into the per-user cache with verified SHA-256 checksums, runs each explicit `[[verify.instances]]` entry from `smolquint.toml` on its own free loopback port with Apalache server teardown, and exits `0` when all checks hold, `1` on a verification violation (with no tool errors), `2` on CLI usage errors, or `3` on tool, config, or installation errors.
+### What `doctor`, `init`, `quint`, `check`, and `verify` do
+
+- `smolquint doctor` (or `smolquint doctor --json`) inspects the host platform, hardware virtualization availability, pinned tools in your per-user cache (whether installed and matching the pinned SHA-256), and which features (`check`, `verify`, `studio`) can run here without downloading or modifying files.
+- `smolquint init` writes `smolquint.toml` (with a starter `[[tests]]` target) and `specs/counter.qnt`, and refuses to overwrite an existing config or starter spec.
+- `smolquint quint …` runs the release-pinned Quint binary directly with arguments, stdin/stdout/stderr, signals, and exit code passed through unchanged inside a controlled environment and an isolated `QUINT_HOME` pre-populated with the pinned Rust evaluator.
+- `smolquint check` downloads the single release-pinned Quint binary and Rust evaluator for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies SHA-256 digests before use, reuses the cache on later runs (including across installation routes), typechecks every spec listed in `smolquint.toml`, and runs every configured `[[tests]]` target via `quint test`.
+- `smolquint verify` installs the pinned Quint binary, Eclipse Temurin 21 JRE, and Apalache archive into the per-user cache with verified SHA-256 checksums, links Apalache into `QUINT_HOME`, runs each explicit `[[verify.instances]]` entry from `smolquint.toml` against a directly owned Apalache server on its own free loopback port with clean process-group teardown, and exits `0` when all checks hold, `1` on a verification violation (with no tool errors), `2` on CLI usage errors, or `3` on tool, config, or installation errors.
 
 ## Run from source
 
@@ -42,7 +85,7 @@ Run the offline check suite after `just initialize`:
 just check
 ```
 
-To run the online live smoke check (downloading the real pinned Quint, Temurin 21 JRE, and Apalache artifacts and exercising `init`, `check`, and `verify` on the fixture projects outside the worktree):
+To run the online live smoke check (downloading the real pinned Quint binary, Rust evaluator, Temurin 21 JRE, and Apalache archive and running passthrough, typecheck, passing/failing spec tests, holding/violated/tool-error verification, and both `uvx` and Python dev-dependency fixture installation routes outside the worktree):
 
 ```sh
 just live

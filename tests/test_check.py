@@ -2,6 +2,9 @@
 """Offline tests for `smolquint init` and `smolquint check` through fake seams."""
 
 import hashlib
+import io
+import json
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -18,8 +21,26 @@ from smolquint.workflows import Runtime
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
-EXPECTED_TWO_SPECS = 2
+EXPECTED_TWO_DOWNLOADS = 2
+EXPECTED_TWO_CALLS = 2
+EXPECTED_FOUR_CALLS = 4
 EXPECTED_THREE_SPECS = 3
+
+
+def _build_fake_evaluator_tar() -> bytes:
+    buf = io.BytesIO()
+    payload = b"#!/bin/sh\nexit 0\n"
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="quint_evaluator")
+        info.type = tarfile.REGTYPE
+        info.mode = 0o755
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+FAKE_EVALUATOR_TAR = _build_fake_evaluator_tar()
+FAKE_EVALUATOR_SHA256 = hashlib.sha256(FAKE_EVALUATOR_TAR).hexdigest()
 
 
 @pytest.fixture(autouse=True)
@@ -49,10 +70,49 @@ def _test_pin_set() -> PinSet:
         sha256=FAKE_QUINT_SHA256,
         filename="quint-macos-arm64",
     )
+    eval_linux = ArtifactPin(
+        name="rust-evaluator",
+        version="v0.8.0",
+        platform=Platform.LINUX_X86_64,
+        url="https://example.invalid/evaluator/v0.8.0/quint_evaluator-linux.tar.gz",
+        sha256=FAKE_EVALUATOR_SHA256,
+        filename="quint_evaluator-linux.tar.gz",
+    )
+    eval_darwin = ArtifactPin(
+        name="rust-evaluator",
+        version="v0.8.0",
+        platform=Platform.DARWIN_ARM64,
+        url="https://example.invalid/evaluator/v0.8.0/quint_evaluator-darwin.tar.gz",
+        sha256=FAKE_EVALUATOR_SHA256,
+        filename="quint_evaluator-darwin.tar.gz",
+    )
     return PinSet.create(
         quint_version="0.35.0",
         quint={Platform.LINUX_X86_64: linux_pin, Platform.DARWIN_ARM64: darwin_pin},
+        evaluator_version="v0.8.0",
+        evaluator={Platform.LINUX_X86_64: eval_linux, Platform.DARWIN_ARM64: eval_darwin},
     )
+
+
+def _passing_quint_handler(request: ProcessRequest) -> ProcessResult:
+    """Default handler that passes both `quint typecheck` and `quint test --out=...`."""
+    if len(request.argv) > 1 and request.argv[1] == "test":
+        for tok in request.argv:
+            if tok.startswith("--out="):
+                out_path = Path(tok.removeprefix("--out="))
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "stage": "testing",
+                            "passed": ["incrementTest"],
+                            "failed": [],
+                            "ignored": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                break
+    return ProcessResult(returncode=0, stdout="", stderr="")
 
 
 def _make_runtime(
@@ -65,11 +125,15 @@ def _make_runtime(
 ) -> tuple[Runtime, FakeDownloader, FakeProcessRunner]:
     pins = _test_pin_set()
     pin = pins.quint_for(platform)
+    eval_pin = pins.evaluator_for(platform)
+    payloads: dict[str, bytes] = {eval_pin.url: FAKE_EVALUATOR_TAR}
+    if payload is not None:
+        payloads[pin.url] = payload
     downloader = FakeDownloader(
-        payloads={pin.url: payload} if payload is not None else {},
+        payloads=payloads,
         errors={pin.url: download_error} if download_error is not None else {},
     )
-    runner = process_runner or FakeProcessRunner()
+    runner = process_runner or FakeProcessRunner(_passing_quint_handler)
     runtime = Runtime(
         platform=platform,
         cache_dir=tmp_path / "user-cache",
@@ -81,12 +145,13 @@ def _make_runtime(
 
 
 def test_cli_help_lists_init_check_and_version() -> None:
-    """`smolquint --help` documents `init`, `check`, and `version`."""
+    """`smolquint --help` documents `init`, `check`, `quint`, and `version`."""
     result = _cli_runner().invoke(cli_module.app, ["--help"], prog_name="smolquint")
 
     assert result.exit_code == 0, result.output
     assert "init" in result.stdout
     assert "check" in result.stdout
+    assert "quint" in result.stdout
     assert "version" in result.stdout
 
 
@@ -124,7 +189,7 @@ def test_cli_check_downloads_once_reuses_cache_and_runs_clean_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`smolquint check` downloads to user cache, typechecks with clean env, and reuses cache."""
+    """`smolquint check` downloads to user cache, typechecks + tests with clean env, and reuses."""
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
@@ -141,10 +206,11 @@ def test_cli_check_downloads_once_reuses_cache_and_runs_clean_env(
 
     assert first.exit_code == 0, first.output
     assert "PASS specs/counter.qnt" in first.stdout
+    assert "PASS test specs/counter.qnt (1 passed)" in first.stdout
     assert "1 passed, 0 failed" in first.stdout
     assert first.stderr == ""
-    assert len(downloader.calls) == 1
-    assert len(proc_runner.calls) == 1
+    assert len(downloader.calls) == EXPECTED_TWO_DOWNLOADS
+    assert len(proc_runner.calls) == EXPECTED_TWO_CALLS
 
     # Project directory must remain completely untouched by downloads or tool caches.
     after_entries = sorted(p.relative_to(project) for p in project.rglob("*"))
@@ -164,8 +230,8 @@ def test_cli_check_downloads_once_reuses_cache_and_runs_clean_env(
     second = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
 
     assert second.exit_code == 0, second.output
-    assert len(downloader.calls) == 1
-    assert len(proc_runner.calls) == EXPECTED_TWO_SPECS
+    assert len(downloader.calls) == EXPECTED_TWO_DOWNLOADS
+    assert len(proc_runner.calls) == EXPECTED_FOUR_CALLS
 
 
 def test_cli_check_runs_every_configured_spec_and_reports_each_failure(
@@ -319,7 +385,12 @@ def test_cli_check_fails_on_checksum_mismatch_and_leaves_no_usable_file(
     assert result.exit_code == 1
     assert "Checksum mismatch" in result.stderr
     assert proc_runner.calls == []
-    assert not any(p.is_file() for p in runtime.cache_dir.rglob("*") if runtime.cache_dir.exists())
+    cached_non_lock_files = [
+        p
+        for p in runtime.cache_dir.rglob("*")
+        if p.is_file() and p.relative_to(runtime.cache_dir).parts[0] != "locks"
+    ]
+    assert cached_non_lock_files == []
 
 
 def test_cli_check_reports_download_platform_and_tool_errors(

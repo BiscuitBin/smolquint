@@ -10,4 +10,6 @@ module counter {
   }
 
   val non_negative = count >= 0
+
+  run incrementTest = init.then(step).expect(count == 1)
 }

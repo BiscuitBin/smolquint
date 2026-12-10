@@ -49,5 +49,8 @@ Add the new record to the index below.
 | [0013](0013-per-user-tool-cache.md) | Per-user tool cache keyed by version and checksum |
 | [0014](0014-single-shipped-pin-set.md) | One shipped pin set per release |
 | [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes |
+| [0016](0016-quint-passthrough-evaluator-and-spec-tests.md) | Quint passthrough (`StdioMode.INHERIT`), pre-installed Rust evaluator in project `QUINT_HOME`, and `smolquint check` spec tests |
+| [0017](0017-dual-install-routes-and-fixture-testing.md) | Dual installation routes (`uvx`/`pipx` and Python dev dependency) and offline/live fixture testing |
+| [0018](0018-doctor-and-capability-checks.md) | `smolquint doctor`, virtualization probe seam, and Studio capability checks |
 | [0019](0019-explicit-verify-config.md) | Explicit `smolquint.toml` verify config over naming conventions |
-| [0020](0020-verify-lifecycle-and-exit-codes.md) | Verify server lifecycle, port allocation, archive cache, and exit codes |
+| [0020](0020-verify-lifecycle-and-exit-codes.md) | Verify server lifecycle, port allocation, `QUINT_HOME` wiring, and exit codes |

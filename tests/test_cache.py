@@ -1,24 +1,33 @@
 # Copyright 2026 Steven Cutting
 """Tests for the per-user tool cache, checksum verification, recovery, and containment."""
 
+import fcntl
 import hashlib
 import io
 import os
 import stat
 import tarfile
+import threading
 from pathlib import Path
 
 import pytest
 
-from smolquint.cache import CacheState, ToolCache, resolve_cache_dir, sha256_file
+from smolquint.cache import (
+    CacheInspection,
+    CacheState,
+    ToolCache,
+    resolve_cache_dir,
+    sha256_file,
+)
 from smolquint.errors import (
     ArchiveError,
+    CacheError,
     CacheLocationError,
     ChecksumMismatchError,
     DownloadError,
 )
 from smolquint.fakes import FakeDownloader
-from smolquint.pins import ArtifactPin, Platform
+from smolquint.pins import ArtifactKind, ArtifactPin, Platform
 
 EXPECTED_TWO_DOWNLOADS = 2
 NON_EXEC_FILE_MODE = 0o644
@@ -300,240 +309,334 @@ def test_cached_binary_without_exec_bit_reports_corrupt_and_restores_mode(tmp_pa
     installed = cache.ensure_binary(pin)
     installed.chmod(NON_EXEC_FILE_MODE)
     assert cache.inspect_binary(pin) is CacheState.CORRUPT
+    inspection = cache.inspect(pin)
+    assert inspection.state is CacheState.CORRUPT
+    assert inspection.reason is not None
+    assert "executable" in inspection.reason
+    assert cache.artifact_path(pin) == cache.binary_path(pin)
 
     restored = cache.ensure_binary(pin)
     assert restored == installed
     assert os.access(restored, os.X_OK)
     assert cache.inspect_binary(pin) is CacheState.VALID
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
     assert len(downloader.calls) == 1
 
 
-def _build_tgz(entries: list[tuple[tarfile.TarInfo, bytes | None]]) -> bytes:
-    """Build an in-memory `.tar.gz` archive from explicit TarInfo entries."""
+def _build_tar_gz(entries: list[tuple[tarfile.TarInfo, bytes | None]]) -> bytes:
+    """Create an in-memory gzipped tar archive from explicit TarInfo entries."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for info, data in entries:
-            if data is not None:
+            if data is None:
+                tf.addfile(info)
+            else:
                 info.size = len(data)
                 tf.addfile(info, io.BytesIO(data))
-            else:
-                tf.addfile(info)
     return buf.getvalue()
 
 
-def _tar_dir(name: str, mode: int = 0o755) -> tuple[tarfile.TarInfo, None]:
-    info = tarfile.TarInfo(name=name)
-    info.type = tarfile.DIRTYPE
-    info.mode = mode
-    return info, None
-
-
-def _tar_file(name: str, data: bytes, mode: int = 0o644) -> tuple[tarfile.TarInfo, bytes]:
-    info = tarfile.TarInfo(name=name)
+def _evaluator_tar_bytes(binary_bytes: bytes = b"#!/bin/sh\nexit 0\n", mode: int = 0o755) -> bytes:
+    info = tarfile.TarInfo(name="quint_evaluator")
     info.type = tarfile.REGTYPE
     info.mode = mode
-    return info, data
-
-
-def _tar_symlink(name: str, target: str) -> tuple[tarfile.TarInfo, None]:
-    info = tarfile.TarInfo(name=name)
-    info.type = tarfile.SYMTYPE
-    info.linkname = target
-    return info, None
-
-
-def _tar_pax_file(name: str, pax_path: str, data: bytes) -> tuple[tarfile.TarInfo, bytes]:
-    info = tarfile.TarInfo(name=name)
-    info.type = tarfile.REGTYPE
-    info.mode = 0o644
-    info.pax_headers = {"path": pax_path}
-    return info, data
-
-
-def _tar_hardlink(name: str, target: str) -> tuple[tarfile.TarInfo, None]:
-    info = tarfile.TarInfo(name=name)
-    info.type = tarfile.LNKTYPE
-    info.linkname = target
-    return info, None
-
-
-def _tar_fifo(name: str) -> tuple[tarfile.TarInfo, None]:
-    info = tarfile.TarInfo(name=name)
-    info.type = tarfile.FIFOTYPE
-    return info, None
+    return _build_tar_gz([(info, binary_bytes)])
 
 
 def _sample_archive_pin(
     archive_bytes: bytes,
     *,
-    name: str = "apalache",
-    version: str = "0.62.4",
-    platform: Platform | None = None,
-    entrypoint: str | None = "apalache/bin/apalache-mc",
+    version: str = "v0.8.0",
+    required_executables: tuple[Path, ...] = (Path("quint_evaluator"),),
 ) -> ArtifactPin:
     return ArtifactPin(
-        name=name,
+        name="rust-evaluator",
         version=version,
-        platform=platform,
-        url=f"https://example.invalid/{name}-{version}.tgz",
+        platform=Platform.LINUX_X86_64,
+        url=f"https://example.invalid/{version}/quint_evaluator.tar.gz",
         sha256=hashlib.sha256(archive_bytes).hexdigest(),
-        filename=f"{name}.tgz",
-        entrypoint=entrypoint,
-    )
-
-
-def _valid_apalache_archive() -> bytes:
-    return _build_tgz(
-        [
-            _tar_dir("apalache"),
-            _tar_dir("apalache/bin"),
-            _tar_dir("apalache/lib"),
-            _tar_file("apalache/bin/apalache-mc", b"#!/bin/sh\necho apalache\n", mode=0o755),
-            _tar_file("apalache/lib/apalache.jar", b"jar-bytes", mode=0o644),
-            _tar_symlink("apalache/bin/apalache-link", "apalache-mc"),
-        ]
+        filename="quint_evaluator.tar.gz",
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=required_executables,
     )
 
 
 def test_ensure_archive_downloads_verifies_extracts_and_reuses_cache(tmp_path: Path) -> None:
-    """First archive run downloads, verifies SHA-256, extracts safely, and reuses cache."""
-    archive_bytes = _valid_apalache_archive()
+    """Archive is SHA-256 verified before extraction, keeps exec bits, and reuses cache."""
+    binary_bytes = b"#!/bin/sh\necho fake-evaluator\n"
+    archive_bytes = _evaluator_tar_bytes(binary_bytes)
     pin = _sample_archive_pin(archive_bytes)
     downloader = FakeDownloader({pin.url: archive_bytes})
     cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
 
-    assert cache.inspect_archive(pin) is CacheState.MISSING
+    required = (Path("quint_evaluator"),)
+    assert cache.artifact_path(pin) == cache.archive_dir(pin)
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.MISSING)
 
-    first_tree = cache.ensure_archive(pin)
+    first_dir = cache.ensure_archive(pin, required_executables=required)
 
-    assert first_tree == cache.archive_dir(pin)
-    assert "any" in first_tree.parts
-    assert pin.version in first_tree.parts
-    assert pin.sha256 in first_tree.parts
-    launcher = first_tree / "apalache" / "bin" / "apalache-mc"
-    jar = first_tree / "apalache" / "lib" / "apalache.jar"
-    link = first_tree / "apalache" / "bin" / "apalache-link"
-    assert launcher.is_file()
-    assert os.access(launcher, os.X_OK)
-    assert jar.read_bytes() == b"jar-bytes"
-    assert not os.access(jar, os.X_OK)
-    assert link.is_symlink()
-    assert str(link.readlink()) == "apalache-mc"
+    assert first_dir == cache.archive_dir(pin)
+    evaluator_bin = first_dir / "quint_evaluator"
+    assert evaluator_bin.is_file()
+    assert not evaluator_bin.is_symlink()
+    assert os.access(evaluator_bin, os.X_OK)
+    assert evaluator_bin.read_bytes() == binary_bytes
     assert len(downloader.calls) == 1
-    assert cache.inspect_archive(pin) is CacheState.VALID
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
     assert list((tmp_path / "cache" / "staging").iterdir()) == []
 
-    second_tree = cache.ensure_archive(pin)
-    assert second_tree == first_tree
+    second_dir = cache.ensure_archive(pin, required_executables=required)
+
+    assert second_dir == first_dir
     assert len(downloader.calls) == 1
+
+
+def test_ensure_archive_allows_contained_relative_symlink_and_subdirectories(
+    tmp_path: Path,
+) -> None:
+    """Archives with subdirectories and contained relative symlinks extract cleanly."""
+    dir_info = tarfile.TarInfo(name="bin")
+    dir_info.type = tarfile.DIRTYPE
+    dir_info.mode = 0o755
+
+    empty_dir = tarfile.TarInfo(name="empty_dir")
+    empty_dir.type = tarfile.DIRTYPE
+    empty_dir.mode = 0o755
+
+    file_info = tarfile.TarInfo(name="bin/real_tool")
+    file_info.type = tarfile.REGTYPE
+    file_info.mode = 0o755
+
+    link_info = tarfile.TarInfo(name="tool_link")
+    link_info.type = tarfile.SYMTYPE
+    link_info.linkname = "bin/real_tool"
+
+    archive_bytes = _build_tar_gz(
+        [(dir_info, None), (empty_dir, None), (file_info, b"#!/bin/sh\n"), (link_info, None)]
+    )
+    pin = _sample_archive_pin(archive_bytes, required_executables=(Path("bin/real_tool"),))
+    cache = ToolCache(
+        cache_dir=tmp_path / "cache",
+        downloader=FakeDownloader({pin.url: archive_bytes}),
+    )
+
+    extracted = cache.ensure_archive(pin, required_executables=(Path("bin/real_tool"),))
+    assert (extracted / "bin" / "real_tool").is_file()
+    assert (extracted / "empty_dir").is_dir()
+    assert (extracted / "tool_link").is_symlink()
+    assert (extracted / "tool_link").readlink() == Path("bin/real_tool")
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
+
+
+def _install_structured_archive(tmp_path: Path) -> tuple[ToolCache, ArtifactPin, Path]:
+    """Install a small archive with dirs, an executable file, and a contained symlink."""
+    dir_info = tarfile.TarInfo(name="bin")
+    dir_info.type = tarfile.DIRTYPE
+    dir_info.mode = 0o755
+
+    empty_dir = tarfile.TarInfo(name="lib")
+    empty_dir.type = tarfile.DIRTYPE
+    empty_dir.mode = 0o755
+
+    file_info = tarfile.TarInfo(name="bin/real_tool")
+    file_info.type = tarfile.REGTYPE
+    file_info.mode = 0o755
+
+    link_info = tarfile.TarInfo(name="tool_link")
+    link_info.type = tarfile.SYMTYPE
+    link_info.linkname = "bin/real_tool"
+
+    archive_bytes = _build_tar_gz(
+        [(dir_info, None), (empty_dir, None), (file_info, b"#!/bin/sh\n"), (link_info, None)]
+    )
+    pin = _sample_archive_pin(archive_bytes, required_executables=(Path("bin/real_tool"),))
+    cache = ToolCache(
+        cache_dir=tmp_path / "cache",
+        downloader=FakeDownloader({pin.url: archive_bytes}),
+    )
+    extracted = cache.ensure_archive(pin, required_executables=(Path("bin/real_tool"),))
+    return cache, pin, extracted
+
+
+def test_archive_inspect_detects_extra_and_missing_entries_with_reasons(tmp_path: Path) -> None:
+    """Added or missing files, dirs, and symlinks in an extracted archive report CORRUPT."""
+    cache, pin, extracted = _install_structured_archive(tmp_path)
+
+    stray_file = extracted / "stray.txt"
+    stray_file.write_text("injected\n", encoding="utf-8")
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "stray.txt" in res.reason
+    stray_file.unlink()
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
+
+    extra_dir = extracted / "extra_dir"
+    extra_dir.mkdir()
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "extra_dir" in res.reason
+    extra_dir.rmdir()
+
+    extra_link = extracted / "extra_link"
+    extra_link.symlink_to("bin/real_tool")
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "extra_link" in res.reason
+    extra_link.unlink()
+
+    (extracted / "lib").rmdir()
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "lib" in res.reason
+    (extracted / "lib").mkdir()
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
+
+
+def test_archive_inspect_detects_tampered_symlinks_exec_and_fifo_with_reasons(
+    tmp_path: Path,
+) -> None:
+    """Tampered or missing symlinks, lost `+x`, and injected FIFOs report CORRUPT with reasons."""
+    cache, pin, extracted = _install_structured_archive(tmp_path)
+
+    link = extracted / "tool_link"
+    link.unlink()
+    link.symlink_to("../outside")
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "tool_link" in res.reason
+    link.unlink()
+
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "tool_link" in res.reason
+    link.symlink_to("bin/real_tool")
+
+    (extracted / "bin" / "real_tool").chmod(NON_EXEC_FILE_MODE)
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "executable" in res.reason
+    (extracted / "bin" / "real_tool").chmod(0o755)
+
+    fifo = extracted / "pipe_in_archive"
+    os.mkfifo(fifo)
+    res = cache.inspect(pin)
+    assert res.state is CacheState.CORRUPT
+    assert res.reason is not None
+    assert "pipe_in_archive" in res.reason
+    fifo.unlink()
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
 
 
 def test_ensure_archive_checksum_mismatch_rejects_before_extraction(tmp_path: Path) -> None:
-    """Archive checksum mismatch fails cleanly without extracting or leaving staged files."""
-    pin = _sample_archive_pin(_valid_apalache_archive())
-    downloader = FakeDownloader({pin.url: b"tampered-archive"})
-    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
+    """A tampered archive fails SHA-256 verification without extracting or leaving cache files."""
+    expected_bytes = _evaluator_tar_bytes(b"good")
+    tampered_bytes = _evaluator_tar_bytes(b"bad")
+    pin = _sample_archive_pin(expected_bytes)
+    cache = ToolCache(
+        cache_dir=tmp_path / "cache",
+        downloader=FakeDownloader({pin.url: tampered_bytes}),
+    )
 
     with pytest.raises(ChecksumMismatchError):
-        cache.ensure_archive(pin)
+        cache.ensure_archive(pin, required_executables=(Path("quint_evaluator"),))
 
-    assert not cache.archive_bundle_dir(pin).exists()
-    assert cache.inspect_archive(pin) is CacheState.MISSING
+    assert not cache.archive_dir(pin).exists()
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.MISSING)
     assert list((tmp_path / "cache" / "staging").iterdir()) == []
 
 
-@pytest.mark.parametrize(
-    ("label", "entries", "match"),
-    [
+def _unsafe_archive_cases() -> list[tuple[str, bytes, str]]:
+    abs_info = tarfile.TarInfo(name="/etc/evil")
+    abs_info.type = tarfile.REGTYPE
+    abs_info.mode = 0o755
+
+    dotdot_info = tarfile.TarInfo(name="../escape")
+    dotdot_info.type = tarfile.REGTYPE
+    dotdot_info.mode = 0o755
+
+    abs_sym = tarfile.TarInfo(name="bad_link")
+    abs_sym.type = tarfile.SYMTYPE
+    abs_sym.linkname = "/etc/passwd"
+
+    rel_escape_sym = tarfile.TarInfo(name="sub/bad_link")
+    rel_escape_sym.type = tarfile.SYMTYPE
+    rel_escape_sym.linkname = "../../outside"
+
+    # Lexical-bypass symlink chains: `x -> .` then `L -> x/..` (and reverse order).
+    dot_sym = tarfile.TarInfo(name="x")
+    dot_sym.type = tarfile.SYMTYPE
+    dot_sym.linkname = "."
+    chain_escape_sym = tarfile.TarInfo(name="L")
+    chain_escape_sym.type = tarfile.SYMTYPE
+    chain_escape_sym.linkname = "x/.."
+
+    hardlink = tarfile.TarInfo(name="hard_link")
+    hardlink.type = tarfile.LNKTYPE
+    hardlink.linkname = "quint_evaluator"
+
+    fifo = tarfile.TarInfo(name="pipe_node")
+    fifo.type = tarfile.FIFOTYPE
+
+    other_file = tarfile.TarInfo(name="other_file")
+    other_file.type = tarfile.REGTYPE
+    other_file.mode = 0o755
+
+    manifest_collision = tarfile.TarInfo(name=".smolquint-archive.json")
+    manifest_collision.type = tarfile.REGTYPE
+    manifest_collision.mode = 0o644
+
+    sym_dir = tarfile.TarInfo(name="sub")
+    sym_dir.type = tarfile.SYMTYPE
+    sym_dir.linkname = "."
+    through_sym = tarfile.TarInfo(name="sub/quint_evaluator")
+    through_sym.type = tarfile.REGTYPE
+    through_sym.mode = 0o755
+
+    return [
+        ("absolute-path", _build_tar_gz([(abs_info, b"x")]), "absolute"),
+        ("dotdot-traversal", _build_tar_gz([(dotdot_info, b"x")]), r"\.\."),
+        ("absolute-symlink", _build_tar_gz([(abs_sym, None)]), "symlink"),
+        ("escaping-symlink", _build_tar_gz([(rel_escape_sym, None)]), "symlink"),
         (
-            "absolute-path",
-            [_tar_file("/etc/evil", b"x", mode=0o755)],
-            "absolute",
-        ),
-        (
-            "dotdot-traversal",
-            [_tar_file("apalache/../../evil", b"x", mode=0o755)],
-            "escapes",
-        ),
-        (
-            "nul-in-name",
-            [_tar_pax_file("apalache/bad", "apalache/bad\x00name", b"x")],
-            "NUL",
-        ),
-        (
-            "hard-link",
-            [
-                _tar_file("apalache/bin/apalache-mc", b"#!/bin/sh\n", mode=0o755),
-                _tar_hardlink("apalache/bin/hard", "apalache/bin/apalache-mc"),
-            ],
-            "hard link",
-        ),
-        (
-            "fifo-member",
-            [_tar_fifo("apalache/pipe")],
-            "unsupported member",
-        ),
-        (
-            "absolute-symlink",
-            [_tar_symlink("apalache/bin/escape", "/etc/passwd")],
+            "chained-symlink-escape-forward",
+            _build_tar_gz([(dot_sym, None), (chain_escape_sym, None)]),
             "symlink",
         ),
         (
-            "escaping-symlink",
-            [_tar_symlink("apalache/bin/escape", "../../../outside")],
+            "chained-symlink-escape-reverse",
+            _build_tar_gz([(chain_escape_sym, None), (dot_sym, None)]),
             "symlink",
         ),
+        ("symlink-ancestor", _build_tar_gz([(sym_dir, None), (through_sym, b"x")]), "symlink"),
+        ("hard-link", _build_tar_gz([(hardlink, None)]), "hard link"),
+        ("fifo-member", _build_tar_gz([(fifo, None)]), "unsupported"),
+        ("manifest-collision", _build_tar_gz([(manifest_collision, b"{}")]), "reserved manifest"),
+        ("malformed-bytes", b"not-a-tar-gz", "Failed to extract"),
+        ("missing-required", _build_tar_gz([(other_file, b"x")]), "quint_evaluator"),
         (
-            "chained-escaping-symlink",
-            [
-                _tar_dir("apalache"),
-                _tar_dir("apalache/a"),
-                _tar_dir("apalache/b"),
-                _tar_symlink("apalache/b/out", "../.."),
-                _tar_symlink("apalache/a/hop", "../b/out/../outside"),
-            ],
-            "symlink",
-        ),
-        (
-            "symlink-loop",
-            [
-                _tar_dir("apalache"),
-                _tar_symlink("apalache/a", "b"),
-                _tar_symlink("apalache/b", "a"),
-            ],
-            "symlink",
-        ),
-        (
-            "nested-under-symlink",
-            [
-                _tar_dir("apalache"),
-                _tar_dir("apalache/real"),
-                _tar_symlink("apalache/link", "real"),
-                _tar_file("apalache/link/file.txt", b"hi"),
-            ],
-            "symlink",
-        ),
-        (
-            "missing-entrypoint",
-            [_tar_file("apalache/lib/apalache.jar", b"jar")],
-            "entrypoint",
-        ),
-        (
-            "non-executable-entrypoint",
-            [_tar_file("apalache/bin/apalache-mc", b"#!/bin/sh\n", mode=0o644)],
+            "non-executable-required",
+            _evaluator_tar_bytes(b"data", mode=NON_EXEC_FILE_MODE),
             "executable",
         ),
-    ],
-)
-def test_ensure_archive_rejects_unsafe_or_invalid_archives(
+    ]
+
+
+@pytest.mark.parametrize(("case_name", "archive_bytes", "match"), _unsafe_archive_cases())
+def test_ensure_archive_rejects_unsafe_or_malformed_archives(
     tmp_path: Path,
-    label: str,
-    entries: list[tuple[tarfile.TarInfo, bytes | None]],
+    case_name: str,
+    archive_bytes: bytes,
     match: str,
 ) -> None:
-    """Unsafe archive members or missing/non-executable entrypoints raise ArchiveError."""
-    del label
-    archive_bytes = _build_tgz(entries)
+    """Unsafe or invalid archives raise ArchiveError and leave nothing usable in cache."""
+    del case_name
     pin = _sample_archive_pin(archive_bytes)
     cache = ToolCache(
         cache_dir=tmp_path / "cache",
@@ -541,190 +644,291 @@ def test_ensure_archive_rejects_unsafe_or_invalid_archives(
     )
 
     with pytest.raises(ArchiveError, match=match):
-        cache.ensure_archive(pin)
+        cache.ensure_archive(pin, required_executables=(Path("quint_evaluator"),))
 
-    assert not cache.archive_bundle_dir(pin).exists()
-    assert cache.inspect_archive(pin) is CacheState.MISSING
-    assert list((tmp_path / "cache" / "staging").iterdir()) == []
-
-
-def test_ensure_archive_rejects_corrupt_gzip_bytes(tmp_path: Path) -> None:
-    """Corrupt non-gzip archive bytes raise ArchiveError and clean staging."""
-    bad_bytes = b"not-a-valid-tar-gz"
-    pin = _sample_archive_pin(bad_bytes)
-    cache = ToolCache(
-        cache_dir=tmp_path / "cache",
-        downloader=FakeDownloader({pin.url: bad_bytes}),
-    )
-
-    with pytest.raises(ArchiveError, match="Failed to extract"):
-        cache.ensure_archive(pin)
-
-    assert not cache.archive_bundle_dir(pin).exists()
+    assert not cache.archive_dir(pin).exists()
     assert list((tmp_path / "cache" / "staging").iterdir()) == []
 
 
 def test_corrupted_cached_archive_recovers_by_removing_and_redownloading(tmp_path: Path) -> None:
-    """Modified file, stray file, missing file, bad manifest, or symlink bundle all recover."""
-    archive_bytes = _valid_apalache_archive()
+    """Tampered files, symlinks, or bad manifests in cached archives recover cleanly."""
+    archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho ok\n")
     pin = _sample_archive_pin(archive_bytes)
     downloader = FakeDownloader({pin.url: archive_bytes})
     cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
+    required = (Path("quint_evaluator"),)
 
-    tree = cache.ensure_archive(pin)
-    assert len(downloader.calls) == 1
+    installed = cache.ensure_archive(pin, required_executables=required)
+    (installed / "quint_evaluator").write_bytes(b"tampered")
+    corrupt_check = cache.inspect(pin)
+    assert corrupt_check.state is CacheState.CORRUPT
+    assert corrupt_check.reason is not None
 
-    # 1. Tamper with an extracted file's contents.
-    (tree / "apalache" / "lib" / "apalache.jar").write_bytes(b"tampered")
-    assert cache.inspect_archive(pin) is CacheState.CORRUPT
-    cache.ensure_archive(pin)
-    assert (tree / "apalache" / "lib" / "apalache.jar").read_bytes() == b"jar-bytes"
+    recovered = cache.ensure_archive(pin, required_executables=required)
+    assert recovered == installed
+    assert (recovered / "quint_evaluator").read_bytes() == b"#!/bin/sh\necho ok\n"
     assert len(downloader.calls) == EXPECTED_TWO_DOWNLOADS
 
-    # 2. Drop an unexpected stray file into the tree.
-    (tree / "stray.txt").write_text("junk\n", encoding="utf-8")
-    assert cache.inspect_archive(pin) is CacheState.CORRUPT
-    cache.ensure_archive(pin)
-    assert not (tree / "stray.txt").exists()
+    # Corrupt by replacing target dir with a symlink pointing outside.
+    outside_dir = tmp_path / "outside-eval"
+    outside_dir.mkdir()
+    import shutil  # noqa: PLC0415  Test helper to simulate corrupt cache entry.
 
-    # 3. Corrupt manifest.json.
-    (cache.archive_bundle_dir(pin) / "manifest.json").write_text("{bad json", encoding="utf-8")
-    assert cache.inspect_archive(pin) is CacheState.CORRUPT
-    cache.ensure_archive(pin)
-    assert cache.inspect_archive(pin) is CacheState.VALID
+    shutil.rmtree(installed)
+    installed.symlink_to(outside_dir)
+    symlink_check = cache.inspect(pin)
+    assert symlink_check.state is CacheState.CORRUPT
+    assert symlink_check.reason is not None
 
-    # 4. Strip +x on an executable file without tampering bytes -> restores mode offline.
-    calls_before_chmod = len(downloader.calls)
-    launcher = tree / "apalache" / "bin" / "apalache-mc"
-    launcher.chmod(NON_EXEC_FILE_MODE)
-    assert cache.inspect_archive(pin) is CacheState.CORRUPT
-    cache.ensure_archive(pin)
-    assert os.access(launcher, os.X_OK)
-    assert cache.inspect_archive(pin) is CacheState.VALID
-    assert len(downloader.calls) == calls_before_chmod
+    recovered_again = cache.ensure_archive(pin, required_executables=required)
+    assert not recovered_again.is_symlink()
+    assert (recovered_again / "quint_evaluator").is_file()
+    assert outside_dir.is_dir()
 
 
-def test_archive_download_failure_reuses_concurrently_published_valid_bundle(
+def test_cache_flock_serializes_concurrent_ensure_binary(tmp_path: Path) -> None:
+    """`ensure_binary` holds per-artifact flock and re-checks validity under the lock."""
+    bin_payload = b"#!/bin/sh\necho peer-bin\n"
+    bin_pin = _sample_pin(bin_payload)
+    cache_dir = tmp_path / "cache"
+    bin_downloader = FakeDownloader({bin_pin.url: bin_payload})
+    bin_cache = ToolCache(cache_dir=cache_dir, downloader=bin_downloader)
+    bin_target = bin_cache.binary_path(bin_pin)
+    bin_target.parent.mkdir(parents=True, exist_ok=True)
+    bin_target.write_bytes(b"stale-corrupt")
+
+    locks_dir = cache_dir / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    bin_lock_path = locks_dir / f"{bin_pin.name}-{bin_pin.sha256}"
+    waiter_result: list[Path] = []
+    started = threading.Event()
+
+    with bin_lock_path.open("a+b") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        def _wait_bin() -> None:
+            started.set()
+            waiter_result.append(bin_cache.ensure_binary(bin_pin))
+
+        worker = threading.Thread(target=_wait_bin)
+        worker.start()
+        assert started.wait(timeout=5.0)
+        # Peer publishes valid binary while holding lock; waiter must not delete or re-download.
+        bin_target.write_bytes(bin_payload)
+        bin_target.chmod(0o755)
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert waiter_result == [bin_target]
+    assert bin_downloader.calls == []
+    assert bin_cache.inspect(bin_pin) == CacheInspection(state=CacheState.VALID)
+
+
+def test_cache_flock_serializes_concurrent_ensure_archive(tmp_path: Path) -> None:
+    """`ensure_archive` holds per-artifact flock and re-checks validity under the lock."""
+    import shutil  # noqa: PLC0415  Copy pre-seeded archive under lock.
+
+    cache_dir = tmp_path / "cache"
+    locks_dir = cache_dir / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho peer-eval\n")
+    arch_pin = _sample_archive_pin(archive_bytes)
+    required = (Path("quint_evaluator"),)
+    seed_cache = ToolCache(
+        cache_dir=tmp_path / "seed-cache",
+        downloader=FakeDownloader({arch_pin.url: archive_bytes}),
+    )
+    seeded_dir = seed_cache.ensure_archive(arch_pin, required_executables=required)
+
+    arch_downloader = FakeDownloader({arch_pin.url: archive_bytes})
+    arch_cache = ToolCache(cache_dir=cache_dir, downloader=arch_downloader)
+    arch_target = arch_cache.archive_dir(arch_pin)
+    arch_lock_path = locks_dir / f"{arch_pin.name}-{arch_pin.sha256}"
+    arch_result: list[Path] = []
+    arch_started = threading.Event()
+
+    with arch_lock_path.open("a+b") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        def _wait_arch() -> None:
+            arch_started.set()
+            arch_result.append(arch_cache.ensure_archive(arch_pin, required_executables=required))
+
+        arch_worker = threading.Thread(target=_wait_arch)
+        arch_worker.start()
+        assert arch_started.wait(timeout=5.0)
+        arch_target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(seeded_dir, arch_target)
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    arch_worker.join(timeout=5.0)
+    assert not arch_worker.is_alive()
+    assert arch_result == [arch_target]
+    assert arch_downloader.calls == []
+    assert arch_cache.inspect(arch_pin) == CacheInspection(state=CacheState.VALID)
+
+
+def test_publish_oserror_is_wrapped_in_cache_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw OSErrors during publish replace/rename are wrapped in CacheError (SmolquintError)."""
+    bin_payload = b"#!/bin/sh\necho ok\n"
+    bin_pin = _sample_pin(bin_payload)
+    bin_cache = ToolCache(
+        cache_dir=tmp_path / "bin-cache",
+        downloader=FakeDownloader({bin_pin.url: bin_payload}),
+    )
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        del self, target
+        msg = "simulated EXDEV on replace"
+        raise OSError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", fail_replace)
+        with pytest.raises(CacheError, match="Failed to publish"):
+            bin_cache.ensure_binary(bin_pin)
+    assert list((tmp_path / "bin-cache" / "staging").iterdir()) == []
+
+    archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho ok\n")
+    arch_pin = _sample_archive_pin(archive_bytes)
+    arch_cache = ToolCache(
+        cache_dir=tmp_path / "arch-cache",
+        downloader=FakeDownloader({arch_pin.url: archive_bytes}),
+    )
+
+    def fail_rename(self: Path, target: Path) -> Path:
+        del self, target
+        msg = "simulated EXDEV on rename"
+        raise OSError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "rename", fail_rename)
+        with pytest.raises(CacheError, match="Failed to publish"):
+            arch_cache.ensure_archive(arch_pin, required_executables=(Path("quint_evaluator"),))
+    assert list((tmp_path / "arch-cache" / "staging").iterdir()) == []
+
+
+def test_ensure_project_quint_home_and_generic_link_helper(
     tmp_path: Path,
 ) -> None:
-    """A transient DownloadError reuses a valid bundle published concurrently by a peer."""
-    archive_bytes = _valid_apalache_archive()
-    pin = _sample_archive_pin(archive_bytes)
-    cache_dir = tmp_path / "cache"
-
-    # Prepare a valid peer bundle in a separate cache to copy atomically during the simulated race.
-    peer_cache = ToolCache(
-        cache_dir=tmp_path / "peer-cache",
-        downloader=FakeDownloader({pin.url: archive_bytes}),
-    )
-    peer_cache.ensure_archive(pin)
-    peer_bundle = peer_cache.archive_bundle_dir(pin)
-
-    probe = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader())
-    target_bundle = probe.archive_bundle_dir(pin)
-
-    class _RacingDownloader:
-        def download(self, url: str, destination: Path) -> None:
-            del url, destination
-            import shutil  # noqa: PLC0415  Local test helper import.
-
-            target_bundle.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(peer_bundle, target_bundle, symlinks=True)
-            msg = "network blip"
-            raise DownloadError(msg)
-
-    cache = ToolCache(cache_dir=cache_dir, downloader=_RacingDownloader())
-    tree = cache.ensure_archive(pin)
-    assert tree == cache.archive_dir(pin)
-    assert cache.inspect_archive(pin) is CacheState.VALID
-    assert list((cache_dir / "staging").iterdir()) == []
-
-
-def test_archive_corruption_variants_and_dot_root_entry(tmp_path: Path) -> None:
-    """Symlink bundles, bad manifest schemas, missing tree dir, and `.` tar roots work cleanly."""
-    archive_bytes = _build_tgz(
-        [
-            _tar_dir("."),
-            _tar_file("./tool/run.sh", b"#!/bin/sh\necho ok\n", mode=0o755),
-        ]
-    )
-    pin = _sample_archive_pin(archive_bytes, name="tool", version="1.0.0", entrypoint=None)
+    """Project and global QUINT_HOME support generic tool linking and evaluator setup."""
+    archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho eval\n")
+    pin = _sample_archive_pin(archive_bytes, version="v0.8.0")
     downloader = FakeDownloader({pin.url: archive_bytes})
-    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
+    cache_dir = tmp_path / "user-cache"
+    cache = ToolCache(cache_dir=cache_dir, downloader=downloader)
 
-    tree = cache.ensure_archive(pin)
-    assert (tree / "tool" / "run.sh").is_file()
-    bundle = cache.archive_bundle_dir(pin)
-    manifest_path = bundle / "manifest.json"
+    proj_a = tmp_path / "project-a"
+    proj_b = tmp_path / "project-b"
+    proj_a.mkdir()
+    proj_b.mkdir()
 
-    # Bad manifest shapes all report CORRUPT.
-    for bad_manifest in (
-        '{"archive_sha256": "wrong", "dirs": [], "files": {}, "symlinks": {}}',
-        (
-            f'{{"archive_sha256": "{pin.sha256}", "dirs": "not-a-list", '
-            f'"files": {{}}, "symlinks": {{}}}}'
-        ),
-        f'{{"archive_sha256": "{pin.sha256}", "dirs": [], "files": "bad", "symlinks": {{}}}}',
-        f'{{"archive_sha256": "{pin.sha256}", "dirs": [], "files": {{"a": 1}}, "symlinks": {{}}}}',
-        (
-            f'{{"archive_sha256": "{pin.sha256}", "dirs": [], '
-            f'"files": {{"a": {{"sha256": 123, "executable": true}}}}, "symlinks": {{}}}}'
-        ),
-        (
-            f'{{"archive_sha256": "{pin.sha256}", "dirs": ["tool"], '
-            f'"files": {{"tool/run.sh": {{"sha256": "abc", "executable": true}}}}, '
-            f'"symlinks": {{"escape": "/etc/passwd"}}}}'
-        ),
-    ):
-        manifest_path.write_text(bad_manifest, encoding="utf-8")
-        assert cache.inspect_archive(pin) is CacheState.CORRUPT
+    qh_a = cache.ensure_project_quint_home(proj_a, evaluator_pin=pin)
+    qh_b = cache.ensure_project_quint_home(proj_b, evaluator_pin=pin)
+    qh_global = cache.ensure_project_quint_home(None, evaluator_pin=pin)
 
-    # Replacing bundle with a symlink to an outside directory reports CORRUPT and recovers.
-    outside = tmp_path / "outside-dir"
-    outside.mkdir()
-    import shutil  # noqa: PLC0415  Local test cleanup import.
+    assert qh_a != qh_b
+    assert qh_global == (cache_dir / "global" / "quint-home").resolve()
+    assert qh_a.is_relative_to(cache_dir.resolve())
+    assert qh_b.is_relative_to(cache_dir.resolve())
+    assert not qh_a.is_relative_to(proj_a.resolve())
+    assert list(proj_a.iterdir()) == []
+    assert list(proj_b.iterdir()) == []
 
-    shutil.rmtree(bundle)
-    bundle.symlink_to(outside)
-    assert cache.inspect_archive(pin) is CacheState.CORRUPT
-    cache.ensure_archive(pin)
-    assert not bundle.is_symlink()
-    assert cache.inspect_archive(pin) is CacheState.VALID
+    eval_a = qh_a / "rust-evaluator-v0.8.0" / "quint_evaluator"
+    eval_b = qh_b / "rust-evaluator-v0.8.0" / "quint_evaluator"
+    eval_global = qh_global / "rust-evaluator-v0.8.0" / "quint_evaluator"
+    assert eval_a.is_file()
+    assert eval_b.is_file()
+    assert eval_global.is_file()
+    assert os.access(eval_a, os.X_OK)
+    assert len(downloader.calls) == 1
 
-    # Replacing tree with a regular file reports CORRUPT and recovers.
-    shutil.rmtree(tree)
-    tree.write_text("not a dir\n", encoding="utf-8")
-    assert cache.inspect_archive(pin) is CacheState.CORRUPT
-    cache.ensure_archive(pin)
-    assert cache.inspect_archive(pin) is CacheState.VALID
-
-
-def test_archive_concurrent_rename_race_reuses_peer_bundle(tmp_path: Path) -> None:
-    """If a peer publishes a valid bundle right before rename, ensure_archive reuses it."""
-    import shutil  # noqa: PLC0415  Local helper import for peer bundle copy.
-
-    archive_bytes = _valid_apalache_archive()
-    pin = _sample_archive_pin(archive_bytes)
-    peer_cache = ToolCache(
-        cache_dir=tmp_path / "peer",
-        downloader=FakeDownloader({pin.url: archive_bytes}),
+    # Generic helper lets ticket 07 link Apalache (e.g. apalache-dist-0.62.4) into QUINT_HOME.
+    fake_apalache = tmp_path / "apalache-extracted"
+    fake_apalache.mkdir()
+    (fake_apalache / "bin").mkdir()
+    linked_qh = cache.link_into_quint_home(
+        proj_a,
+        entry_name="apalache-dist-0.62.4",
+        target_dir=fake_apalache,
     )
-    peer_cache.ensure_archive(pin)
-    peer_bundle = peer_cache.archive_bundle_dir(pin)
+    assert linked_qh == qh_a
+    assert (qh_a / "apalache-dist-0.62.4").is_symlink()
+    assert (qh_a / "apalache-dist-0.62.4").readlink() == fake_apalache
 
-    cache_dir = tmp_path / "cache"
-    probe = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader())
-    target_bundle = probe.archive_bundle_dir(pin)
+    with pytest.raises(CacheError, match="Invalid QUINT_HOME entry name"):
+        cache.link_into_quint_home(proj_a, entry_name="../escape", target_dir=fake_apalache)
 
-    class _PreRenamePeerDownloader:
-        def download(self, url: str, destination: Path) -> None:
-            del url
-            destination.write_bytes(archive_bytes)
-            target_bundle.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(peer_bundle, target_bundle, symlinks=True)
+    # Replacing a stray directory or wrong symlink at rust-evaluator-v0.8.0 heals cleanly.
+    link_path = qh_a / "rust-evaluator-v0.8.0"
+    link_path.unlink()
+    link_path.mkdir()
+    (link_path / "stale").write_text("junk\n", encoding="utf-8")
 
-    cache = ToolCache(cache_dir=cache_dir, downloader=_PreRenamePeerDownloader())
-    tree = cache.ensure_archive(pin)
-    assert tree == cache.archive_dir(pin)
-    assert cache.inspect_archive(pin) is CacheState.VALID
-    assert list((cache_dir / "staging").iterdir()) == []
+    healed = cache.ensure_project_quint_home(proj_a, evaluator_pin=pin)
+    assert healed == qh_a
+    assert (healed / "rust-evaluator-v0.8.0" / "quint_evaluator").is_file()
+    assert not (healed / "rust-evaluator-v0.8.0" / "stale").exists()
+    assert len(downloader.calls) == 1
+
+
+def test_fifo_at_cache_target_reports_corrupt_without_blocking_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """A FIFO at the pinned cache path is reported CORRUPT without blocking and recovers."""
+    payload = b"#!/bin/sh\necho real-after-fifo\n"
+    pin = _sample_pin(payload)
+    downloader = FakeDownloader({pin.url: payload})
+    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
+    target = cache.artifact_path(pin)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(target)
+
+    # Must return immediately without blocking on a writer.
+    inspected = cache.inspect(pin)
+    assert inspected.state is CacheState.CORRUPT
+    assert inspected.reason is not None
+    assert stat.S_ISFIFO(os.lstat(target).st_mode)
+
+    recovered = cache.ensure_binary(pin)
+    assert recovered == target
+    assert stat.S_ISREG(os.lstat(target).st_mode)
+    assert sha256_file(target) == pin.sha256
+    assert cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
+    assert len(downloader.calls) == 1
+
+
+def test_open_regular_nofollow_handles_open_error_and_toctou_non_regular(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_open_regular_nofollow` rejects open failures and post-open non-regular descriptors."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Direct check of internal helper.
+
+    payload = b"#!/bin/sh\necho ok\n"
+    pin = _sample_pin(payload)
+    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=FakeDownloader({pin.url: payload}))
+    target = cache.ensure_binary(pin)
+
+    # Simulate OSError during os.open after lstat saw a regular file.
+    def fail_open(*_args: object, **_kwargs: object) -> int:
+        err = "cannot open"
+        raise PermissionError(err)
+
+    monkeypatch.setattr(os, "open", fail_open)
+    inspected = cache.inspect(pin)
+    assert inspected.state is CacheState.CORRUPT
+    assert inspected.reason is not None
+    monkeypatch.undo()
+
+    # Simulate TOCTOU: lstat reports a regular file, but open+fstat lands on a FIFO/non-regular fd.
+    reg_stat = os.lstat(target)
+    fifo_path = tmp_path / "swapped-fifo"
+    os.mkfifo(fifo_path)
+    monkeypatch.setattr(os, "lstat", lambda _p: reg_stat)
+    opened = cache_module._open_regular_nofollow(fifo_path)  # noqa: SLF001  TOCTOU unit test.
+    assert opened is None

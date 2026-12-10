@@ -1,6 +1,8 @@
 # Copyright 2026 Steven Cutting
-"""Per-user tool cache keyed by tool, version, platform, and SHA-256 (decisions 0013, 0020)."""
+"""Per-user tool cache keyed by tool, version, platform, and SHA-256 (decision 0013)."""
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -9,31 +11,31 @@ import shutil
 import stat
 import tarfile
 import tempfile
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
+from typing import TypeGuard
 
 from smolquint.download import Downloader
 from smolquint.errors import (
     ArchiveError,
+    CacheError,
     CacheLocationError,
     ChecksumMismatchError,
     DownloadError,
 )
-from smolquint.pins import ArtifactPin
+from smolquint.pins import ArtifactKind, ArtifactPin
 
 EXECUTABLE_MODE = 0o755
 REGULAR_FILE_MODE = 0o644
-DIRECTORY_MODE = 0o755
 STAGING_DIR_MODE = 0o700
-_ARCHIVE_COPY_CHUNK = 65_536
-_MAX_SYMLINK_HOPS = 64
-_MANIFEST_FILENAME = "manifest.json"
+ARCHIVE_MANIFEST_NAME = ".smolquint-archive.json"
+PROJECT_ID_HEX_LEN = 16
 
 
 class CacheState(StrEnum):
-    """Integrity state of a pinned tool binary or archive bundle in the per-user cache."""
+    """Integrity state of a pinned binary or archive in the per-user cache."""
 
     MISSING = "missing"
     VALID = "valid"
@@ -41,21 +43,38 @@ class CacheState(StrEnum):
 
 
 @dataclass(frozen=True)
-class _FileRecord:
-    """Recorded regular file integrity metadata inside an archive manifest."""
+class CacheInspection:
+    """Result of read-only integrity inspection for one pinned tool artifact."""
 
-    sha256: str
-    executable: bool
+    state: CacheState
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
 class _ArchiveManifest:
-    """Integrity manifest describing an extracted tool archive tree."""
+    """Validated manifest recorded alongside an extracted archive in the cache."""
 
-    archive_sha256: str
-    dirs: frozenset[str]
-    files: Mapping[str, _FileRecord]
-    symlinks: Mapping[str, str]
+    directories: frozenset[str]
+    files: dict[str, str]
+    symlinks: dict[str, str]
+
+
+@dataclass
+class _ExtractedArchiveState:
+    """Mutable accumulator of extracted directories, file digests, and symlinks."""
+
+    directories: set[str] = field(default_factory=set)
+    files: dict[str, str] = field(default_factory=dict)
+    symlinks: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _ObservedArchiveTree:
+    """On-disk entries observed while walking an extracted archive directory."""
+
+    directories: set[str] = field(default_factory=set)
+    files: set[str] = field(default_factory=set)
+    symlinks: dict[str, str] = field(default_factory=dict)
 
 
 def sha256_file(path: Path) -> str:
@@ -129,9 +148,15 @@ def resolve_cache_dir(
 
 
 def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result] | None:
-    """Open `path` read-only without following symlinks, returning `(fd, fstat)` if regular."""
+    """Open `path` read-only without following symlinks or blocking on FIFOs."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        lstat_res = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(lstat_res.st_mode):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     st = os.fstat(fd)
@@ -139,15 +164,6 @@ def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result] | None:
         os.close(fd)
         return None
     return fd, st
-
-
-def _is_real_dir(path: Path) -> bool:
-    """Return True if `path` exists as a real directory (never following a symlink)."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISDIR(st.st_mode)
 
 
 def _use_valid_existing(target: Path, pin: ArtifactPin) -> Path | None:
@@ -166,6 +182,48 @@ def _use_valid_existing(target: Path, pin: ArtifactPin) -> Path | None:
     return target
 
 
+def _binary_mode_reason(mode: int) -> str | None:
+    """Return a corruption reason when `mode` is not a regular file, else None."""
+    if stat.S_ISLNK(mode):
+        return "expected regular file, found link"
+    if stat.S_ISDIR(mode):
+        return "expected regular file, found directory"
+    if not stat.S_ISREG(mode):
+        return "expected regular file, found non-regular entry"
+    return None
+
+
+def _inspect_binary_path(target: Path, pin: ArtifactPin) -> CacheInspection:
+    """Inspect a cached standalone binary without mutating or following symlinks."""
+    try:
+        lstat_res = os.lstat(target)
+    except FileNotFoundError:
+        return CacheInspection(state=CacheState.MISSING)
+
+    mode_reason = _binary_mode_reason(lstat_res.st_mode)
+    if mode_reason is not None:
+        return CacheInspection(state=CacheState.CORRUPT, reason=mode_reason)
+
+    opened = _open_regular_nofollow(target)
+    if opened is None:
+        return CacheInspection(
+            state=CacheState.CORRUPT,
+            reason="unable to open cached binary as a regular file",
+        )
+    fd, st = opened
+    try:
+        if _hash_fd(fd) != pin.sha256:
+            return CacheInspection(state=CacheState.CORRUPT, reason="SHA-256 checksum mismatch")
+        if not (st.st_mode & stat.S_IXUSR):
+            return CacheInspection(
+                state=CacheState.CORRUPT,
+                reason="cached binary is not executable",
+            )
+    finally:
+        os.close(fd)
+    return CacheInspection(state=CacheState.VALID)
+
+
 def _remove_corrupt_entry(target: Path) -> None:
     """Remove a corrupt managed cache entry (file, symlink, or directory) if present."""
     try:
@@ -178,382 +236,431 @@ def _remove_corrupt_entry(target: Path) -> None:
         target.unlink(missing_ok=True)
 
 
-def _normalize_tar_path(raw_name: str) -> PurePosixPath | None:
-    """Validate and normalize one tar member path relative to the extraction root."""
+def _validate_archive_member_path(raw_name: str, *, archive_name: str) -> PurePosixPath | None:
+    """Validate one tar member path, returning a clean relative PurePosixPath or None for `.`."""
     if "\x00" in raw_name:
-        msg = f"Archive member name contains NUL byte: {raw_name!r}"
+        msg = f"Archive {archive_name} contains a NUL byte in member name {raw_name!r}."
         raise ArchiveError(msg)
-    if raw_name.startswith("/"):
-        msg = f"Archive member uses an absolute path: {raw_name!r}"
+    if raw_name.startswith("/") or PurePosixPath(raw_name).is_absolute():
+        msg = f"Archive {archive_name} contains an absolute member path: {raw_name!r}."
         raise ArchiveError(msg)
 
-    normalized: list[str] = []
-    for part in PurePosixPath(raw_name).parts:
-        if part == "..":
-            msg = f"Archive member path escapes extraction root: {raw_name!r}"
-            raise ArchiveError(msg)
-        if part not in {"", "."}:
-            normalized.append(part)
-    if not normalized:
+    raw_parts = PurePosixPath(raw_name).parts
+    if ".." in raw_parts:
+        msg = f"Archive {archive_name} contains a `..` traversal component: {raw_name!r}."
+        raise ArchiveError(msg)
+
+    clean_parts = tuple(part for part in raw_parts if part not in ("", "."))
+    if not clean_parts:
         return None
-    return PurePosixPath(*normalized)
-
-
-def _validate_symlink_lexical(rel: PurePosixPath, linkname: str) -> None:
-    """Reject empty, NUL, absolute, or lexically escaping symlink targets."""
-    if not linkname or "\x00" in linkname or linkname.startswith("/"):
-        msg = f"Unsafe symlink target {linkname!r} for {rel.as_posix()!r}."
+    rel = PurePosixPath(*clean_parts)
+    if rel == PurePosixPath(ARCHIVE_MANIFEST_NAME):
+        msg = f"Archive {archive_name} collides with reserved manifest {ARCHIVE_MANIFEST_NAME!r}."
         raise ArchiveError(msg)
-    stack = list(rel.parent.parts)
-    for segment in linkname.split("/"):
-        if segment in {"", "."}:
-            continue
-        if segment == "..":
-            if not stack:
-                msg = f"Unsafe symlink {rel.as_posix()!r} escapes root via {linkname!r}."
-                raise ArchiveError(msg)
-            stack.pop()
-        else:
-            stack.append(segment)
+    return rel
 
 
-def _resolve_symlink_in_tree(
-    start: PurePosixPath,
-    symlinks: Mapping[PurePosixPath, str],
-) -> PurePosixPath:
-    """Resolve chained symlinks inside an archive tree, rejecting escapes and loops."""
-    stack: list[str] = []
-    queue = list(start.parts)
-    active_links: set[PurePosixPath] = set()
-    hops = 0
-
-    while queue:
-        segment = queue.pop(0)
-        if segment in {"", "."}:
-            continue
-        if segment == "..":
-            if not stack:
-                msg = f"Unsafe symlink {start.as_posix()!r} escapes archive root."
-                raise ArchiveError(msg)
-            stack.pop()
-            continue
-        stack.append(segment)
-        candidate = PurePosixPath(*stack)
-        target = symlinks.get(candidate)
-        if target is not None:
-            hops += 1
-            if candidate in active_links or hops > _MAX_SYMLINK_HOPS:
-                msg = f"Unsafe symlink loop involving {start.as_posix()!r}."
-                raise ArchiveError(msg)
-            active_links.add(candidate)
-            stack.pop()
-            queue = [*target.split("/"), *queue]
-    return PurePosixPath(*stack)
-
-
-def _collect_parent_dirs(
-    all_paths: set[PurePosixPath],
-    symlinks: Mapping[PurePosixPath, str],
-) -> set[PurePosixPath]:
-    """Verify no archive member sits under a symlink and collect all implicit parent dirs."""
-    implicit_dirs: set[PurePosixPath] = set()
-    for rel in all_paths:
-        for ancestor in rel.parents:
-            if ancestor in symlinks:
-                msg = (
-                    f"Archive member {rel.as_posix()!r} traverses symlink {ancestor.as_posix()!r}."
-                )
-                raise ArchiveError(msg)
-            if ancestor != PurePosixPath("."):
-                implicit_dirs.add(ancestor)
-    return implicit_dirs
-
-
-def _plan_archive_members(
-    members: list[tarfile.TarInfo],
-) -> tuple[
-    set[PurePosixPath],
-    list[tuple[PurePosixPath, tarfile.TarInfo]],
-    dict[PurePosixPath, str],
-]:
-    """Validate all tar members before touching the filesystem."""
-    dirs: set[PurePosixPath] = set()
-    files: list[tuple[PurePosixPath, tarfile.TarInfo]] = []
-    file_paths: set[PurePosixPath] = set()
-    symlinks: dict[PurePosixPath, str] = {}
-
-    for member in members:
-        if member.islnk():
-            msg = f"Refusing hard link in archive: {member.name!r}"
+def _ensure_no_symlink_ancestors(root: Path, rel: PurePosixPath, *, archive_name: str) -> Path:
+    """Verify no existing ancestor of `rel` inside `root` is a symlink and return target Path."""
+    current = root
+    for part in rel.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            msg = (
+                f"Archive {archive_name} extracts through a symlink directory: {rel.as_posix()!r}."
+            )
             raise ArchiveError(msg)
-        if not (member.isdir() or member.isfile() or member.issym()):
-            msg = f"Refusing unsupported member type in archive: {member.name!r}"
-            raise ArchiveError(msg)
-
-        rel = _normalize_tar_path(member.name)
-        if rel is None:
-            continue
-
-        if member.isdir():
-            dirs.add(rel)
-        elif member.isfile():
-            file_paths.add(rel)
-            files.append((rel, member))
-        else:
-            _validate_symlink_lexical(rel, member.linkname)
-            symlinks[rel] = member.linkname
-
-    for sym_path in symlinks:
-        _resolve_symlink_in_tree(sym_path, symlinks)
-
-    dirs.update(_collect_parent_dirs(dirs | file_paths | set(symlinks), symlinks))
-    return dirs, files, symlinks
+    dest = current / rel.parts[-1]
+    if dest.is_symlink():
+        msg = f"Archive {archive_name} overwrites symlink entry: {rel.as_posix()!r}."
+        raise ArchiveError(msg)
+    return dest
 
 
-def _validate_archive_entrypoint(
-    pin: ArtifactPin,
-    files: Mapping[str, _FileRecord],
-    symlinks: Mapping[str, str],
+def _record_parent_dirs(rel: PurePosixPath, directories: set[str]) -> None:
+    """Record every non-root parent directory of `rel` in `directories`."""
+    for parent in rel.parents:
+        if parent != PurePosixPath("."):
+            directories.add(parent.as_posix())
+
+
+def _assert_symlink_stays_in_root(
+    link_path: Path,
+    *,
+    resolved_root: Path,
+    archive_name: str,
+    rel_posix: str,
+    link_target: str,
 ) -> None:
-    """Ensure `pin.entrypoint` (when declared) resolves to an executable extracted file."""
-    if pin.entrypoint is None:
-        return
-    symlink_paths = {PurePosixPath(k): v for k, v in symlinks.items()}
-    resolved = _resolve_symlink_in_tree(PurePosixPath(pin.entrypoint), symlink_paths).as_posix()
-    record = files.get(resolved)
-    if record is None:
-        msg = f"Archive for {pin.name} is missing expected entrypoint {pin.entrypoint!r}."
-        raise ArchiveError(msg)
-    if not record.executable:
-        msg = f"Archive entrypoint {pin.entrypoint!r} for {pin.name} is not executable."
+    """Verify `os.path.realpath(link_path)` stays inside `resolved_root`, raising ArchiveError."""
+    resolved_target = Path(os.path.realpath(link_path))
+    if not resolved_target.is_relative_to(resolved_root):
+        msg = f"Archive {archive_name} contains escaping symlink {rel_posix!r} -> {link_target!r}."
         raise ArchiveError(msg)
 
 
-def _extract_regular_member(
+def _extract_symlink_member(
+    member: tarfile.TarInfo,
+    rel: PurePosixPath,
+    *,
+    extract_root: Path,
+    archive_name: str,
+    state: _ExtractedArchiveState,
+) -> None:
+    """Validate and extract a symlink tar member, verifying realpath containment."""
+    link_target = member.linkname
+    if not link_target or "\x00" in link_target or link_target.startswith("/"):
+        msg = (
+            f"Archive {archive_name} contains forbidden symlink target "
+            f"{link_target!r} at {member.name!r}."
+        )
+        raise ArchiveError(msg)
+    dest = _ensure_no_symlink_ancestors(extract_root, rel, archive_name=archive_name)
+    resolved_root = Path(os.path.realpath(extract_root))
+    lexical_target = Path(os.path.normpath(str(Path(os.path.realpath(dest.parent)) / link_target)))
+    if not lexical_target.is_relative_to(resolved_root):
+        msg = (
+            f"Archive {archive_name} contains escaping symlink {member.name!r} -> {link_target!r}."
+        )
+        raise ArchiveError(msg)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _record_parent_dirs(rel, state.directories)
+    dest.symlink_to(link_target)
+    _assert_symlink_stays_in_root(
+        dest,
+        resolved_root=resolved_root,
+        archive_name=archive_name,
+        rel_posix=rel.as_posix(),
+        link_target=link_target,
+    )
+    state.symlinks[rel.as_posix()] = link_target
+
+
+def _extract_tar_member(
     tf: tarfile.TarFile,
     member: tarfile.TarInfo,
-    dest: Path,
-) -> _FileRecord:
-    """Stream one validated regular tar member to `dest`, hashing and preserving `+x`."""
-    extracted = tf.extractfile(member)
-    if extracted is None:  # pragma: no cover - guarded by member.isfile()
-        msg = f"Failed to read regular file member {member.name!r}."
+    *,
+    extract_root: Path,
+    archive_name: str,
+    state: _ExtractedArchiveState,
+) -> None:
+    """Validate and extract one tar member under decision 0011's archive safety policy."""
+    rel = _validate_archive_member_path(member.name, archive_name=archive_name)
+    if rel is None:
+        return
+
+    if member.islnk():
+        msg = f"Archive {archive_name} contains forbidden hard link: {member.name!r}."
         raise ArchiveError(msg)
-    dest.parent.mkdir(parents=True, exist_ok=True, mode=DIRECTORY_MODE)
-    hasher = hashlib.sha256()
-    with extracted, dest.open("wb") as out_fh:
-        while chunk := extracted.read(_ARCHIVE_COPY_CHUNK):
-            hasher.update(chunk)
-            out_fh.write(chunk)
-    executable = bool(member.mode & 0o111)
-    dest.chmod(EXECUTABLE_MODE if executable else REGULAR_FILE_MODE)
-    return _FileRecord(sha256=hasher.hexdigest(), executable=executable)
+
+    if member.isdir():
+        dest = _ensure_no_symlink_ancestors(extract_root, rel, archive_name=archive_name)
+        dest.mkdir(parents=True, exist_ok=True, mode=EXECUTABLE_MODE)
+        state.directories.add(rel.as_posix())
+        _record_parent_dirs(rel, state.directories)
+        return
+
+    if member.issym():
+        _extract_symlink_member(
+            member,
+            rel,
+            extract_root=extract_root,
+            archive_name=archive_name,
+            state=state,
+        )
+        return
+
+    if member.isfile():
+        dest = _ensure_no_symlink_ancestors(extract_root, rel, archive_name=archive_name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _record_parent_dirs(rel, state.directories)
+        stream = tf.extractfile(member)
+        if stream is None:
+            msg = f"Archive {archive_name} failed to read regular file {member.name!r}."
+            raise ArchiveError(msg)
+        hasher = hashlib.sha256()
+        with stream, dest.open("wb") as out_fh:
+            while chunk := stream.read(65_536):
+                hasher.update(chunk)
+                out_fh.write(chunk)
+        mode = EXECUTABLE_MODE if (member.mode & 0o111) else REGULAR_FILE_MODE
+        dest.chmod(mode)
+        state.files[rel.as_posix()] = hasher.hexdigest()
+        return
+
+    msg = f"Archive {archive_name} contains unsupported member type for {member.name!r}."
+    raise ArchiveError(msg)
 
 
 def _extract_archive_safely(
     archive_path: Path,
-    tree_dir: Path,
+    extract_root: Path,
+    *,
     pin: ArtifactPin,
-) -> _ArchiveManifest:
-    """Safely extract `archive_path` into `tree_dir` and build its integrity manifest."""
+    required_executables: Sequence[Path],
+) -> None:
+    """Safely extract `archive_path` into `extract_root`, verifying symlinks and executables."""
+    state = _ExtractedArchiveState()
     try:
-        with tarfile.open(archive_path, "r:gz") as tf:
-            dirs, files, symlinks = _plan_archive_members(tf.getmembers())
-
-            for rel_dir in sorted(dirs):
-                (tree_dir / rel_dir).mkdir(parents=True, exist_ok=True, mode=DIRECTORY_MODE)
-
-            file_records = {
-                rel_file.as_posix(): _extract_regular_member(tf, member, tree_dir / rel_file)
-                for rel_file, member in files
-            }
-
-            symlink_records: dict[str, str] = {}
-            for rel_sym, target in sorted(symlinks.items()):
-                dest = tree_dir / rel_sym
-                dest.parent.mkdir(parents=True, exist_ok=True, mode=DIRECTORY_MODE)
-                dest.symlink_to(target)
-                symlink_records[rel_sym.as_posix()] = target
+        with tarfile.open(archive_path, mode="r:*") as tf:
+            for member in tf.getmembers():
+                _extract_tar_member(
+                    tf,
+                    member,
+                    extract_root=extract_root,
+                    archive_name=pin.filename,
+                    state=state,
+                )
     except ArchiveError:
         raise
-    except (tarfile.TarError, OSError) as exc:
-        msg = f"Failed to extract archive for {pin.name}: {exc}"
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        msg = f"Failed to extract archive {pin.filename}: {exc}"
         raise ArchiveError(msg) from exc
 
-    _validate_archive_entrypoint(pin, file_records, symlink_records)
-    return _ArchiveManifest(
-        archive_sha256=pin.sha256,
-        dirs=frozenset(d.as_posix() for d in dirs),
-        files=file_records,
-        symlinks=symlink_records,
-    )
+    resolved_root = Path(os.path.realpath(extract_root))
+    for rel_posix, link_target in state.symlinks.items():
+        _assert_symlink_stays_in_root(
+            extract_root / rel_posix,
+            resolved_root=resolved_root,
+            archive_name=pin.filename,
+            rel_posix=rel_posix,
+            link_target=link_target,
+        )
 
-
-def _write_manifest(path: Path, manifest: _ArchiveManifest) -> None:
-    """Serialize `_ArchiveManifest` to JSON inside the staging bundle."""
-    payload = {
-        "archive_sha256": manifest.archive_sha256,
-        "dirs": sorted(manifest.dirs),
-        "files": {
-            rel: {"sha256": rec.sha256, "executable": rec.executable}
-            for rel, rec in sorted(manifest.files.items())
-        },
-        "symlinks": dict(sorted(manifest.symlinks.items())),
-    }
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def _parse_manifest_files(raw_files: object) -> dict[str, _FileRecord] | None:
-    """Parse and validate the `files` mapping inside an archive manifest."""
-    if not isinstance(raw_files, dict):
-        return None
-    parsed: dict[str, _FileRecord] = {}
-    for rel, meta in raw_files.items():
-        if not isinstance(rel, str) or not isinstance(meta, dict):
-            return None
-        digest = meta.get("sha256")
-        executable = meta.get("executable")
-        if not isinstance(digest, str) or not isinstance(executable, bool):
-            return None
-        parsed[rel] = _FileRecord(sha256=digest, executable=executable)
-    return parsed
-
-
-def _load_manifest(manifest_path: Path, expected_sha256: str) -> _ArchiveManifest | None:
-    """Load and structurally validate a cached bundle's manifest without following symlinks."""
-    opened = _open_regular_nofollow(manifest_path)
-    if opened is None:
-        return None
-    fd, _st = opened
-    try:
-        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as fh:
-            raw: object = json.load(fh)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    finally:
-        os.close(fd)
-
-    if not isinstance(raw, dict) or raw.get("archive_sha256") != expected_sha256:
-        return None
-    raw_dirs = raw.get("dirs")
-    raw_symlinks = raw.get("symlinks")
-    files = _parse_manifest_files(raw.get("files"))
-    if (
-        files is None
-        or not isinstance(raw_dirs, list)
-        or not all(isinstance(d, str) for d in raw_dirs)
-        or not isinstance(raw_symlinks, dict)
-        or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_symlinks.items())
-    ):
-        return None
-
-    return _ArchiveManifest(
-        archive_sha256=expected_sha256,
-        dirs=frozenset(raw_dirs),
-        files=files,
-        symlinks=dict(raw_symlinks),
-    )
-
-
-def _scan_tree_nofollow(
-    tree_dir: Path,
-) -> tuple[set[str], set[str], dict[str, str]] | None:
-    """Walk `tree_dir` without following symlinks, returning `(dirs, files, symlinks)`."""
-    dirs: set[str] = set()
-    files: set[str] = set()
-    symlinks: dict[str, str] = {}
-    pending = [tree_dir]
-
-    while pending:
-        current = pending.pop()
-        try:
-            entries = list(os.scandir(current))
-        except OSError:
-            return None
-        for entry in entries:
-            entry_path = Path(entry.path)
-            rel = entry_path.relative_to(tree_dir).as_posix()
-            st = entry.stat(follow_symlinks=False)
-            if stat.S_ISLNK(st.st_mode):
-                symlinks[rel] = str(entry_path.readlink())
-            elif stat.S_ISDIR(st.st_mode):
-                dirs.add(rel)
-                pending.append(entry_path)
-            elif stat.S_ISREG(st.st_mode):
-                files.add(rel)
-            else:
-                return None
-    return dirs, files, symlinks
-
-
-def _verify_manifest_files(
-    tree_dir: Path,
-    files: Mapping[str, _FileRecord],
-    *,
-    repair_modes: bool,
-) -> bool:
-    """Verify every manifest regular file's SHA-256 and executable bit without following links."""
-    for rel, rec in files.items():
-        opened = _open_regular_nofollow(tree_dir / rel)
-        if opened is None:
-            return False
+    for req_rel in required_executables:
+        rel_posix = req_rel.as_posix()
+        req_path = extract_root / req_rel
+        opened = _open_regular_nofollow(req_path)
+        if opened is None or rel_posix not in state.files:
+            msg = f"Archive {pin.filename} is missing required executable {rel_posix!r}."
+            raise ArchiveError(msg)
         fd, st = opened
-        try:
-            if _hash_fd(fd) != rec.sha256:
-                return False
-            if rec.executable and not (st.st_mode & stat.S_IXUSR):
-                if repair_modes:
-                    os.fchmod(fd, EXECUTABLE_MODE)
+        os.close(fd)
+        if not (st.st_mode & stat.S_IXUSR):
+            msg = f"Archive {pin.filename} entry {rel_posix!r} is not executable."
+            raise ArchiveError(msg)
+
+    manifest = {
+        "archive_sha256": pin.sha256,
+        "directories": sorted(state.directories),
+        "files": state.files,
+        "symlinks": state.symlinks,
+    }
+    (extract_root / ARCHIVE_MANIFEST_NAME).write_text(
+        json.dumps(manifest, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _is_str_dict(raw: object) -> TypeGuard[dict[str, str]]:
+    """Return True if `raw` is a dict mapping strings to strings."""
+    return isinstance(raw, dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in raw.items()
+    )
+
+
+def _load_archive_manifest(
+    target_dir: Path,
+    expected_archive_sha256: str,
+) -> tuple[_ArchiveManifest | None, str | None]:
+    """Read and validate the extracted archive manifest, returning `(manifest, reason)`."""
+    manifest_opened = _open_regular_nofollow(target_dir / ARCHIVE_MANIFEST_NAME)
+    if manifest_opened is None:
+        return None, f"missing or unreadable archive manifest {ARCHIVE_MANIFEST_NAME}"
+    manifest_fd, _ = manifest_opened
+    try:
+        with os.fdopen(manifest_fd, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None, f"malformed archive manifest {ARCHIVE_MANIFEST_NAME}"
+
+    if not isinstance(manifest, dict):
+        return None, f"invalid archive manifest {ARCHIVE_MANIFEST_NAME}"
+    if manifest.get("archive_sha256") != expected_archive_sha256:
+        return None, "archive manifest SHA-256 mismatch"
+
+    raw_dirs = manifest.get("directories")
+    raw_files = manifest.get("files")
+    raw_symlinks = manifest.get("symlinks")
+    if (
+        not isinstance(raw_dirs, list)
+        or not all(isinstance(entry, str) for entry in raw_dirs)
+        or not _is_str_dict(raw_files)
+        or not _is_str_dict(raw_symlinks)
+    ):
+        return None, f"incomplete or malformed archive manifest {ARCHIVE_MANIFEST_NAME}"
+
+    return (
+        _ArchiveManifest(
+            directories=frozenset(raw_dirs),
+            files=dict(raw_files),
+            symlinks=dict(raw_symlinks),
+        ),
+        None,
+    )
+
+
+def _scan_archive_tree(target_dir: Path) -> tuple[_ObservedArchiveTree | None, str | None]:
+    """Walk `target_dir` without following symlinks, rejecting non-regular special entries."""
+    observed = _ObservedArchiveTree()
+    stack: list[tuple[Path, PurePosixPath]] = [(target_dir, PurePosixPath())]
+    while stack:
+        current_dir, rel_prefix = stack.pop()
+        with os.scandir(current_dir) as entries:
+            for entry in entries:
+                rel = rel_prefix / entry.name if rel_prefix.parts else PurePosixPath(entry.name)
+                rel_posix = rel.as_posix()
+                if rel_posix == ARCHIVE_MANIFEST_NAME:
+                    continue
+                if entry.is_symlink():
+                    observed.symlinks[rel_posix] = str(Path(entry.path).readlink())
+                elif entry.is_dir(follow_symlinks=False):
+                    observed.directories.add(rel_posix)
+                    stack.append((Path(entry.path), rel))
+                elif entry.is_file(follow_symlinks=False):
+                    observed.files.add(rel_posix)
                 else:
-                    return False
+                    return None, f"unexpected non-regular entry in archive: {rel_posix}"
+    return observed, None
+
+
+def _compare_archive_sets(
+    manifest: _ArchiveManifest,
+    observed: _ObservedArchiveTree,
+) -> str | None:
+    """Return a corruption reason if observed dirs/files/symlinks differ from `manifest`."""
+    expected_files = set(manifest.files)
+    expected_symlinks = set(manifest.symlinks)
+    checks: tuple[tuple[set[str], set[str] | frozenset[str], str], ...] = (
+        (observed.directories, manifest.directories, "directory"),
+        (observed.files, expected_files, "file"),
+        (set(observed.symlinks), expected_symlinks, "symlink"),
+    )
+    for actual_set, expected_set, label in checks:
+        extra = sorted(actual_set - expected_set)
+        if extra:
+            return f"unexpected {label} in archive: {extra[0]}"
+        missing = sorted(expected_set - actual_set)
+        if missing:
+            return f"missing {label} in archive: {missing[0]}"
+    return None
+
+
+def _verify_archive_symlinks(
+    target_dir: Path,
+    manifest: _ArchiveManifest,
+    observed: _ObservedArchiveTree,
+) -> str | None:
+    """Verify every archive symlink target matches manifest and stays inside `target_dir`."""
+    resolved_root = Path(os.path.realpath(target_dir))
+    for rel_posix, expected_target in sorted(manifest.symlinks.items()):
+        actual_target = observed.symlinks[rel_posix]
+        if actual_target != expected_target:
+            return (
+                f"symlink {rel_posix} target mismatch: "
+                f"expected {expected_target!r}, got {actual_target!r}"
+            )
+        resolved_link = Path(os.path.realpath(target_dir / rel_posix))
+        if not resolved_link.is_relative_to(resolved_root):
+            return f"symlink {rel_posix} escapes archive directory"
+    return None
+
+
+def _verify_archive_files(
+    target_dir: Path,
+    manifest: _ArchiveManifest,
+    required_set: set[str],
+) -> str | None:
+    """Verify required executables and SHA-256 digests of every file in `manifest`."""
+    missing_req = sorted(required_set - set(manifest.files))
+    if missing_req:
+        return f"missing required executable in archive: {missing_req[0]}"
+
+    for rel_posix, expected_digest in sorted(manifest.files.items()):
+        opened = _open_regular_nofollow(target_dir / rel_posix)
+        if opened is None:
+            return f"unreadable or non-regular file in archive: {rel_posix}"
+        fd, file_st = opened
+        try:
+            if _hash_fd(fd) != expected_digest:
+                return f"SHA-256 checksum mismatch for {rel_posix}"
+            if rel_posix in required_set and not (file_st.st_mode & stat.S_IXUSR):
+                return f"required executable is not executable: {rel_posix}"
         finally:
             os.close(fd)
-    return True
+    return None
 
 
-def _verify_manifest_symlinks_and_entrypoint(
+def _inspect_archive_dir(
+    target_dir: Path,
     pin: ArtifactPin,
-    manifest: _ArchiveManifest,
-) -> bool:
-    """Verify all manifest symlinks remain inside the tree and `pin.entrypoint` is valid."""
+    required_executables: Sequence[Path],
+) -> CacheInspection:
+    """Inspect an extracted archive directory and return `(state, reason)`."""
     try:
-        symlink_paths = {PurePosixPath(k): v for k, v in manifest.symlinks.items()}
-        for sym_rel, sym_target in symlink_paths.items():
-            _validate_symlink_lexical(sym_rel, sym_target)
-            _resolve_symlink_in_tree(sym_rel, symlink_paths)
-        _validate_archive_entrypoint(pin, manifest.files, manifest.symlinks)
-    except ArchiveError:
-        return False
-    return True
+        st = os.lstat(target_dir)
+    except FileNotFoundError:
+        return CacheInspection(state=CacheState.MISSING)
+    if not stat.S_ISDIR(st.st_mode):
+        kind = "link" if stat.S_ISLNK(st.st_mode) else "non-directory entry"
+        return CacheInspection(
+            state=CacheState.CORRUPT,
+            reason=f"expected archive directory, found {kind}",
+        )
 
+    manifest, manifest_err = _load_archive_manifest(target_dir, pin.sha256)
+    if manifest is None:
+        return CacheInspection(state=CacheState.CORRUPT, reason=manifest_err)
 
-def _verify_archive_bundle(
-    bundle_dir: Path,
-    pin: ArtifactPin,
-    *,
-    repair_modes: bool,
-) -> bool:
-    """Return True if `bundle_dir` is a valid, uncorrupted archive bundle matching `pin`."""
-    tree_dir = bundle_dir / "tree"
-    if not _is_real_dir(bundle_dir) or not _is_real_dir(tree_dir):
-        return False
+    observed, scan_err = _scan_archive_tree(target_dir)
+    if observed is None:
+        return CacheInspection(state=CacheState.CORRUPT, reason=scan_err)
 
-    manifest = _load_manifest(bundle_dir / _MANIFEST_FILENAME, pin.sha256)
-    scanned = _scan_tree_nofollow(tree_dir) if manifest is not None else None
-    if manifest is None or scanned is None:
-        return False
-
-    obs_dirs, obs_files, obs_symlinks = scanned
-    structure_ok = (
-        obs_dirs == manifest.dirs
-        and obs_files == set(manifest.files)
-        and obs_symlinks == dict(manifest.symlinks)
+    required_set = {req.as_posix() for req in required_executables}
+    reason = (
+        _compare_archive_sets(manifest, observed)
+        or _verify_archive_symlinks(target_dir, manifest, observed)
+        or _verify_archive_files(target_dir, manifest, required_set)
     )
-    return (
-        structure_ok
-        and _verify_manifest_symlinks_and_entrypoint(pin, manifest)
-        and _verify_manifest_files(tree_dir, manifest.files, repair_modes=repair_modes)
-    )
+    if reason is not None:
+        return CacheInspection(state=CacheState.CORRUPT, reason=reason)
+    return CacheInspection(state=CacheState.VALID)
+
+
+def _atomic_symlink(target: Path, link_path: Path) -> None:
+    """Atomically point `link_path` at `target`, replacing any stale symlink or directory."""
+    try:
+        st = os.lstat(link_path)
+    except FileNotFoundError:
+        st = None
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) and link_path.readlink() == target:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(link_path)
+
+    tmp_link = link_path.parent / f".{link_path.name}.{os.getpid()}.tmp"
+    tmp_link.unlink(missing_ok=True)
+    try:
+        tmp_link.symlink_to(target)
+        tmp_link.replace(link_path)
+    except BaseException:
+        tmp_link.unlink(missing_ok=True)
+        raise
+
+
+def _validate_quint_home_entry_name(entry_name: str) -> None:
+    """Ensure `entry_name` is a single safe path segment inside `QUINT_HOME`."""
+    if (
+        not entry_name
+        or "\x00" in entry_name
+        or "/" in entry_name
+        or "\\" in entry_name
+        or entry_name in {".", ".."}
+    ):
+        msg = f"Invalid QUINT_HOME entry name: {entry_name!r}."
+        raise CacheError(msg)
 
 
 class ToolCache:
@@ -577,141 +684,197 @@ class ToolCache:
         """Return the normalized root directory of this tool cache."""
         return self._cache_dir
 
-    def _artifact_root(self, pin: ArtifactPin) -> Path:
-        """Return `<cache_dir>/tools/<tool>/<version>/<platform>/<sha256>`."""
+    def binary_path(self, pin: ArtifactPin) -> Path:
+        """Return the deterministic cache path for a pinned standalone executable."""
+        platform_segment = "any" if pin.platform is None else pin.platform.value
+        return (
+            self._cache_dir
+            / "tools"
+            / pin.name
+            / pin.version
+            / platform_segment
+            / pin.sha256
+            / pin.name
+        )
+
+    def archive_dir(self, pin: ArtifactPin) -> Path:
+        """Return the deterministic cache directory for an extracted pinned archive."""
         platform_segment = "any" if pin.platform is None else pin.platform.value
         return self._cache_dir / "tools" / pin.name / pin.version / platform_segment / pin.sha256
 
-    def binary_path(self, pin: ArtifactPin) -> Path:
-        """Return the deterministic cache path for a pinned standalone executable."""
-        return self._artifact_root(pin) / pin.name
-
-    def archive_bundle_dir(self, pin: ArtifactPin) -> Path:
-        """Return the deterministic cache bundle directory for a pinned extracted archive."""
-        return self._artifact_root(pin) / "bundle"
-
-    def archive_dir(self, pin: ArtifactPin) -> Path:
-        """Return the deterministic extracted tree directory for a pinned archive."""
-        return self.archive_bundle_dir(pin) / "tree"
+    def artifact_path(self, pin: ArtifactPin) -> Path:
+        """Return the deterministic cache path for any pinned tool artifact."""
+        if pin.kind is ArtifactKind.ARCHIVE:
+            return self.archive_dir(pin)
+        return self.binary_path(pin)
 
     def inspect_binary(self, pin: ArtifactPin) -> CacheState:
         """Report whether standalone binary `pin` is missing, valid, or corrupt in the cache."""
-        target = self.binary_path(pin)
-        try:
-            os.lstat(target)
-        except FileNotFoundError:
-            return CacheState.MISSING
+        return _inspect_binary_path(self.binary_path(pin), pin).state
 
-        opened = _open_regular_nofollow(target)
-        if opened is None:
-            return CacheState.CORRUPT
-        fd, st = opened
+    def inspect(self, pin: ArtifactPin) -> CacheInspection:
+        """Read-only integrity inspection for any pinned tool artifact in the cache."""
+        if pin.kind is ArtifactKind.ARCHIVE:
+            return _inspect_archive_dir(self.archive_dir(pin), pin, pin.required_executables)
+        return _inspect_binary_path(self.binary_path(pin), pin)
+
+    @contextlib.contextmanager
+    def _artifact_lock(self, pin: ArtifactPin) -> Iterator[None]:
+        """Serialize cache mutations for `pin` using an exclusive `fcntl.flock` lock file."""
+        locks_dir = self._cache_dir / "locks"
+        lock_path = locks_dir / f"{pin.name}-{pin.sha256}"
         try:
-            if _hash_fd(fd) == pin.sha256 and bool(st.st_mode & stat.S_IXUSR):
-                return CacheState.VALID
+            locks_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, REGULAR_FILE_MODE)
+        except OSError as exc:
+            msg = f"Failed to open cache lock {lock_path}: {exc}"
+            raise CacheError(msg) from exc
+
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            os.close(lock_fd)
+            msg = f"Failed to acquire cache lock {lock_path}: {exc}"
+            raise CacheError(msg) from exc
+
+        try:
+            yield
         finally:
-            os.close(fd)
-        return CacheState.CORRUPT
-
-    def inspect_archive(self, pin: ArtifactPin) -> CacheState:
-        """Report whether archive bundle `pin` is missing, valid, or corrupt in the cache."""
-        bundle_dir = self.archive_bundle_dir(pin)
-        try:
-            os.lstat(bundle_dir)
-        except FileNotFoundError:
-            return CacheState.MISSING
-        if _verify_archive_bundle(bundle_dir, pin, repair_modes=False):
-            return CacheState.VALID
-        return CacheState.CORRUPT
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
     def ensure_binary(self, pin: ArtifactPin) -> Path:
         """Return a verified executable path for `pin`, recovering corrupt entries via download."""
         target = self.binary_path(pin)
-        existing = _use_valid_existing(target, pin)
-        if existing is not None:
-            return existing
+        with self._artifact_lock(pin):
+            existing = _use_valid_existing(target, pin)
+            if existing is not None:
+                return existing
 
-        _remove_corrupt_entry(target)
+            _remove_corrupt_entry(target)
 
-        staging_dir = self._cache_dir / "staging"
-        staging_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
-        fd, raw_staging = tempfile.mkstemp(
-            prefix=f"{pin.name}-",
-            suffix=".part",
-            dir=staging_dir,
-        )
-        os.close(fd)
-        staging_path = Path(raw_staging)
+            staging_dir = self._cache_dir / "staging"
+            staging_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
+            fd, raw_staging = tempfile.mkstemp(
+                prefix=f"{pin.name}-",
+                suffix=".part",
+                dir=staging_dir,
+            )
+            os.close(fd)
+            staging_path = Path(raw_staging)
 
-        try:
-            self._downloader.download(pin.url, staging_path)
-            _verify_digest(staging_path, pin)
-            staging_path.chmod(EXECUTABLE_MODE)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staging_path.replace(target)
-        except DownloadError:
-            staging_path.unlink(missing_ok=True)
-            concurrent = _use_valid_existing(target, pin)
-            if concurrent is not None:
-                return concurrent
-            raise
-        except BaseException:
-            staging_path.unlink(missing_ok=True)
-            raise
+            try:
+                self._downloader.download(pin.url, staging_path)
+                _verify_digest(staging_path, pin)
+                staging_path.chmod(EXECUTABLE_MODE)
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    staging_path.replace(target)
+                except OSError as exc:
+                    msg = f"Failed to publish cached {pin.name} at {target}: {exc}"
+                    raise CacheError(msg) from exc
+            except DownloadError:
+                staging_path.unlink(missing_ok=True)
+                concurrent = _use_valid_existing(target, pin)
+                if concurrent is not None:
+                    return concurrent
+                raise
+            except BaseException:
+                staging_path.unlink(missing_ok=True)
+                raise
 
         return target
 
-    def ensure_archive(self, pin: ArtifactPin) -> Path:
-        """Return the verified extracted tree for archive `pin`, downloading if needed."""
-        bundle_dir = self.archive_bundle_dir(pin)
-        tree_dir = self.archive_dir(pin)
-        if _verify_archive_bundle(bundle_dir, pin, repair_modes=True):
-            return tree_dir
+    def ensure_archive(
+        self,
+        pin: ArtifactPin,
+        *,
+        required_executables: Sequence[Path] = (),
+    ) -> Path:
+        """Return a verified extracted archive directory for `pin`, downloading on miss."""
+        target = self.archive_dir(pin)
+        with self._artifact_lock(pin):
+            if _inspect_archive_dir(target, pin, required_executables).state is CacheState.VALID:
+                return target
 
-        _remove_corrupt_entry(bundle_dir)
+            _remove_corrupt_entry(target)
 
-        staging_dir = self._cache_dir / "staging"
-        staging_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
-        fd, raw_archive = tempfile.mkstemp(
-            prefix=f"{pin.name}-",
-            suffix=".part",
-            dir=staging_dir,
-        )
-        os.close(fd)
-        archive_part = Path(raw_archive)
-        staging_bundle: Path | None = None
-
-        try:
-            self._downloader.download(pin.url, archive_part)
-            _verify_digest(archive_part, pin)
-
-            staging_bundle = Path(
-                tempfile.mkdtemp(prefix=f"{pin.name}-", suffix=".bundle", dir=staging_dir)
+            staging_dir = self._cache_dir / "staging"
+            staging_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
+            fd, raw_staging = tempfile.mkstemp(
+                prefix=f"{pin.name}-",
+                suffix=".part",
+                dir=staging_dir,
             )
-            staging_tree = staging_bundle / "tree"
-            staging_tree.mkdir(mode=DIRECTORY_MODE)
+            os.close(fd)
+            staging_archive = Path(raw_staging)
+            staging_extract = Path(
+                tempfile.mkdtemp(prefix=f"{pin.name}-extract-", dir=staging_dir)
+            )
 
-            manifest = _extract_archive_safely(archive_part, staging_tree, pin)
-            archive_part.unlink(missing_ok=True)
-            _write_manifest(staging_bundle / _MANIFEST_FILENAME, manifest)
-            staging_bundle.chmod(DIRECTORY_MODE)
-
-            bundle_dir.parent.mkdir(parents=True, exist_ok=True)
             try:
-                staging_bundle.rename(bundle_dir)
-                staging_bundle = None
-            except OSError:
-                if _verify_archive_bundle(bundle_dir, pin, repair_modes=True):
-                    return tree_dir
-                raise
-        except DownloadError:
-            archive_part.unlink(missing_ok=True)
-            if _verify_archive_bundle(bundle_dir, pin, repair_modes=True):
-                return tree_dir
-            raise
-        finally:
-            archive_part.unlink(missing_ok=True)
-            if staging_bundle is not None and staging_bundle.exists():
-                shutil.rmtree(staging_bundle)
+                self._downloader.download(pin.url, staging_archive)
+                _verify_digest(staging_archive, pin)
+                _extract_archive_safely(
+                    staging_archive,
+                    staging_extract,
+                    pin=pin,
+                    required_executables=required_executables,
+                )
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    staging_extract.rename(target)
+                except OSError as exc:
+                    msg = f"Failed to publish cached {pin.name} at {target}: {exc}"
+                    raise CacheError(msg) from exc
+            finally:
+                staging_archive.unlink(missing_ok=True)
+                if staging_extract.exists():
+                    shutil.rmtree(staging_extract)
 
-        return tree_dir
+        return target
+
+    def quint_home_dir(self, project_root: Path | None) -> Path:
+        """Return the per-project or global `QUINT_HOME` directory inside the per-user cache."""
+        if project_root is None:
+            return self._cache_dir / "global" / "quint-home"
+        norm_project = _normalize_dir(project_root)
+        ensure_cache_outside_project(self._cache_dir, norm_project)
+        project_key = hashlib.sha256(str(norm_project).encode("utf-8")).hexdigest()[
+            :PROJECT_ID_HEX_LEN
+        ]
+        return self._cache_dir / "projects" / project_key / "quint-home"
+
+    def project_quint_home(self, project_root: Path) -> Path:
+        """Return the isolated per-project `QUINT_HOME` directory inside the per-user cache."""
+        return self.quint_home_dir(project_root)
+
+    def link_into_quint_home(
+        self,
+        project_root: Path | None,
+        *,
+        entry_name: str,
+        target_dir: Path,
+    ) -> Path:
+        """Atomically symlink `entry_name -> target_dir` inside the resolved `QUINT_HOME`."""
+        _validate_quint_home_entry_name(entry_name)
+        quint_home = self.quint_home_dir(project_root)
+        quint_home.mkdir(parents=True, exist_ok=True)
+        _atomic_symlink(target_dir, quint_home / entry_name)
+        return quint_home
+
+    def ensure_project_quint_home(
+        self,
+        project_root: Path | None,
+        *,
+        evaluator_pin: ArtifactPin,
+    ) -> Path:
+        """Install the pinned Rust evaluator into the managed `QUINT_HOME` and return it."""
+        required = evaluator_pin.required_executables or (Path("quint_evaluator"),)
+        evaluator_dir = self.ensure_archive(evaluator_pin, required_executables=required)
+        return self.link_into_quint_home(
+            project_root,
+            entry_name=f"rust-evaluator-{evaluator_pin.version}",
+            target_dir=evaluator_dir,
+        )

@@ -34,6 +34,10 @@ class CacheLocationError(SmolquintError):
     """Raised when the configured tool cache directory resolves inside the project root."""
 
 
+class CacheError(SmolquintError):
+    """Raised when locking, linking, or publishing an entry in the per-user tool cache fails."""
+
+
 class DownloadError(SmolquintError):
     """Raised when downloading a pinned tool artifact fails."""
 
@@ -59,8 +63,12 @@ class ChecksumMismatchError(SmolquintError):
 
 
 class ArchiveError(SmolquintError):
-    """Raised when a downloaded tool archive fails safe-extraction or layout validation."""
+    """Raised when a downloaded tool archive is malformed, unsafe, or missing expected entries."""
 
 
 class ToolExecutionError(SmolquintError):
     """Raised when a managed external tool process cannot be started."""
+
+
+class StudioUnavailableError(SmolquintError):
+    """Raised when Quint Studio cannot run on the current host platform or virtualization setup."""

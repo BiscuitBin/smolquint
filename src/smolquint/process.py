@@ -6,11 +6,13 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from types import FrameType
 from typing import IO, Protocol
@@ -26,6 +28,19 @@ _PROC_ROOT = Path("/proc")
 _PROC_NET_FILES = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
 _PROC_NET_LISTEN_STATE = "0A"
 _PROC_NET_MIN_FIELDS = 10
+_FORWARDED_SIGNALS: tuple[signal.Signals, ...] = (
+    signal.SIGINT,
+    signal.SIGTERM,
+    signal.SIGHUP,
+)
+_SignalHandler = Callable[[int, FrameType | None], object] | int | None
+
+
+class StdioMode(StrEnum):
+    """How a child process's standard streams are connected."""
+
+    CAPTURE = "capture"
+    INHERIT = "inherit"
 
 
 class CancellationError(BaseException):
@@ -113,6 +128,7 @@ class ProcessRequest:
     cwd: Path | None = None
     env: Mapping[str, str] | None = None
     timeout_seconds: float | None = None
+    stdio: StdioMode = StdioMode.CAPTURE
 
 
 @dataclass(frozen=True)
@@ -146,7 +162,7 @@ class ProcessRunner(Protocol):
     """Seam for executing external tool processes."""
 
     def run(self, request: ProcessRequest) -> ProcessResult:
-        """Execute `request` and return its captured exit code and output."""
+        """Execute `request` and return its exit code and (when captured) output."""
 
     def start(self, request: ProcessRequest) -> ManagedProcess:
         """Start a managed long-running child process group and return its handle."""
@@ -375,6 +391,25 @@ class _SubprocessHandle:
         return self._terminated_result
 
 
+@contextlib.contextmanager
+def _forward_signals_to_group(pgid: int) -> Iterator[None]:
+    """Forward SIGINT/SIGTERM/SIGHUP to `pgid` while waiting on an inherited-stdio child."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _forward(signum: int, _frame: FrameType | None) -> None:
+        _signal_process_group(pgid, signum)
+
+    previous: list[tuple[signal.Signals, _SignalHandler]] = []
+    try:
+        previous.extend((sig, signal.signal(sig, _forward)) for sig in _FORWARDED_SIGNALS)
+        yield
+    finally:
+        for sig, handler in reversed(previous):
+            signal.signal(sig, handler)
+
+
 class SubprocessRunner:
     """Production process runner using `subprocess.Popen` in a dedicated session."""
 
@@ -388,13 +423,12 @@ class SubprocessRunner:
         self._terminate_grace_seconds = terminate_grace_seconds
         self._drain_timeout_seconds = drain_timeout_seconds
 
-    def run(self, request: ProcessRequest) -> ProcessResult:
-        """Run `request` without a shell, isolating its session and tearing down its group."""
-        if not request.argv:
-            msg = "Cannot run a process with an empty command"
-            raise ToolExecutionError(msg)
-
-        env = None if request.env is None else dict(request.env)
+    def _run_captured(
+        self,
+        request: ProcessRequest,
+        env: dict[str, str] | None,
+    ) -> ProcessResult:
+        """Run `request` capturing UTF-8-decoded stdout/stderr with DEVNULL stdin."""
         proc: subprocess.Popen[str] | None = None
         try:
             with defer_cancellation():
@@ -448,6 +482,68 @@ class SubprocessRunner:
             stderr=stderr,
             timed_out=False,
         )
+
+    def _run_inherited(
+        self,
+        request: ProcessRequest,
+        env: dict[str, str] | None,
+    ) -> ProcessResult:
+        """Run `request` passing stdin/stdout/stderr directly through byte for byte."""
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            proc = subprocess.Popen(  # noqa: S603  Runs explicit argv without a shell.
+                list(request.argv),
+                cwd=request.cwd,
+                env=env,
+                stdin=None,
+                stdout=None,
+                stderr=None,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            msg = f"Failed to start {request.argv[0]}: {exc}"
+            raise ToolExecutionError(msg) from exc
+
+        with proc:
+            try:
+                with _forward_signals_to_group(proc.pid):
+                    returncode = proc.wait(timeout=request.timeout_seconds)
+            except subprocess.TimeoutExpired:
+                with defer_cancellation():
+                    _terminate_process_group(proc, self._terminate_grace_seconds)
+                return ProcessResult(
+                    returncode=proc.returncode if proc.returncode is not None else -1,
+                    stdout="",
+                    stderr="",
+                    timed_out=True,
+                )
+            except BaseException:
+                with defer_cancellation():
+                    _terminate_process_group(proc, self._terminate_grace_seconds)
+                raise
+            finally:
+                if _process_group_alive(proc.pid):
+                    with defer_cancellation():
+                        _terminate_process_group(proc, self._terminate_grace_seconds)
+
+        return ProcessResult(
+            returncode=returncode,
+            stdout="",
+            stderr="",
+            timed_out=False,
+        )
+
+    def run(self, request: ProcessRequest) -> ProcessResult:
+        """Run `request` without a shell, isolating its session and tearing down its group."""
+        if not request.argv:
+            msg = "Cannot run a process with an empty command"
+            raise ToolExecutionError(msg)
+
+        env = None if request.env is None else dict(request.env)
+        if request.stdio is StdioMode.INHERIT:
+            return self._run_inherited(request, env)
+        return self._run_captured(request, env)
 
     def start(self, request: ProcessRequest) -> ManagedProcess:
         """Start `request` in a dedicated session with temp-file stdio and return its handle."""
