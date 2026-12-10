@@ -11,4 +11,5 @@
 - [ ] `VerifyCheckResult` records each check's elapsed duration in seconds and includes it in `to_dict()`
 - [ ] `smolquint verify` streams each `HELD` / `VIOLATED` / `TOOL_ERROR` line with its elapsed time as soon as that check completes, followed by the summary with total elapsed time
 - [ ] On `SIGINT` or `SIGTERM`, already-completed checks have been reported before the cancellation message prints and the command exits `3`
+- [ ] Split-verify receipts (ticket 10, decision 0023) handle the new duration field: either bump the receipt `schema_version` or keep durations out of receipts, and `verify join` still rejects unknown fields; a split-run and join round-trip test covers it
 - [ ] Offline CLI and unit tests verify streaming output, duration reporting, and unchanged exit codes (`0`, `1`, `3`)

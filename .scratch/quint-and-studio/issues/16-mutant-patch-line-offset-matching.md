@@ -9,6 +9,7 @@
 **Status:** ready-for-agent
 
 - [ ] Exact-context hunks at shifted line offsets (positive, negative, and `old_start` past current EOF) apply cleanly when a unique monotonic non-overlapping match exists
-- [ ] Ambiguous duplicate context matches, modified or missing context lines, and overlapping or out-of-order hunks still fail with `PatchApplyError` (`TOOL_ERROR`)
+- [ ] A hunk whose context matches at its declared `old_start` still applies there, even if the same context also occurs elsewhere (today's behaviour). The offset search runs only when the declared line does not match, and fails with `PatchApplyError` (`TOOL_ERROR`) if it finds more than one candidate position
+- [ ] Modified or missing context lines, and overlapping or out-of-order hunks, still fail with `PatchApplyError` (`TOOL_ERROR`)
 - [ ] All 18 mutant patches from pachinko's `quint-spec` branch apply cleanly without re-cutting
 - [ ] Offline tests cover positive offsets, negative offsets, past-EOF `old_start`, multi-hunk shifted diffs, ambiguity rejection, and zero-fuzz rejection
