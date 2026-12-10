@@ -6,7 +6,7 @@
 
 **Blocked by:** 08 (Canary and witness checks), 09 (Mutant checks)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] A `smolquint.toml` covers every instance, canary, witness and mutant in pachinko's verify run
 - [x] Each result matches `verify.txt`, or the difference is explained
