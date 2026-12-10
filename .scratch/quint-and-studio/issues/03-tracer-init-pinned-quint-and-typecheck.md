@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Spike: how smolquint gets Quint, Java and Apalache)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `smolquint init` writes `smolquint.toml` and a starter spec that typechecks, and refuses to overwrite an existing config
 - [x] The shipped pin set names the Quint version and checksum for macOS arm64 and Linux x86_64
