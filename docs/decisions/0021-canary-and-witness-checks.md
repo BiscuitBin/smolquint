@@ -33,14 +33,14 @@ Four design choices need an explicit contract:
   - Deterministic check IDs: `canary:<instance>:<canary>` (`target = <canary>`, `invariants = (<canary>,)`) and `witness:<instance>:<witness>` (`target = <witness>`, `invariants = ()`).
 - **Strict outcome classification and reporting:**
   - **Canary (`classify_canary_outcome`):**
-    - `HELD` (pass) **only** when `raw_status == VIOLATION` (exit `1`, `stage == "verifying"`, `status == "violation"`, `message == "found a counterexample"`) **and** `has_trace` is `True`.
+    - `HELD` (pass) **only** when `raw_status == VIOLATION` (exit `1`, `stage == "verifying"`, `status == "violation"`, `message == "found a counterexample"`) **and** `trace` is a non-empty list where every element is a valid non-empty state record (rejecting `[null]`, `[{}]`, or mixed valid/invalid trace lists as `TOOL_ERROR`).
     - `VIOLATED` (exit `1`) when `raw_status == OK` (canary held instead of failing; instance may be vacuous) or `raw_status == DEADLOCK` (deadlock never satisfies a canary).
-    - `TOOL_ERROR` (exit `3`) on any missing/empty trace, unexpected status (`OBSERVED`/`NOT_OBSERVED`), type/argument error (such as an undefined canary symbol), Apalache backend failure, missing/malformed `--out`, timeout, signal, launch failure, or server failure.
+    - `TOOL_ERROR` (exit `3`) on any invalid/missing/empty trace, unexpected status (`OBSERVED`/`NOT_OBSERVED`), type/argument error (such as an undefined canary symbol), Apalache backend failure, missing/malformed `--out`, timeout (including crossing the monotonic deadline during the final TCP ownership probe), signal, launch failure, or server failure.
   - **Witness (`classify_witness_outcome`):**
     - `HELD` (pass) **only** when `raw_status == OBSERVED` (exit `0`, `stage == "verifying"`, `status == "observed"`) **and** the witness's own name appears in `reached`.
     - `VIOLATED` (exit `1`) when `raw_status == NOT_OBSERVED` or `raw_status == DEADLOCK`.
-    - `TOOL_ERROR` (exit `3`) when `raw_status == OBSERVED` omits the witness's own name from `reached`, on unexpected statuses (`OK`/`VIOLATION`), or on any tool/type/backend/server/timeout/signal/setup failure.
-  - CLI output names every failing check ID (`canary:<instance>:<canary>` or `witness:<instance>:<witness>`) and prints the specific reason why it failed, preserving exit `0` (all held), `1` (any violation, zero tool errors), `2` (CLI usage), and `3` (any tool/config/install/interruption error, taking precedence over violations).
+    - `TOOL_ERROR` (exit `3`) when `raw_status == OBSERVED` omits the witness's own name from `reached`, on unexpected statuses (`OK`/`VIOLATION`), or on any tool/type/backend/server/timeout (including post-probe deadline expiry)/signal/setup failure.
+  - CLI output names every failing check ID (`canary:<instance>:<canary>` or `witness:<instance>:<witness>`) and prints the specific reason why it failed, and cancellation carries both the active `check_id` and signal name through cleanup before printing them and exiting `3`, preserving exit `0` (all held), `1` (any violation, zero tool errors), `2` (CLI usage), and `3` (any tool/config/install/interruption error, taking precedence over violations).
 
 ## Consequences
 

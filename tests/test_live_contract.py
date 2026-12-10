@@ -1,8 +1,12 @@
 # Copyright 2026 Steven Cutting
 """Offline contract tests for the live recipe, fixture project, CI job, and ADRs 0012-0015."""
 
+import json
 import re
+import subprocess
+import tomllib
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -111,11 +115,8 @@ def test_ticket_03_and_04_decision_records_exist_and_are_indexed() -> None:
         assert filename in index, f"{filename} missing from docs/decisions/README.md"
 
 
-def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`live_smoke._offline_env` strips proxy/no_proxy case-insensitively and poisons proxies."""
+def _load_live_smoke_module() -> ModuleType:
+    """Import `scripts/live_smoke.py` as an isolated module object for contract tests."""
     import importlib.util  # noqa: PLC0415  Load standalone repository script cleanly.
 
     script_path = REPO_ROOT / "scripts" / "live_smoke.py"
@@ -124,6 +125,15 @@ def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
     assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`live_smoke._offline_env` strips proxy/no_proxy case-insensitively and poisons proxies."""
+    mod = _load_live_smoke_module()
 
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("no_proxy", "github.com")
@@ -149,14 +159,6 @@ def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
         assert env[key] == "http://127.0.0.1:1"
     assert env["SMOLQUINT_CACHE_DIR"] == str(tmp_path / "cache")
 
-    script_text = script_path.read_text(encoding="utf-8")
-    assert "cold-cache-" in script_text
-    assert "empty-offline-cache" in script_text
-    assert "fixtures" in script_text
-    assert "verify" in script_text
-    assert "quint_evaluator" in script_text
-    assert "brokenTest" in script_text
-
 
 def test_live_verify_fixture_has_holding_and_violated_instances() -> None:
     """The verify fixture loads cleanly with holding/violated instances, canary, and witness."""
@@ -173,9 +175,369 @@ def test_live_verify_fixture_has_holding_and_violated_instances() -> None:
         assert inst.canary
     assert cfg.verify.instances[0].witnesses
 
-    live_text = (REPO_ROOT / "scripts" / "live_smoke.py").read_text(encoding="utf-8")
-    assert "stutter_step" in live_text
-    assert "unreachable_ten" in live_text
+
+class _FakeLiveSmokeRunner:
+    """Fake `subprocess.run` driving `scripts/live_smoke.py` completely offline."""
+
+    def __init__(
+        self,
+        *,
+        verify_overrides: dict[str, tuple[int, str, str]] | None = None,
+    ) -> None:
+        self.verify_overrides = verify_overrides or {}
+        self.verify_configs: list[list[dict[str, object]]] = []
+        self.built_wheel: Path | None = None
+
+    @staticmethod
+    def _completed(
+        cmd: list[str],
+        returncode: int = 0,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
+
+    def __call__(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        exe_name = Path(cmd[0]).name
+        if exe_name == "pgrep":
+            return self._completed(cmd, returncode=1)
+        if exe_name == "python":
+            assert self.built_wheel is not None
+            payload = json.dumps({"url": self.built_wheel.resolve().as_uri()})
+            return self._completed(cmd, stdout=f"{payload}\n")
+        if exe_name == "uv" and len(cmd) > 1 and cmd[1] == "build":
+            out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+            wheel = out_dir / "smolquint-0.1.0-py3-none-any.whl"
+            wheel.write_bytes(b"fake-wheel")
+            self.built_wheel = wheel
+            return self._completed(cmd)
+        if exe_name == "uv" and len(cmd) > 1 and cmd[1] == "sync":
+            assert cwd is not None
+            venv_py = cwd / ".venv" / "bin" / "python"
+            venv_py.parent.mkdir(parents=True, exist_ok=True)
+            venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            return self._completed(cmd)
+        if "smolquint" in cmd:
+            smol_idx = cmd.index("smolquint")
+            subargs = cmd[smol_idx + 1 :]
+        elif exe_name == "smolquint":
+            subargs = cmd[1:]
+        else:
+            msg = f"unexpected live_smoke command: {cmd!r}"
+            raise AssertionError(msg)
+        assert cwd is not None
+        assert env is not None
+        return self._dispatch_smolquint(cmd, subargs, cwd=cwd, env=env)
+
+    def _dispatch_smolquint(
+        self,
+        cmd: list[str],
+        subargs: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        subcommand = subargs[0]
+        if subcommand == "init":
+            return self._handle_init(cmd, cwd)
+        if subcommand == "check":
+            return self._handle_check(cmd, cwd, env)
+        if subcommand == "quint":
+            return self._handle_quint(cmd, subargs[1:])
+        if subcommand == "verify":
+            return self._handle_verify(cmd, cwd, env)
+        if subcommand == "doctor":
+            payload = {
+                "tools": [
+                    {"name": name, "state": "valid", "matches_pin": True}
+                    for name in ("quint", "rust-evaluator", "jre", "apalache")
+                ]
+            }
+            return self._completed(cmd, stdout=json.dumps(payload))
+        msg = f"unexpected smolquint subcommand: {subargs!r}"
+        raise AssertionError(msg)
+
+    def _handle_init(self, cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        config_path = cwd / "smolquint.toml"
+        if config_path.exists():
+            return self._completed(cmd, returncode=1, stderr="smolquint.toml already exists\n")
+        config_path.write_text(
+            "schema_version = 1\n"
+            'specs = ["specs/counter.qnt"]\n'
+            "[[verify.instances]]\n"
+            'name = "counter_non_negative"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 5\ninvariants = ["non_negative"]\n'
+            'canary = "canary_counter_moves"\nwitnesses = ["reached_three"]\n',
+            encoding="utf-8",
+        )
+        spec_path = cwd / "specs" / "counter.qnt"
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_path.write_text("module counter {}\n", encoding="utf-8")
+        return self._completed(cmd)
+
+    def _handle_check(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        cache_dir = Path(env["SMOLQUINT_CACHE_DIR"])
+        has_quint = any(cache_dir.rglob("quint"))
+        offline = env.get("HTTP_PROXY") == "http://127.0.0.1:1"
+        if not has_quint:
+            if offline:
+                return self._completed(cmd, returncode=1, stderr="offline cache miss\n")
+            for rel in ("tools/quint/quint", "tools/evaluator/quint_evaluator"):
+                target = cache_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("#!/bin/sh\n", encoding="utf-8")
+        counter_text = (cwd / "specs" / "counter.qnt").read_text(encoding="utf-8")
+        if "brokenTest" in counter_text:
+            return self._completed(
+                cmd,
+                returncode=1,
+                stdout="PASS specs/counter.qnt\n",
+                stderr="FAIL test specs/counter.qnt\nFAIL brokenTest\n",
+            )
+        config_text = (cwd / "smolquint.toml").read_text(encoding="utf-8")
+        if "type_err.qnt" in config_text:
+            return self._completed(
+                cmd,
+                returncode=1,
+                stdout="PASS specs/counter.qnt\n",
+                stderr="FAIL specs/type_err.qnt\n",
+            )
+        return self._completed(
+            cmd,
+            stdout="PASS specs/counter.qnt\nPASS test specs/counter.qnt (1 passed)\n",
+        )
+
+    def _handle_quint(
+        self,
+        cmd: list[str],
+        quint_args: list[str],
+    ) -> subprocess.CompletedProcess[str]:
+        if quint_args == ["--version"]:
+            return self._completed(cmd, stdout="0.35.0\n")
+        if quint_args[0] == "test":
+            return self._completed(cmd, stdout="ok incrementTest\n")
+        if quint_args[0] == "typecheck":
+            return self._completed(cmd, returncode=1, stderr="type error\n")
+        msg = f"unexpected quint passthrough args: {quint_args!r}"
+        raise AssertionError(msg)
+
+    def _handle_verify(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        cache_dir = Path(env["SMOLQUINT_CACHE_DIR"])
+        offline = env.get("HTTP_PROXY") == "http://127.0.0.1:1"
+        has_apalache = (
+            any((cache_dir / "tools" / "apalache").rglob("apalache-mc"))
+            if (cache_dir / "tools" / "apalache").is_dir()
+            else False
+        )
+        if not has_apalache:
+            if offline:
+                return self._completed(cmd, returncode=3, stderr="offline verify cache miss\n")
+            for rel in ("tools/jre/bin/java", "tools/apalache/bin/apalache-mc"):
+                target = cache_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        parsed = tomllib.loads((cwd / "smolquint.toml").read_text(encoding="utf-8"))
+        instances = parsed["verify"]["instances"]
+        self.verify_configs.append(instances)
+        names = tuple(str(item["name"]) for item in instances)
+
+        if len(names) == 1 and names[0] in self.verify_overrides:
+            rc, out, err = self.verify_overrides[names[0]]
+            return self._completed(cmd, returncode=rc, stdout=out, stderr=err)
+
+        responses: dict[tuple[str, ...], tuple[int, str, str]] = {
+            ("counter_holds", "counter_violated"): (
+                1,
+                (
+                    "HELD instance:counter_holds\n"
+                    "HELD canary:counter_holds:canary_reaches_one\n"
+                    "HELD witness:counter_holds:reached_cap\n"
+                    "HELD canary:counter_violated:canary_reaches_one\n"
+                ),
+                (
+                    "VIOLATED instance:counter_violated: found a counterexample\n"
+                    "4 held, 1 violated, 0 tool error(s)\n"
+                ),
+            ),
+            ("counter_holds",): (
+                0,
+                (
+                    "HELD instance:counter_holds\n"
+                    "HELD canary:counter_holds:canary_reaches_one\n"
+                    "HELD witness:counter_holds:reached_cap\n"
+                ),
+                "",
+            ),
+            ("counter_non_negative",): (
+                0,
+                (
+                    "HELD instance:counter_non_negative\n"
+                    "HELD canary:counter_non_negative:canary_counter_moves\n"
+                    "HELD witness:counter_non_negative:reached_three\n"
+                ),
+                "",
+            ),
+            ("vacuous_counter",): (
+                1,
+                "HELD instance:vacuous_counter\n",
+                (
+                    "VIOLATED canary:vacuous_counter:canary_reaches_one: "
+                    "canary 'canary_reaches_one' held instead of failing\n"
+                ),
+            ),
+            ("deadlock_counter",): (
+                1,
+                "",
+                (
+                    "VIOLATED canary:deadlock_counter:canary_reaches_one: "
+                    "canary 'canary_reaches_one' reached a deadlock instead of a counterexample\n"
+                ),
+            ),
+            ("counter_unreachable_witness",): (
+                1,
+                (
+                    "HELD instance:counter_unreachable_witness\n"
+                    "HELD canary:counter_unreachable_witness:canary_reaches_one\n"
+                    "HELD witness:counter_unreachable_witness:reached_cap\n"
+                ),
+                (
+                    "VIOLATED witness:counter_unreachable_witness:unreachable_ten: "
+                    "witness 'unreachable_ten' was not observed\n"
+                ),
+            ),
+            ("counter_bad_cw",): (
+                3,
+                "",
+                (
+                    "TOOL_ERROR canary:counter_bad_cw:no_such_canary\n"
+                    "TOOL_ERROR witness:counter_bad_cw:no_such_witness\n"
+                ),
+            ),
+            ("counter_missing_inv",): (
+                3,
+                "",
+                "TOOL_ERROR instance:counter_missing_inv\n",
+            ),
+        }
+        rc, out, err = responses[names]
+        return self._completed(cmd, returncode=rc, stdout=out, stderr=err)
+
+
+def _patch_live_smoke_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    runner: _FakeLiveSmokeRunner,
+) -> ModuleType:
+    """Load `live_smoke` and replace its subprocess/binary lookup hooks with `runner`."""
+    mod = _load_live_smoke_module()
+    monkeypatch.setattr(mod, "_smolquint_bin", lambda: "/fake/smolquint")
+    monkeypatch.setattr(mod, "_tool_bin", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(mod.subprocess, "run", runner)
+    return mod
+
+
+def test_live_smoke_main_runs_vacuous_canary_and_unreachable_witness_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Driving `live_smoke.main([])` executes vacuous canary and unreachable witness checks."""
+    runner = _FakeLiveSmokeRunner()
+    mod = _patch_live_smoke_runner(monkeypatch, runner)
+
+    assert mod.main([]) == 0
+
+    by_name: dict[str, dict[str, object]] = {
+        str(inst["name"]): inst for batch in runner.verify_configs for inst in batch
+    }
+    assert "vacuous_counter" in by_name
+    assert by_name["vacuous_counter"]["step"] == "stutter_step"
+    assert by_name["vacuous_counter"]["canary"] == "canary_reaches_one"
+
+    assert "deadlock_counter" in by_name
+    assert by_name["deadlock_counter"]["init"] == "deadlock_init"
+
+    assert "counter_unreachable_witness" in by_name
+    assert by_name["counter_unreachable_witness"]["witnesses"] == [
+        "reached_cap",
+        "unreachable_ten",
+    ]
+
+    assert "counter_bad_cw" in by_name
+    assert by_name["counter_bad_cw"]["canary"] == "no_such_canary"
+    assert by_name["counter_bad_cw"]["witnesses"] == ["no_such_witness"]
+
+
+@pytest.mark.parametrize(
+    ("instance_name", "wrong_result", "expected_error"),
+    [
+        (
+            "vacuous_counter",
+            (0, "HELD instance:vacuous_counter\n", ""),
+            "vacuous canary check failed",
+        ),
+        (
+            "vacuous_counter",
+            (1, "HELD instance:vacuous_counter\n", "VIOLATED instance:vacuous_counter\n"),
+            "vacuous canary check failed",
+        ),
+        (
+            "deadlock_counter",
+            (0, "HELD instance:deadlock_counter\n", ""),
+            "deadlock canary check failed",
+        ),
+        (
+            "counter_unreachable_witness",
+            (
+                0,
+                (
+                    "HELD instance:counter_unreachable_witness\n"
+                    "HELD canary:counter_unreachable_witness:canary_reaches_one\n"
+                    "HELD witness:counter_unreachable_witness:reached_cap\n"
+                    "HELD witness:counter_unreachable_witness:unreachable_ten\n"
+                ),
+                "",
+            ),
+            "unreachable witness check failed",
+        ),
+        (
+            "counter_bad_cw",
+            (1, "", "VIOLATED canary:counter_bad_cw:no_such_canary\n"),
+            "canary/witness tool-error check expected exit 3",
+        ),
+    ],
+)
+def test_live_smoke_main_fails_on_wrong_canary_or_witness_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    instance_name: str,
+    wrong_result: tuple[int, str, str],
+    expected_error: str,
+) -> None:
+    """`live_smoke.main([])` returns 1 when a canary or witness smoke case returns wrong output."""
+    runner = _FakeLiveSmokeRunner(verify_overrides={instance_name: wrong_result})
+    mod = _patch_live_smoke_runner(monkeypatch, runner)
+
+    assert mod.main([]) == 1
+    captured = capsys.readouterr()
+    assert expected_error in captured.err
 
 
 def test_ticket_07_and_08_decision_records_exist_and_are_indexed() -> None:

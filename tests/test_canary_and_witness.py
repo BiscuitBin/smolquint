@@ -4,8 +4,13 @@
 import hashlib
 import io
 import json
+import os
 import signal
+import socket
+import sys
 import tarfile
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -23,7 +28,16 @@ from smolquint.fakes import (
     FakeProcessRunner,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
+from smolquint.process import (
+    CancellationError,
+    ManagedProcess,
+    ProcessRequest,
+    ProcessResult,
+    SubprocessRunner,
+    cancellation_check_context,
+    cancellation_scope,
+    defer_cancellation,
+)
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -37,6 +51,7 @@ from smolquint.verify import (
     canary_check_id,
     classify_canary_outcome,
     classify_witness_outcome,
+    parse_quint_verify_output,
     verify_canary,
     verify_instance_checks,
     verify_witness,
@@ -967,3 +982,383 @@ def test_cli_verify_rejects_missing_canary_in_config_with_exit_3(
     assert downloader.calls == []
     assert runner.server_calls == []
     assert runner.quint_calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_trace",
+    [
+        [None],
+        [{}],
+        [NON_EMPTY_TRACE[0], None],
+        [None, NON_EMPTY_TRACE[0]],
+        [NON_EMPTY_TRACE[0], {}],
+        [NON_EMPTY_TRACE[0], "not-a-state"],
+        [NON_EMPTY_TRACE[0], 42],
+    ],
+)
+def test_canary_rejects_null_empty_and_mixed_trace_elements_as_tool_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_trace: list[object],
+) -> None:
+    """Traces containing null, empty objects, or non-record items fail as TOOL_ERROR (exit 3)."""
+    out_path = tmp_path / "out.json"
+    out_path.write_text(
+        json.dumps(
+            {
+                "stage": "verifying",
+                "status": "violation",
+                "message": "found a counterexample",
+                "trace": bad_trace,
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed = parse_quint_verify_output(1, out_path)
+    assert parsed.status is QuintVerifyStatus.TOOL_ERROR
+    assert parsed.has_trace is False
+
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "bad_trace_inst"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\n'
+            'init = "init"\n'
+            'step = "step"\n'
+            "max_steps = 5\n"
+            'invariants = ["non_negative"]\n'
+            'canary = "canary_moves"\n'
+        ),
+    )
+    monkeypatch.chdir(project)
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        if _extract_flag(request.argv, "--invariant=") == "canary_moves":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": bad_trace,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runtime, _dl, _runner, _ports = _make_runtime(
+        tmp_path,
+        process_runner=_VerifyFakeRunner(handle),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "HELD instance:bad_trace_inst" in res.stdout
+    assert "TOOL_ERROR canary:bad_trace_inst:canary_moves" in res.stderr
+    assert "1 held, 0 violated, 1 tool error(s)" in res.stderr
+
+
+def test_cli_verify_witness_exits_3_when_deadline_crosses_during_final_ownership_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Crossing the monotonic deadline during the final ownership probe fails a passing witness."""
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "witness_probe_deadline"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\n'
+            'init = "init"\n'
+            'step = "step"\n'
+            "max_steps = 5\n"
+            'invariants = ["non_negative"]\n'
+            'canary = "canary_moves"\n'
+            'witnesses = ["reached_three"]\n'
+            "timeout_seconds = 5\n"
+        ),
+    )
+    monkeypatch.chdir(project)
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    server_index = [0]
+
+    class _SlowFinalProbeServer(FakeManagedProcess):
+        """Returns True on final ownership probe after advancing clock past the deadline."""
+
+        def __init__(self, port: int) -> None:
+            super().__init__(owned_ports={port})
+            self._probes = 0
+
+        def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
+            del port, timeout_seconds
+            self._probes += 1
+            if self._probes > 1:
+                now[0] += 6.0
+            return True
+
+    def start_server(request: ProcessRequest) -> FakeManagedProcess:
+        server_index[0] += 1
+        port = int(_extract_flag(request.argv, "--port="))
+        expected_witness_server_idx = 3
+        if server_index[0] == expected_witness_server_idx:
+            return _SlowFinalProbeServer(port)
+        return FakeManagedProcess(owned_ports={port})
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        if _has_flag_prefix(request.argv, "--observation="):
+            obs = _extract_flag(request.argv, "--observation=")
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "observed",
+                    "reached": [obs],
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        if _extract_flag(request.argv, "--invariant=") == "canary_moves":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runtime, _dl, _runner, _ports = _make_runtime(
+        tmp_path,
+        process_runner=_VerifyFakeRunner(handle, server_handler=start_server),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "HELD instance:witness_probe_deadline" in res.stdout
+    assert "HELD canary:witness_probe_deadline:canary_moves" in res.stdout
+    assert "TOOL_ERROR witness:witness_probe_deadline:reached_three" in res.stderr
+    assert "timed out" in res.stderr
+    assert "2 held, 0 violated, 1 tool error(s)" in res.stderr
+
+
+def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_tears_down(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM during a witness tears down server + Quint descendants and reports check/signal."""
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "counter_sig"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\n'
+            'init = "init"\n'
+            'step = "step"\n'
+            "max_steps = 5\n"
+            'invariants = ["non_negative"]\n'
+            'canary = "canary_moves"\n'
+            'witnesses = ["reached_three"]\n'
+        ),
+    )
+    monkeypatch.chdir(project)
+
+    server_pid_file = tmp_path / "witness-server.pid"
+    quint_desc_pid_file = tmp_path / "witness-quint-desc.pid"
+    parent_pid = os.getpid()
+
+    fake_apalache_script = (
+        f"#!{sys.executable}\n"
+        "import os, pathlib, signal, socket, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "port = int(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--port=')))\n"
+        "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "sock.bind(('127.0.0.1', port))\n"
+        "sock.listen(5)\n"
+        f"pathlib.Path({str(server_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n"
+    ).encode()
+
+    fake_quint_script = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, signal, subprocess, sys, time\n"
+        "out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--out='))\n"
+        "obs = [a for a in sys.argv if a.startswith('--observation=')]\n"
+        "if obs:\n"
+        "    desc = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "time.sleep(60)'\n"
+        "    child = subprocess.Popen([sys.executable, '-I', '-c', desc], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"    pathlib.Path({str(quint_desc_pid_file)!r}).write_text("
+        "str(child.pid), encoding='utf-8')\n"
+        f"    os.kill({parent_pid}, signal.SIGTERM)\n"
+        "    time.sleep(60)\n"
+        "inv = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--invariant='))\n"
+        "if inv == 'canary_moves':\n"
+        "    pathlib.Path(out).write_text(json.dumps({'stage': 'verifying', "
+        "'status': 'violation', 'message': 'found a counterexample', "
+        "'trace': [{'id': 0}]}), encoding='utf-8')\n"
+        "    sys.exit(1)\n"
+        "pathlib.Path(out).write_text(json.dumps({'stage': 'verifying', 'status': 'ok'}), "
+        "encoding='utf-8')\n"
+    ).encode()
+
+    eval_bytes = _build_archive({"quint_evaluator": (b"#!/bin/sh\nexit 0\n", 0o755)})
+    jre_bytes = _build_archive({"jdk-21.0.13.1+2-jre/bin/java": (b"#!/bin/sh\nexit 0\n", 0o755)})
+    ap_bytes = _build_archive(
+        {
+            "apalache/bin/apalache-mc": (fake_apalache_script, 0o755),
+            "apalache/lib/apalache.jar": (b"fake-jar", 0o644),
+        }
+    )
+    pins = PinSet.create(
+        quint_version="0.35.0",
+        quint={
+            Platform.LINUX_X86_64: ArtifactPin(
+                name="quint",
+                version="0.35.0",
+                platform=Platform.LINUX_X86_64,
+                url="https://example.invalid/quint-sig",
+                sha256=hashlib.sha256(fake_quint_script).hexdigest(),
+                filename="quint-sig",
+            ),
+            Platform.DARWIN_ARM64: ArtifactPin(
+                name="quint",
+                version="0.35.0",
+                platform=Platform.DARWIN_ARM64,
+                url="https://example.invalid/quint-sig-mac",
+                sha256=hashlib.sha256(fake_quint_script).hexdigest(),
+                filename="quint-sig-mac",
+            ),
+        },
+        evaluator={
+            Platform.LINUX_X86_64: ArtifactPin(
+                name="rust-evaluator",
+                version="v0.8.0",
+                platform=Platform.LINUX_X86_64,
+                url="https://example.invalid/eval-sig.tar.gz",
+                sha256=hashlib.sha256(eval_bytes).hexdigest(),
+                filename="eval-sig.tar.gz",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("quint_evaluator"),),
+            ),
+            Platform.DARWIN_ARM64: ArtifactPin(
+                name="rust-evaluator",
+                version="v0.8.0",
+                platform=Platform.DARWIN_ARM64,
+                url="https://example.invalid/eval-sig-mac.tar.gz",
+                sha256=hashlib.sha256(eval_bytes).hexdigest(),
+                filename="eval-sig-mac.tar.gz",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("quint_evaluator"),),
+            ),
+        },
+        jre={
+            Platform.LINUX_X86_64: ArtifactPin(
+                name="jre",
+                version="jdk-21.0.13.1+2",
+                platform=Platform.LINUX_X86_64,
+                url="https://example.invalid/jre-sig.tar.gz",
+                sha256=hashlib.sha256(jre_bytes).hexdigest(),
+                filename="jre-sig.tar.gz",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("jdk-21.0.13.1+2-jre/bin/java"),),
+            ),
+            Platform.DARWIN_ARM64: ArtifactPin(
+                name="jre",
+                version="jdk-21.0.13.1+2",
+                platform=Platform.DARWIN_ARM64,
+                url="https://example.invalid/jre-sig-mac.tar.gz",
+                sha256=hashlib.sha256(jre_bytes).hexdigest(),
+                filename="jre-sig-mac.tar.gz",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("jdk-21.0.13.1+2-jre/bin/java"),),
+            ),
+        },
+        apalache=ArtifactPin(
+            name="apalache",
+            version="0.62.4",
+            platform=None,
+            url="https://example.invalid/ap-sig.tgz",
+            sha256=hashlib.sha256(ap_bytes).hexdigest(),
+            filename="ap-sig.tgz",
+            kind=ArtifactKind.ARCHIVE,
+            required_executables=(Path("apalache/bin/apalache-mc"),),
+        ),
+    )
+    downloader = FakeDownloader(
+        payloads={
+            pins.quint_for(Platform.LINUX_X86_64).url: fake_quint_script,
+            pins.evaluator_for(Platform.LINUX_X86_64).url: eval_bytes,
+            pins.jre_for(Platform.LINUX_X86_64).url: jre_bytes,
+            pins.apalache.url: ap_bytes,
+        }
+    )
+
+    free_ports: list[int] = []
+    for _ in range(3):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            free_ports.append(probe.getsockname()[1])
+
+    runtime = Runtime(
+        platform=Platform.LINUX_X86_64,
+        cache_dir=tmp_path / "sig-cache",
+        downloader=downloader,
+        process_runner=SubprocessRunner(terminate_grace_seconds=0.15),
+        pins=pins,
+        port_allocator=FakePortAllocator(free_ports),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+
+    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "SIGTERM" in res.stderr
+    assert "witness:counter_sig:reached_three" in res.stderr
+    for pid_path in (server_pid_file, quint_desc_pid_file):
+        assert pid_path.is_file()
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_cancellation_check_context_preserves_check_id_across_defer_and_worker_thread() -> None:
+    """Deferred cancellation keeps the active check id and non-main threads treat it as no-op."""
+    with cancellation_scope():
+        with (
+            pytest.raises(CancellationError) as exc_info,
+            cancellation_check_context("canary:counter:canary_moves"),
+            defer_cancellation(),
+        ):
+            os.kill(os.getpid(), signal.SIGHUP)
+        assert exc_info.value.signal_name == "SIGHUP"
+        assert exc_info.value.check_id == "canary:counter:canary_moves"
+        assert "SIGHUP" in str(exc_info.value)
+        assert "canary:counter:canary_moves" in str(exc_info.value)
+
+    worker_ran = False
+
+    def _worker() -> None:
+        nonlocal worker_ran
+        with cancellation_check_context("witness:counter:reached_three"):
+            worker_ran = True
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join(timeout=5)
+    assert worker_ran

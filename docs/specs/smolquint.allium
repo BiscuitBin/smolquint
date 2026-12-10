@@ -1404,7 +1404,8 @@ rule VerifyStopsServerOnInterruption {
         -- deferred during process registration and process-group teardown so
         -- `SIGTERM`-to-`SIGKILL` escalation always finishes for both Quint and
         -- Apalache process groups before unwinding temporary directories,
-        -- reporting cancellation to stderr, and exiting with exit code 3.
+        -- reporting the cancelling signal and active `check_id` (when a check
+        -- is running) to stderr, and exiting with exit code 3.
 }
 
 rule VerifyPassesWhenAllInstancesHold {
@@ -1845,33 +1846,36 @@ surface CliCommands {
 
     @guarantee VerifyPerRunPortAndTeardown
         -- Each verify check (instance, canary, or witness) uses one shared
-        -- monotonic deadline, opens child capture files inside its guarded
-        -- startup block, starts the pinned `apalache-mc server --port=<port>`
-        -- directly in its own process group, verifies that process owns the
-        -- TCP listener (using Linux `/proc` or `/usr/sbin/lsof` by absolute
-        -- path capped at the remaining budget, reporting probe launch errors
-        -- directly), supervises the owned server while `quint verify` runs
-        -- (stopping Quint and classifying as `tool_error` if the server exits
-        -- or loses port ownership), retries bounded fresh ports on bind
-        -- conflict while deadline remains, turns setup failures into
-        -- per-check tool errors, and stops both Quint and Apalache process
-        -- groups under separately bounded teardown with whole-command deferred
-        -- `SIGINT`/`SIGTERM`/`SIGHUP` cancellation so registration and
-        -- `SIGKILL` escalation cannot be interrupted.
+        -- monotonic deadline (re-checked after the final TCP ownership probe
+        -- before accepting any report), opens child capture files inside its
+        -- guarded startup block, starts the pinned
+        -- `apalache-mc server --port=<port>` directly in its own process
+        -- group, verifies that process owns the TCP listener (using Linux
+        -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
+        -- budget, reporting probe launch errors directly), supervises the
+        -- owned server while `quint verify` runs (stopping Quint and
+        -- classifying as `tool_error` if the server exits or loses port
+        -- ownership), retries bounded fresh ports on bind conflict while
+        -- deadline remains, turns setup failures into per-check tool errors,
+        -- and stops both Quint and Apalache process groups under separately
+        -- bounded teardown with whole-command deferred
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` cancellation (carrying the signal and
+        -- active `check_id` through cleanup and reporting both) so
+        -- registration and `SIGKILL` escalation cannot be interrupted.
 
     @guarantee VerifyDistinctViolationAndToolError
         -- `smolquint verify` runs each canary with a single
         -- `--invariant=<canary>` (passing only on a verified violation with
-        -- `"found a counterexample"` and non-empty `trace`; never on a
-        -- deadlock, missing trace, or tool error) and each witness with
-        -- `--no-invariant --observation=<witness>` (passing only when
-        -- `status == "observed"` and its own name is in `reached`), classifies
-        -- results from Quint's exit code paired with `--out` JSON, reports
-        -- every check through a uniform check-kind result model naming which
-        -- instance, canary, or witness failed and why, and exits 0 when all
-        -- checks hold, 1 when violations occur with no tool errors, and 3 on
-        -- any tool, config, install, setup, or interruption error (reserving 2
-        -- for CLI usage errors).
+        -- `"found a counterexample"` and a non-empty trace of valid state
+        -- records; never on a deadlock, invalid/missing trace, or tool error)
+        -- and each witness with `--no-invariant --observation=<witness>`
+        -- (passing only when `status == "observed"` and its own name is in
+        -- `reached`), classifies results from Quint's exit code paired with
+        -- `--out` JSON, reports every check through a uniform check-kind
+        -- result model naming which instance, canary, or witness failed and
+        -- why, and exits 0 when all checks hold, 1 when violations occur with
+        -- no tool errors, and 3 on any tool, config, install, setup, or
+        -- interruption error (reserving 2 for CLI usage errors).
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,

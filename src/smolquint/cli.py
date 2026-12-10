@@ -240,7 +240,10 @@ def verify_command() -> None:
     except SmolquintError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except (KeyboardInterrupt, CancellationError) as exc:
+    except CancellationError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    except KeyboardInterrupt as exc:
         typer.echo("Error: Verification interrupted.", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
 

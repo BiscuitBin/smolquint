@@ -18,6 +18,7 @@ from smolquint.process import (
     ProcessRequest,
     ProcessResult,
     ProcessRunner,
+    cancellation_check_context,
     defer_cancellation,
 )
 from smolquint.quint import build_quint_env, describe_signal, normalize_path
@@ -185,9 +186,18 @@ def witness_check_id(instance_name: str, witness: str) -> str:
     return f"{VerifyCheckKind.WITNESS.value}:{instance_name}:{witness}"
 
 
+def _is_valid_trace_state(state: object) -> bool:
+    """Return True iff `state` is a non-empty JSON object representing a Quint trace state."""
+    return isinstance(state, dict) and len(state) > 0
+
+
 def _has_non_empty_trace(raw_trace: object) -> bool:
-    """Return True iff Quint's `--out` JSON `trace` field is a non-empty list of states."""
-    return isinstance(raw_trace, list) and len(raw_trace) > 0
+    """Return True iff Quint's `--out` JSON `trace` is a non-empty list of valid state records."""
+    return (
+        isinstance(raw_trace, list)
+        and len(raw_trace) > 0
+        and all(_is_valid_trace_state(state) for state in raw_trace)
+    )
 
 
 def _format_report_error(data: dict[str, object]) -> str:
@@ -537,6 +547,18 @@ def _timed_out_quint_outcome(quint_proc: ManagedProcess) -> _AttemptOutcome:
     )
 
 
+def _timed_out_result(quint_result: ProcessResult) -> _AttemptOutcome:
+    """Wrap an already-terminated Quint process result as a timed-out outcome."""
+    return _AttemptOutcome(
+        proc=ProcessResult(
+            returncode=quint_result.returncode,
+            stdout=quint_result.stdout,
+            stderr=quint_result.stderr,
+            timed_out=True,
+        )
+    )
+
+
 def _finalize_completed_quint(
     *,
     quint_proc: ManagedProcess,
@@ -552,16 +574,11 @@ def _finalize_completed_quint(
         return _AttemptOutcome(proc=quint_result)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return _AttemptOutcome(
-            proc=ProcessResult(
-                returncode=quint_result.returncode,
-                stdout=quint_result.stdout,
-                stderr=quint_result.stderr,
-                timed_out=True,
-            )
-        )
+        return _timed_out_result(quint_result)
     if not server.owns_tcp_port(port, timeout_seconds=remaining):
         return _server_lost_outcome(server)
+    if deadline - time.monotonic() <= 0:
+        return _timed_out_result(quint_result)
     return _AttemptOutcome(proc=quint_result)
 
 
@@ -803,6 +820,25 @@ def _run_verify_check(
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
     """Run Apalache verification for one check spec with owned server, retries, and deadline."""
+    with cancellation_check_context(check.check_id):
+        return _run_verify_check_attempts(
+            toolchain=toolchain,
+            project_root=project_root,
+            check=check,
+            runner=runner,
+            port_allocator=port_allocator,
+        )
+
+
+def _run_verify_check_attempts(
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    check: _CheckSpec,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+) -> VerifyCheckResult:
+    """Execute bounded port-retry attempts for one check spec within its deadline."""
     timeout_seconds = check.instance.timeout_seconds
     deadline = time.monotonic() + timeout_seconds
     ctx = _InstanceContext(
