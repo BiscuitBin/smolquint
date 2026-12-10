@@ -58,21 +58,37 @@ class PinSet:
 
     quint_version: str
     quint: Mapping[Platform, ArtifactPin]
+    evaluator_version: str
+    evaluator: Mapping[Platform, ArtifactPin]
 
     @classmethod
-    def create(cls, *, quint_version: str, quint: Mapping[Platform, ArtifactPin]) -> "PinSet":
-        """Construct an immutable PinSet wrapping its platform table in MappingProxyType."""
+    def create(
+        cls,
+        *,
+        quint_version: str,
+        quint: Mapping[Platform, ArtifactPin],
+        evaluator_version: str,
+        evaluator: Mapping[Platform, ArtifactPin],
+    ) -> "PinSet":
+        """Construct an immutable PinSet wrapping its platform tables in MappingProxyType."""
         return cls(
             quint_version=quint_version,
             quint=MappingProxyType(dict(quint)),
+            evaluator_version=evaluator_version,
+            evaluator=MappingProxyType(dict(evaluator)),
         )
 
     def quint_for(self, target_platform: Platform) -> ArtifactPin:
         """Return the pinned Quint binary descriptor for `target_platform`."""
         return self.quint[target_platform]
 
+    def evaluator_for(self, target_platform: Platform) -> ArtifactPin:
+        """Return the pinned Rust evaluator archive descriptor for `target_platform`."""
+        return self.evaluator[target_platform]
+
 
 QUINT_VERSION = "0.35.0"
+EVALUATOR_VERSION = "v0.8.0"
 
 SHIPPED_PINS: PinSet = PinSet.create(
     quint_version=QUINT_VERSION,
@@ -98,6 +114,31 @@ SHIPPED_PINS: PinSet = PinSet.create(
             ),
             sha256="1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa",
             filename="quint-macos-arm64",
+        ),
+    },
+    evaluator_version=EVALUATOR_VERSION,
+    evaluator={
+        Platform.LINUX_X86_64: ArtifactPin(
+            name="rust-evaluator",
+            version=EVALUATOR_VERSION,
+            platform=Platform.LINUX_X86_64,
+            url=(
+                f"https://github.com/quint-co/quint/releases/download/"
+                f"evaluator/{EVALUATOR_VERSION}/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz"
+            ),
+            sha256="774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51",
+            filename="quint_evaluator-x86_64-unknown-linux-gnu.tar.gz",
+        ),
+        Platform.DARWIN_ARM64: ArtifactPin(
+            name="rust-evaluator",
+            version=EVALUATOR_VERSION,
+            platform=Platform.DARWIN_ARM64,
+            url=(
+                f"https://github.com/quint-co/quint/releases/download/"
+                f"evaluator/{EVALUATOR_VERSION}/quint_evaluator-aarch64-apple-darwin.tar.gz"
+            ),
+            sha256="cc016a73031f8717f7c7b9f2a54eb21b15d58b2a1f1ee7f1750a225e00a76672",
+            filename="quint_evaluator-aarch64-apple-darwin.tar.gz",
         ),
     },
 )

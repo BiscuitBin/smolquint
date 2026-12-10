@@ -16,7 +16,7 @@ import pytest
 from smolquint.download import HttpsOnlyRedirectHandler, UrllibDownloader
 from smolquint.errors import DownloadError, ToolExecutionError
 from smolquint.fakes import FakeDownloader, FakeProcessRunner
-from smolquint.process import ProcessRequest, ProcessResult, SubprocessRunner
+from smolquint.process import ProcessRequest, ProcessResult, StdioMode, SubprocessRunner
 
 EXPECTED_NONZERO_RC = 7
 REDIRECT_CODE = 302
@@ -165,6 +165,14 @@ def test_subprocess_runner_rejects_empty_argv_and_missing_executable() -> None:
 
     with pytest.raises(ToolExecutionError, match="Failed to start"):
         runner.run(ProcessRequest(argv=("/nonexistent/smolquint-missing-bin",)))
+
+    with pytest.raises(ToolExecutionError, match="Failed to start"):
+        runner.run(
+            ProcessRequest(
+                argv=("/nonexistent/smolquint-missing-bin",),
+                stdio=StdioMode.INHERIT,
+            )
+        )
 
 
 def test_subprocess_runner_terminates_process_group_on_timeout(tmp_path: Path) -> None:
@@ -361,6 +369,147 @@ def test_subprocess_runner_cleans_up_lingering_descendant_after_normal_exit(
         os.kill(descendant_pid, 0)
 
 
+def test_subprocess_runner_inherit_passes_raw_bytes_and_exit_code_unchanged(
+    tmp_path: Path,
+) -> None:
+    """`StdioMode.INHERIT` passes stdin/stdout/stderr byte for byte without UTF-8 decoding."""
+    import subprocess as _subprocess  # noqa: PLC0415  Outer harness to inspect inherited fds.
+
+    raw_stdin = b"\x80\xff\x00raw-in\r\n"
+    raw_stderr = b"\xfe\xedraw-err\n"
+    child_code = (
+        "import os, sys; "
+        "data = sys.stdin.buffer.read(); "
+        "sys.stdout.buffer.write(data + b'\\x01' + os.environ['MARKER'].encode()); "
+        "sys.stdout.buffer.flush(); "
+        f"sys.stderr.buffer.write({raw_stderr!r}); "
+        "sys.stderr.buffer.flush(); "
+        f"sys.exit({EXPECTED_NONZERO_RC})"
+    )
+    driver_code = (
+        "import os, pathlib, sys; "
+        "from smolquint.process import ProcessRequest, StdioMode, SubprocessRunner; "
+        "runner = SubprocessRunner(); "
+        "res = runner.run(ProcessRequest("
+        f"argv=(sys.executable, '-I', '-c', {child_code!r}), "
+        f"cwd=pathlib.Path({str(tmp_path)!r}), "
+        "env={'MARKER': 'ok', 'PATH': os.environ.get('PATH', '/usr/bin:/bin')}, "
+        "stdio=StdioMode.INHERIT, "
+        ")); "
+        "assert res.stdout == '' and res.stderr == '' and res.timed_out is False; "
+        "sys.exit(res.returncode)"
+    )
+
+    completed = _subprocess.run(
+        [sys.executable, "-c", driver_code],
+        input=raw_stdin,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == EXPECTED_NONZERO_RC
+    assert completed.stdout == raw_stdin + b"\x01ok"
+    assert completed.stderr == raw_stderr
+
+
+def test_subprocess_runner_inherit_terminates_process_group_on_timeout(tmp_path: Path) -> None:
+    """Timed-out `StdioMode.INHERIT` calls terminate the entire process group."""
+    pid_file = tmp_path / "inherit-child.pid"
+    code = (
+        "import pathlib, subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.3)
+
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=0.5,
+            stdio=StdioMode.INHERIT,
+        )
+    )
+
+    assert result.timed_out is True
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_subprocess_runner_inherit_terminates_group_on_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KeyboardInterrupt during `StdioMode.INHERIT` wait tears down the process group."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for Popen monkeypatch.
+
+    observed_pids: list[int] = []
+    real_popen = _subprocess.Popen
+
+    class _InterruptingWaitPopen(_subprocess.Popen[bytes]):
+        def wait(self, timeout: float | None = None) -> int:
+            if not observed_pids:
+                observed_pids.append(self.pid)
+                raise KeyboardInterrupt
+            return super().wait(timeout=timeout)
+
+    monkeypatch.setattr(_subprocess, "Popen", _InterruptingWaitPopen)
+    try:
+        runner = SubprocessRunner(terminate_grace_seconds=0.5)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(
+                ProcessRequest(
+                    argv=(sys.executable, "-I", "-c", "import time; time.sleep(60)"),
+                    env={"PATH": "/usr/bin:/bin"},
+                    stdio=StdioMode.INHERIT,
+                )
+            )
+    finally:
+        monkeypatch.setattr(_subprocess, "Popen", real_popen)
+
+    assert len(observed_pids) == 1
+    with pytest.raises(ProcessLookupError):
+        os.kill(observed_pids[0], 0)
+
+
+def test_subprocess_runner_inherit_cleans_up_lingering_descendant_after_exit(
+    tmp_path: Path,
+) -> None:
+    """In `StdioMode.INHERIT`, lingering descendants are cleaned up when the leader exits."""
+    pid_file = tmp_path / "inherit-lingering.pid"
+    descendant_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    leader_code = (
+        "import pathlib, subprocess, sys; "
+        f"child = subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.15)
+
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", leader_code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=5.0,
+            stdio=StdioMode.INHERIT,
+        )
+    )
+
+    assert result.timed_out is False
+    assert result.returncode == 0
+    assert pid_file.is_file()
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(descendant_pid, 0)
+
+
 def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) -> None:
     """In-memory fakes record every call and handle default, scripted, and missing cases."""
     downloader = FakeDownloader({"https://example.invalid/ok": b"abc"})
@@ -375,4 +524,10 @@ def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) ->
     default_runner = FakeProcessRunner()
     res = default_runner.run(ProcessRequest(argv=("quint", "--version")))
     assert res == ProcessResult(returncode=0, stdout="", stderr="")
-    assert len(default_runner.calls) == 1
+    assert default_runner.calls[0].stdio is StdioMode.CAPTURE
+
+    res_inherit = default_runner.run(
+        ProcessRequest(argv=("quint", "--help"), stdio=StdioMode.INHERIT)
+    )
+    assert res_inherit == ProcessResult(returncode=0, stdout="", stderr="")
+    assert default_runner.calls[1].stdio is StdioMode.INHERIT
