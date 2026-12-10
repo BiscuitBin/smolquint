@@ -8,8 +8,8 @@
 
 **Status:** ready-for-agent
 
-- [ ] Mutant patches are listed in `smolquint.toml` and each header names one property
-- [ ] Each patch is applied to a temporary copy, and the copy is removed afterwards
-- [ ] A mutant passes only when its named property is violated; no violation, or a violation of a different property, fails verify
-- [ ] A patch that does not apply, or a header with no property, is a clear error
-- [ ] The live recipe covers a caught mutant and a surviving one
+- [x] Mutant patches are listed in `smolquint.toml` and each header names one property
+- [x] Each patch is applied to a temporary copy, and the copy is removed afterwards
+- [x] A mutant passes only when its named property is violated; no violation, or a violation of a different property, fails verify
+- [x] A patch that does not apply, or a header with no property, is a clear error
+- [x] The live recipe covers a caught mutant and a surviving one

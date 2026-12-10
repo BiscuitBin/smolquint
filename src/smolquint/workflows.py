@@ -8,7 +8,13 @@ from pathlib import Path
 from smolquint.cache import ToolCache, resolve_cache_dir
 from smolquint.config import find_project_root, load_config
 from smolquint.download import Downloader, UrllibDownloader
-from smolquint.errors import ArchiveError, ConfigError, MissingSpecsError
+from smolquint.errors import (
+    ArchiveError,
+    ConfigError,
+    MissingMutantPatchesError,
+    MissingSpecsError,
+)
+from smolquint.mutants import PatchApplier, UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import SHIPPED_PINS, PinSet, Platform, detect_platform
 from smolquint.process import (
     LoopbackPortAllocator,
@@ -30,7 +36,7 @@ from smolquint.verify import VerifyReport, VerifyToolchain, verify_instance
 
 @dataclass(frozen=True)
 class Runtime:
-    """Injected platform, cache, pin set, port allocator, and process/download seams."""
+    """Injected platform, cache, pin set, port allocator, patch applier, and tool seams."""
 
     platform: Platform
     cache_dir: Path
@@ -38,6 +44,7 @@ class Runtime:
     process_runner: ProcessRunner
     pins: PinSet = SHIPPED_PINS
     port_allocator: PortAllocator = field(default_factory=LoopbackPortAllocator)
+    patch_applier: PatchApplier = field(default_factory=UnifiedDiffPatchApplier)
 
 
 def default_runtime() -> Runtime:
@@ -49,6 +56,7 @@ def default_runtime() -> Runtime:
         process_runner=SubprocessRunner(),
         pins=SHIPPED_PINS,
         port_allocator=LoopbackPortAllocator(),
+        patch_applier=UnifiedDiffPatchApplier(),
     )
 
 
@@ -154,7 +162,7 @@ def run_quint(cwd: Path, args: Sequence[str], runtime: Runtime) -> int:
 
 
 def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
-    """Validate verify config, cache Quint/JRE/Apalache, and verify every configured instance."""
+    """Validate verify config, cache Quint/JRE/Apalache, and verify instances and mutants."""
     with cancellation_scope():
         config = load_config(project_dir)
         if not config.verify.instances:
@@ -172,6 +180,18 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
                 missing.append(inst.spec)
         if missing:
             raise MissingSpecsError(tuple(missing))
+
+        missing_patches: list[Path] = []
+        seen_missing_patches: set[Path] = set()
+        for mutant in config.verify.mutants:
+            if (
+                not (config.root / mutant.patch).is_file()
+                and mutant.patch not in seen_missing_patches
+            ):
+                seen_missing_patches.add(mutant.patch)
+                missing_patches.append(mutant.patch)
+        if missing_patches:
+            raise MissingMutantPatchesError(tuple(missing_patches))
 
         cache = ToolCache(
             cache_dir=runtime.cache_dir,
@@ -214,7 +234,8 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
             apalache_version=runtime.pins.apalache_version,
         )
 
-        results = tuple(
+        instances_by_name = {inst.name: inst for inst in config.verify.instances}
+        instance_results = tuple(
             verify_instance(
                 toolchain=toolchain,
                 project_root=config.root,
@@ -224,4 +245,16 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
             )
             for inst in config.verify.instances
         )
-        return VerifyReport(checks=results)
+        mutant_results = tuple(
+            verify_mutant(
+                toolchain=toolchain,
+                project_root=config.root,
+                instance=instances_by_name[mutant.instance],
+                mutant=mutant,
+                runner=runtime.process_runner,
+                port_allocator=runtime.port_allocator,
+                patch_applier=runtime.patch_applier,
+            )
+            for mutant in config.verify.mutants
+        )
+        return VerifyReport(checks=(*instance_results, *mutant_results))

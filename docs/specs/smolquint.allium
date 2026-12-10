@@ -53,15 +53,17 @@
 --     and — once all specs typecheck — runs every configured `quint test`
 --     target via exit code plus `--out <file.json>`, naming each failing test
 --     and reporting every per-spec or per-target tool error.
---   - `smolquint verify`: validates explicit `[[verify.instances]]` config in
---     `smolquint.toml` (name, spec, main module, init, step, max_steps,
---     invariants as Quint identifiers with qualified names allowed and literals
---     or expressions rejected, and optional timeout), checks every instance
---     spec exists on disk, installs and verifies the pinned Quint binary,
---     Eclipse Temurin 21 JRE archive, and Apalache archive through the shared
---     locked `ToolCache.ensure_archive` implementation and links Apalache into
---     the managed `QUINT_HOME` (`apalache-dist-<version>`) via the generic
---     `link_into_quint_home` helper, starts the pinned Apalache server directly
+--   - `smolquint verify`: validates explicit `[[verify.instances]]` and
+--     optional `[[verify.mutants]]` config in `smolquint.toml` (name, spec,
+--     main module, init, step, max_steps, invariants as Quint identifiers with
+--     qualified names allowed and literals or expressions rejected, optional
+--     timeout, and mutant patch entries referencing a declared instance),
+--     checks every instance spec and mutant patch exists on disk, installs and
+--     verifies the pinned Quint binary, Eclipse Temurin 21 JRE archive, and
+--     Apalache archive through the shared locked `ToolCache.ensure_archive`
+--     implementation and links Apalache into the managed `QUINT_HOME`
+--     (`apalache-dist-<version>`) via the generic `link_into_quint_home`
+--     helper, starts the pinned Apalache server directly
 --     (`apalache-mc server --port=<port>`) in its own process group, waits
 --     until that process owns the TCP listener, retries fresh ports on bind
 --     conflicts under one shared monotonic per-instance deadline (keeping
@@ -71,8 +73,13 @@
 --     continuing remaining instances, tears down Quint and Apalache process
 --     groups with deferred whole-command `SIGINT`/`SIGTERM` cancellation so
 --     registration and `SIGKILL` escalation cannot be interrupted, requires a
---     non-empty trace for counterexamples, and distinguishes violations
---     (exit 1) from tool/config/install errors (exit 3).
+--     non-empty trace for counterexamples, runs each configured mutant by
+--     parsing its single-property header, copying project specs to a temporary
+--     directory outside the project, applying the patch behind a seam, running
+--     `quint verify` with only that named property as `--invariant`, removing
+--     the temporary copy even on failure or `SIGTERM`, and passing the mutant
+--     only on a verified violation with a non-empty trace, and distinguishes
+--     violations (exit 1) from tool/config/install/patch/header errors (exit 3).
 --   - `smolquint doctor`: read-only diagnostic command (human-readable or
 --     `--json`) reporting the host platform, hardware virtualization
 --     availability behind a probe seam, each shipped pinned tool's installation
@@ -85,7 +92,7 @@
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
---   canary/witness/mutant verification checks, split CI verification receipts,
+--   canary/witness verification checks, split CI verification receipts,
 --   Quint Studio execution, and VM behaviour.
 --
 -- Vocabulary
@@ -111,14 +118,18 @@
 --   verify instance: an explicitly declared model-checking target in
 --     `smolquint.toml` naming its spec, main module, init, step, max steps,
 --     and invariants.
+--   verify mutant: an explicitly declared unified diff patch in
+--     `smolquint.toml` attached to a verify instance whose header names one
+--     invariant property that must catch the mutation on a temporary copy of
+--     the project specs.
 --   virtualization probe: seam reporting whether host hardware virtualization
 --     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
 --
 -- Black box functions (pure): installed_version, format_version_line,
 -- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin,
 -- shipped_jre_pin, shipped_apalache_pin, verify_sha256, host_matches_platform,
--- tool_cache_state, instance_check_id, allocate_free_port,
--- classify_instance_outcome.
+-- tool_cache_state, instance_check_id, mutant_check_id, allocate_free_port,
+-- classify_instance_outcome, classify_mutant_outcome.
 -- Their contracts are stated where they are used.
 
 ------------------------------------------------------------
@@ -153,7 +164,7 @@ enum CheckOutcome {
     | archive_error
 }
 
-enum VerifyCheckKind { instance }
+enum VerifyCheckKind { instance | mutant }
 
 enum VerifyRawStatus {
     ok
@@ -172,6 +183,7 @@ enum VerifyOutcome {
     | tool_error
     | config_error
     | missing_spec
+    | missing_patch
     | cache_location_error
     | unsupported_platform
     | download_failed
@@ -235,6 +247,7 @@ entity Project {
     specs: Set<SpecFile>
     test_targets: Set<TestTarget>
     verify_instances: Set<VerifyInstance>
+    verify_mutants: Set<VerifyMutant>
 }
 
 -- A Quint specification path declared in `smolquint.toml`.
@@ -265,6 +278,21 @@ entity VerifyInstance {
     max_steps: Integer
     invariants: Set<String>
     expected_raw_status: VerifyRawStatus
+}
+
+-- An explicitly configured mutant check in `smolquint.toml` attached to a verify instance.
+entity VerifyMutant {
+    project: Project
+    name: String
+    instance: VerifyInstance
+    patch_path: String
+    patch_exists_on_disk: Boolean
+    header_valid: Boolean
+    property_name: String
+    property_in_instance: Boolean
+    patch_applies: Boolean
+    expected_raw_status: VerifyRawStatus
+    expected_has_trace: Boolean
 }
 
 -- A per-user cached Quint binary keyed by version, platform, and SHA-256.
@@ -380,6 +408,21 @@ entity VerifyCheckResult {
     server_stopped: Boolean
 }
 
+-- Per-mutant check result emitted during a `smolquint verify` run.
+entity VerifyMutantResult {
+    invocation: VerifyInvocation
+    check_id: String
+    kind: VerifyCheckKind
+    mutant: VerifyMutant
+    target_property: String
+    outcome: VerifyCheckOutcome
+    raw_status: VerifyRawStatus
+    has_trace: Boolean
+    temp_copy_outside_project: Boolean
+    temp_copy_removed: Boolean
+    server_stopped: Boolean
+}
+
 -- One `smolquint doctor` invocation and its reported capabilities.
 entity DoctorInvocation {
     operator: Operator
@@ -477,6 +520,7 @@ rule InitProject {
     ensures: project.specs = {starter}
     ensures: project.test_targets = {starter_test}
     ensures: project.verify_instances = {starter_verify}
+    ensures: project.verify_mutants = {}
     ensures: InitInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -1496,6 +1540,166 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
         -- and exits 3 so tool errors are never masked as clean violations.
 }
 
+rule VerifyFailsOnMissingMutantPatch {
+    when: OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: exists m in project.verify_mutants with not m.patch_exists_on_disk
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: missing_patch,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Fails with exit code 3 before downloading tools when any configured
+        -- `[[verify.mutants]]` patch file is absent on disk, naming each
+        -- missing patch path on stderr.
+}
+
+rule VerifyMutantPassesOnlyOnVerifiedViolation {
+    when: OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: project.verify_mutants.count > 0
+    requires: for m in project.verify_mutants: m.patch_exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
+    requires: for m in project.verify_mutants: m.expected_raw_status = violation and m.expected_has_trace
+    ensures: inv = VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: held,
+        exit_code: ok
+    )
+    ensures:
+        for m in project.verify_mutants:
+            VerifyMutantResult.created(
+                invocation: inv,
+                check_id: mutant_check_id(m.instance.name, m.name),
+                kind: mutant,
+                mutant: m,
+                target_property: m.property_name,
+                outcome: held,
+                raw_status: violation,
+                has_trace: true,
+                temp_copy_outside_project: true,
+                temp_copy_removed: true,
+                server_stopped: true
+            )
+
+    @guidance
+        -- Copies the project specs into a fresh temporary directory outside
+        -- the project root, applies the patch to that temporary copy through
+        -- the patch seam without touching the project's own files, runs
+        -- `quint verify` against the patched copy with ONLY the header-named
+        -- property passed as `--invariant=<property>`, removes the temporary
+        -- copy in a cancellation-deferred `finally` block (even on failure or
+        -- `SIGTERM`), stops the owned Apalache server, and passes the mutant
+        -- (`outcome = held`) only when Quint returns a verified counterexample
+        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
+        -- non-empty trace).
+}
+
+rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
+    when: OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: project.verify_mutants.count > 0
+    requires: for m in project.verify_mutants: m.patch_exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
+    requires: for m in project.verify_mutants: classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) != tool_error
+    requires: exists m in project.verify_mutants with classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = violated
+    ensures: inv = VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: violated,
+        exit_code: violated
+    )
+    ensures:
+        for m in project.verify_mutants:
+            VerifyMutantResult.created(
+                invocation: inv,
+                check_id: mutant_check_id(m.instance.name, m.name),
+                kind: mutant,
+                mutant: m,
+                target_property: m.property_name,
+                outcome: classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace),
+                raw_status: m.expected_raw_status,
+                has_trace: m.expected_has_trace,
+                temp_copy_outside_project: true,
+                temp_copy_removed: true,
+                server_stopped: true
+            )
+
+    @guidance
+        -- A mutant that does not violate its named property (`raw_status = ok`,
+        -- including when the mutation only violates a different property) or
+        -- that triggers a deadlock (`raw_status = deadlock`) never counts as
+        -- caught: it fails verify (`outcome = violated`, exit 1) while still
+        -- removing the temporary spec copy and stopping the Apalache server.
+}
+
+rule VerifyMutantReportsHeaderPatchOrToolError {
+    when: OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: project.verify_mutants.count > 0
+    requires: for m in project.verify_mutants: m.patch_exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires:
+        exists m in project.verify_mutants with (
+            not m.header_valid
+            or not m.property_in_instance
+            or not m.patch_applies
+            or classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = tool_error
+        )
+    ensures: inv = VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: tool_error,
+        exit_code: tool_error
+    )
+    ensures:
+        for m in project.verify_mutants:
+            VerifyMutantResult.created(
+                invocation: inv,
+                check_id: mutant_check_id(m.instance.name, m.name),
+                kind: mutant,
+                mutant: m,
+                target_property: m.property_name,
+                outcome: tool_error,
+                raw_status: tool_error,
+                has_trace: false,
+                temp_copy_outside_project: true,
+                temp_copy_removed: true,
+                server_stopped: true
+            )
+
+    @guidance
+        -- A mutant patch whose header names no property, multiple properties,
+        -- or an invalid Quint identifier, whose named property is not in the
+        -- referenced instance's `invariants`, whose diff fails to apply to the
+        -- temporary spec copy, or whose verification hits a missing trace or
+        -- Quint/Apalache tool error is reported clearly as `tool_error` and
+        -- exits 3 (never counting as caught), while removing any temporary
+        -- copy and leaving the project's own spec files untouched.
+}
+
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
@@ -1553,6 +1757,16 @@ invariant InstalledQuintHomeRequiresOutsideProject {
 invariant VerifyResultsAlwaysStopServer {
     for r in VerifyCheckResults:
         r.server_stopped
+}
+
+invariant VerifyMutantResultsAlwaysCleanUpAndStopServer {
+    for r in VerifyMutantResults:
+        r.temp_copy_outside_project and r.temp_copy_removed and r.server_stopped
+}
+
+invariant VerifyMutantHeldRequiresVerifiedViolationWithTrace {
+    for r in VerifyMutantResults:
+        r.outcome = held implies (r.raw_status = violation and r.has_trace)
 }
 
 invariant VerifyInstancesExplicitlyConfigured {
@@ -1626,6 +1840,7 @@ surface CliCommands {
         OperatorQuintArchiveFails(operator, project, eval_cache)
         OperatorQuintLaunchFails(operator, project, cache, eval_cache, quint_home)
         OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+        OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
         OperatorRunsVerifyUnsupportedPlatform(operator, project)
         OperatorVerifyDownloadFails(operator, project, quint_cache, jre_cache, apalache_cache)
         OperatorVerifyChecksumFails(operator, project, quint_cache, jre_cache, apalache_cache)
@@ -1732,6 +1947,23 @@ surface CliCommands {
         -- exits 0 when all checks hold, 1 when violations occur with no tool
         -- errors, and 3 on any tool, config, install, setup, or interruption
         -- error (reserving 2 for CLI usage errors).
+
+    @guarantee VerifyMutantChecks
+        -- `smolquint verify` reads optional `[[verify.mutants]]` entries from
+        -- `smolquint.toml` (each referencing a declared `instance` and a
+        -- contained relative `patch` path), requires each patch header to name
+        -- exactly one valid Quint property belonging to the referenced
+        -- instance's `invariants`, copies project specs to a temporary
+        -- directory outside the project root, applies each patch through the
+        -- patch seam without modifying the project's own files, runs
+        -- `quint verify` against the patched copy with ONLY the named property
+        -- passed as `--invariant`, removes the temporary copy even on failure
+        -- or `SIGTERM`, passes a mutant (`outcome = held`) only on a verified
+        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
+        -- non-empty trace), fails verify (`outcome = violated`, exit 1) on
+        -- surviving or deadlocking mutants, and reports missing patches,
+        -- missing/invalid headers, non-applying patches, missing traces, and
+        -- tool errors clearly (`tool_error`, exit 3).
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,
@@ -1865,6 +2097,36 @@ surface VerifyInstanceView {
         instance.step_action
         instance.max_steps
         instance.invariants
+}
+
+surface VerifyMutantOutput {
+    facing operator: Operator
+    context result: VerifyMutantResult where invocation.operator = operator
+
+    exposes:
+        result.invocation
+        result.check_id
+        result.kind
+        result.mutant
+        result.target_property
+        result.outcome
+        result.raw_status
+        result.has_trace
+        result.temp_copy_outside_project
+        result.temp_copy_removed
+        result.server_stopped
+}
+
+surface VerifyMutantView {
+    facing operator: Operator
+    context mutant: VerifyMutant
+
+    exposes:
+        mutant.project
+        mutant.name
+        mutant.instance
+        mutant.patch_path
+        mutant.property_name
 }
 
 surface CacheStatus {

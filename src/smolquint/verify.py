@@ -46,6 +46,7 @@ class VerifyCheckKind(StrEnum):
     """
 
     INSTANCE = "instance"
+    MUTANT = "mutant"
 
 
 class QuintVerifyStatus(StrEnum):
