@@ -387,7 +387,7 @@ def classify_witness_outcome(
 
 
 @dataclass(frozen=True)
-class _CheckSpec:
+class VerifyCheckSpec:
     """Parameters defining one single-server Apalache check execution."""
 
     check_id: str
@@ -404,7 +404,7 @@ def _build_verify_argv(
     toolchain: VerifyToolchain,
     port: int,
     out_path: Path,
-    check: _CheckSpec,
+    check: VerifyCheckSpec,
     spec_abs: str,
 ) -> tuple[str, ...]:
     """Construct the exact `quint verify` command line for one check attempt."""
@@ -507,7 +507,7 @@ class _InstanceContext:
     """Immutable parameters shared across port-retry attempts for one verify check."""
 
     toolchain: VerifyToolchain
-    check: _CheckSpec
+    check: VerifyCheckSpec
     spec_abs: str
     deadline: float
     runner: ProcessRunner
@@ -703,7 +703,7 @@ class _AttemptMeta:
 
 def _make_check_result(
     *,
-    check: _CheckSpec,
+    check: VerifyCheckSpec,
     outcome: VerifyOutcome,
     raw_status: QuintVerifyStatus,
     detail: str | None,
@@ -732,7 +732,7 @@ def _make_check_result(
 
 def _interpret_attempt(
     *,
-    check: _CheckSpec,
+    check: VerifyCheckSpec,
     port: int,
     attempt: int,
     attempt_outcome: _AttemptOutcome,
@@ -812,11 +812,11 @@ def _server_failure_detail(
     return None
 
 
-def _run_verify_check(
+def run_verify_check(
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
-    check: _CheckSpec,
+    check: VerifyCheckSpec,
     runner: ProcessRunner,
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
@@ -835,7 +835,7 @@ def _run_verify_check_attempts(
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
-    check: _CheckSpec,
+    check: VerifyCheckSpec,
     runner: ProcessRunner,
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
@@ -910,7 +910,7 @@ def _run_verify_check_attempts(
             attempt_outcome=attempt_outcome,
         )
 
-    msg = "unreachable: _run_verify_check loop exited without returning"  # pragma: no cover
+    msg = "unreachable: run_verify_check loop exited without returning"  # pragma: no cover
     raise AssertionError(msg)  # pragma: no cover
 
 
@@ -923,20 +923,33 @@ def verify_instance(
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
     """Run Apalache verification for one configured instance with owned server and deadline."""
-    return _run_verify_check(
+    return run_verify_check(
         toolchain=toolchain,
         project_root=project_root,
-        check=_CheckSpec(
-            check_id=instance_check_id(instance.name),
-            kind=VerifyCheckKind.INSTANCE,
-            instance=instance,
-            property_flags=(f"--invariant={','.join(instance.invariants)}",),
-            classifier=classify_instance_outcome,
-            target=None,
-            invariants=instance.invariants,
-        ),
+        check=instance_check_spec(instance),
         runner=runner,
         port_allocator=port_allocator,
+    )
+
+
+def instance_check_spec(
+    instance: VerifyInstanceConfig,
+    *,
+    check_id: str | None = None,
+) -> VerifyCheckSpec:
+    """Describe checking `instance`'s invariants, under `check_id` (default `instance:<name>`).
+
+    Callers that run an instance-shaped check under their own id (such as mutants) pass it
+    here so cancellation and results name the active check.
+    """
+    return VerifyCheckSpec(
+        check_id=instance_check_id(instance.name) if check_id is None else check_id,
+        kind=VerifyCheckKind.INSTANCE,
+        instance=instance,
+        property_flags=(f"--invariant={','.join(instance.invariants)}",),
+        classifier=classify_instance_outcome,
+        target=None,
+        invariants=instance.invariants,
     )
 
 
@@ -950,10 +963,10 @@ def verify_canary(
 ) -> VerifyCheckResult:
     """Run the single-property canary check for one configured instance."""
     canary = instance.canary
-    return _run_verify_check(
+    return run_verify_check(
         toolchain=toolchain,
         project_root=project_root,
-        check=_CheckSpec(
+        check=VerifyCheckSpec(
             check_id=canary_check_id(instance.name, canary),
             kind=VerifyCheckKind.CANARY,
             instance=instance,
@@ -985,10 +998,10 @@ def verify_witness(
 ) -> VerifyCheckResult:
     """Run a single-property witness observation check for one configured instance."""
     witness = target.witness
-    return _run_verify_check(
+    return run_verify_check(
         toolchain=toolchain,
         project_root=project_root,
-        check=_CheckSpec(
+        check=VerifyCheckSpec(
             check_id=witness_check_id(target.instance.name, witness),
             kind=VerifyCheckKind.WITNESS,
             instance=target.instance,

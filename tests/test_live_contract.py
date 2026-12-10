@@ -361,6 +361,9 @@ class _FakeLiveSmokeRunner:
         instances = parsed["verify"]["instances"]
         self.verify_configs.append(instances)
         names = tuple(str(item["name"]) for item in instances)
+        if any("canary" not in item for item in instances):
+            # Real `verify` rejects an instance without its required canary as a config error.
+            return self._completed(cmd, returncode=3, stderr="Error: `canary` is required\n")
 
         if len(names) == 1 and names[0] in self.verify_overrides:
             rc, out, err = self.verify_overrides[names[0]]

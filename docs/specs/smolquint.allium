@@ -1704,6 +1704,10 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
+    requires: for inst in project.verify_instances:
+        classify_instance_outcome(inst.expected_raw_status) = held
+        and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = held
+        and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = held)
     requires: for m in project.verify_mutants: m.expected_raw_status = violation and m.expected_has_trace
     ensures: inv = VerifyInvocation.created(
         operator: operator,
@@ -1737,7 +1741,8 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
         -- `SIGTERM`), stops the owned Apalache server, and passes the mutant
         -- (`outcome = held`) only when Quint returns a verified counterexample
         -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
-        -- non-empty trace).
+        -- non-empty trace). One report holds every instance, canary, witness,
+        -- and mutant result, so the run exits 0 only when all of them hold.
 }
 
 rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
@@ -1752,8 +1757,18 @@ rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
+    requires: for inst in project.verify_instances:
+        classify_instance_outcome(inst.expected_raw_status) != tool_error
+        and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) != tool_error
+        and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) != tool_error)
     requires: for m in project.verify_mutants: classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) != tool_error
-    requires: exists m in project.verify_mutants with classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = violated
+    requires:
+        (exists m in project.verify_mutants with classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = violated)
+        or (exists inst in project.verify_instances with (
+            classify_instance_outcome(inst.expected_raw_status) = violated
+            or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = violated
+            or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = violated)
+        ))
     ensures: inv = VerifyInvocation.created(
         operator: operator,
         project: project,
@@ -1782,6 +1797,8 @@ rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
         -- that triggers a deadlock (`raw_status = deadlock`) never counts as
         -- caught: it fails verify (`outcome = violated`, exit 1) while still
         -- removing the temporary spec copy and stopping the Apalache server.
+        -- A violated instance, canary, or witness in the same run also exits 1
+        -- when no check of any kind reports a tool error.
 }
 
 rule VerifyMutantReportsHeaderPatchOrToolError {
@@ -1796,12 +1813,17 @@ rule VerifyMutantReportsHeaderPatchOrToolError {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires:
-        exists m in project.verify_mutants with (
+        (exists m in project.verify_mutants with (
             not m.header_valid
             or not m.property_in_instance
             or not m.patch_applies
             or classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = tool_error
-        )
+        ))
+        or (exists inst in project.verify_instances with (
+            classify_instance_outcome(inst.expected_raw_status) = tool_error
+            or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = tool_error
+            or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = tool_error)
+        ))
     ensures: inv = VerifyInvocation.created(
         operator: operator,
         project: project,
@@ -1831,7 +1853,9 @@ rule VerifyMutantReportsHeaderPatchOrToolError {
         -- temporary spec copy, or whose verification hits a missing trace or
         -- Quint/Apalache tool error is reported clearly as `tool_error` and
         -- exits 3 (never counting as caught), while removing any temporary
-        -- copy and leaving the project's own spec files untouched.
+        -- copy and leaving the project's own spec files untouched. A tool error
+        -- in any instance, canary, or witness check of the same run also exits
+        -- 3, taking precedence over violations.
 }
 
 ------------------------------------------------------------

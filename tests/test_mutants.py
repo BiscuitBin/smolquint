@@ -1081,7 +1081,7 @@ def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_path: Pat
         return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
     runner = _VerifyFakeRunner(sigterm_quint)
-    with pytest.raises(CancellationError), cancellation_scope():
+    with pytest.raises(CancellationError) as exc_info, cancellation_scope():
         verify_mutant(
             toolchain=_make_toolchain(tmp_path),
             project_root=cfg.root,
@@ -1092,6 +1092,9 @@ def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_path: Pat
             patch_applier=UnifiedDiffPatchApplier(),
         )
 
+    # The interruption names the active mutant check, not its baseline instance.
+    assert exc_info.value.signal_name == "SIGTERM"
+    assert exc_info.value.check_id == "mutant:counter_holds:exceed_bound"
     assert len(captured_copy_roots) == 1
     assert not captured_copy_roots[0].exists()
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
