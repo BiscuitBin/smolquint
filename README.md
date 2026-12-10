@@ -6,9 +6,43 @@
 
 Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec), `smolquint check` (installing the release-pinned Quint binary into a per-user cache with SHA-256 verification and typechecking every configured spec), `smolquint doctor` (reporting platform, virtualization availability, pinned tool cache state, and runnable features in human or `--json` form), and `--version` / `version` (`smolquint.__version__`). Spec tests, Apalache verification, Quint Studio, and VM features are not built yet.
 
-## Usage
+## Installation and usage
 
-In any project directory (Python or not):
+`smolquint` supports two equally supported ways to install and run it — with the same commands (`init`, `check`, `--version`, `version`) and the same per-user Quint tool cache outside your project.
+
+### Option 1: Standalone tool (`uvx` or `pipx`) — any project
+
+Use this route in non-Python projects (Rust, Go, TypeScript, spec-only repositories) or anywhere you do not want to add `smolquint` to a `pyproject.toml`. No `pyproject.toml` or virtual environment is created in your project.
+
+With [`uvx`](https://docs.astral.sh/uv/guides/tools/):
+
+```sh
+uvx smolquint init
+uvx smolquint check
+```
+
+With [`pipx`](https://pipx.pypa.io/):
+
+```sh
+pipx run smolquint init
+pipx run smolquint check
+```
+
+You can also install it globally once with `uv tool install smolquint` or `pipx install smolquint` and then run `smolquint init` and `smolquint check` directly.
+
+### Option 2: Python dev dependency — Python projects
+
+Use this route when your project already manages Python tooling in `pyproject.toml` (for example under `[dependency-groups].dev`).
+
+With [`uv`](https://docs.astral.sh/uv/):
+
+```sh
+uv add --dev smolquint
+uv run smolquint init
+uv run smolquint check
+```
+
+Or install into your project's virtual environment (for example `pip install --group dev smolquint` or `pip install smolquint`) and run the same commands directly:
 
 ```sh
 smolquint doctor
@@ -16,9 +50,11 @@ smolquint init
 smolquint check
 ```
 
+### What `doctor`, `init` and `check` do
+
 - `smolquint doctor` (or `smolquint doctor --json`) inspects the host platform, hardware virtualization availability, pinned tools in your per-user cache (whether installed and matching the pinned SHA-256), and which features (`check`, `verify`, `studio`) can run here without downloading or modifying files.
 - `smolquint init` writes `smolquint.toml` and `specs/counter.qnt`, and refuses to overwrite an existing config or starter spec.
-- `smolquint check` downloads the single release-pinned Quint binary for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies its SHA-256 digest before use, reuses the cache on later runs, and typechecks every spec listed in `smolquint.toml`.
+- `smolquint check` downloads the single release-pinned Quint binary for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies its SHA-256 digest before use, reuses the cache on later runs (including across installation routes), and typechecks every spec listed in `smolquint.toml`.
 
 ## Run from source
 
