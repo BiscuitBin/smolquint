@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Tracer bullet: `smolquint init`, a pinned Quint install, and `smolquint check` that typechecks)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] A fixture non-Python project runs `init` and `check` through `uvx`, using a locally built wheel
 - [x] A fixture Python project with smolquint as a dev dependency runs `init` and `check`
