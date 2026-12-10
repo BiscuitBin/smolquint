@@ -6,7 +6,7 @@
 
 **Blocked by:** 07 (Verify one instance with Apalache)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Each instance has a canary run, and verify fails if the canary does not fail
 - [x] Each configured witness has an observation run, and verify fails if it is not observed
