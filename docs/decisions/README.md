@@ -49,3 +49,4 @@ Add the new record to the index below.
 | [0013](0013-per-user-tool-cache.md) | Per-user tool cache keyed by version and checksum |
 | [0014](0014-single-shipped-pin-set.md) | One shipped pin set per release |
 | [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes |
+| [0017](0017-dual-install-routes-and-fixture-testing.md) | Dual installation routes (`uvx`/`pipx` and Python dev dependency) and offline/live fixture testing |

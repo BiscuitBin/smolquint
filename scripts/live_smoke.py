@@ -20,8 +20,14 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_DIR = REPO_ROOT / "fixtures" / "basic"
+NON_PYTHON_FIXTURE_DIR = REPO_ROOT / "fixtures" / "non-python"
+PYTHON_DEV_FIXTURE_DIR = REPO_ROOT / "fixtures" / "python-dev"
 PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+STRIPPED_SUBPROJECT_ENV_VARS = frozenset(
+    {"VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
+)
 POISON_PROXY = "http://127.0.0.1:1"
+TYPE_ERR_SPEC = 'module type_err {\n  val bad: int = "not an int"\n}\n'
 
 
 class _LiveSmokeError(Exception):
@@ -37,16 +43,38 @@ def _smolquint_bin() -> str:
     return candidate
 
 
-def _run_smolquint(
-    smolquint_bin: str,
-    args: Sequence[str],
+def _tool_bin(name: str) -> str:
+    """Locate an external CLI executable (`uv` or `uvx`) on PATH."""
+    resolved = shutil.which(name)
+    if resolved is None:
+        msg = f"{name} executable not found on PATH"
+        raise _LiveSmokeError(msg)
+    return resolved
+
+
+def _base_python() -> str:
+    """Return the base Python interpreter matching the active environment."""
+    resolved = Path(sys.executable).resolve()
+    prefix = Path(sys.prefix).resolve()
+    if not resolved.is_relative_to(prefix):
+        return str(resolved)
+    candidate = (
+        Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    )
+    if candidate.is_file():
+        return str(candidate)
+    return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def _run_cmd(
+    cmd: Sequence[str],
     *,
     cwd: Path,
     env: dict[str, str],
 ) -> subprocess.CompletedProcess[str]:
-    """Run `smolquint` without a shell and return captured output."""
+    """Run a command without a shell and return captured output."""
     return subprocess.run(
-        [smolquint_bin, *args],
+        list(cmd),
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -56,10 +84,37 @@ def _run_smolquint(
     )
 
 
+def _run_smolquint(
+    smolquint_bin: str,
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Run `smolquint` without a shell and return captured output."""
+    return _run_cmd([smolquint_bin, *args], cwd=cwd, env=env)
+
+
 def _base_env(cache_dir: Path, *, extra: dict[str, str] | None = None) -> dict[str, str]:
     """Construct an isolated environment pointing the per-user cache at `cache_dir`."""
     env = os.environ.copy()
     env["SMOLQUINT_CACHE_DIR"] = str(cache_dir)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _clean_subproject_env(
+    cache_dir: Path,
+    *,
+    offline: bool = False,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct an env for `uv`/`uvx` subprojects free of the repo's active `.venv`."""
+    base = _offline_env(cache_dir) if offline else _base_env(cache_dir)
+    env = {k: v for k, v in base.items() if k not in STRIPPED_SUBPROJECT_ENV_VARS}
+    if offline:
+        env["UV_OFFLINE"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -183,7 +238,7 @@ def _check_fixture_project_pass_and_fail(
     sys.stdout.write("live: fixtures/basic typechecked cleanly\n")
 
     bad_spec = fixture_copy / "specs" / "type_err.qnt"
-    bad_spec.write_text('module type_err {\n  val bad: int = "not an int"\n}\n', encoding="utf-8")
+    bad_spec.write_text(TYPE_ERR_SPEC, encoding="utf-8")
     (fixture_copy / "smolquint.toml").write_text(
         'schema_version = 1\nspecs = ["specs/counter.qnt", "specs/type_err.qnt"]\n',
         encoding="utf-8",
@@ -202,9 +257,184 @@ def _check_fixture_project_pass_and_fail(
     sys.stdout.write("live: failing spec reported accurately against specs/type_err.qnt\n")
 
 
+def _build_local_wheel(work_root: Path, cache_dir: Path) -> tuple[Path, Path]:
+    """Build a fresh local wheel of smolquint outside the repository worktree."""
+    dist_dir = work_root / "dist"
+    dist_dir.mkdir()
+    build_proc = _run_cmd(
+        [
+            _tool_bin("uv"),
+            "build",
+            "--no-python-downloads",
+            "--no-create-gitignore",
+            "--wheel",
+            "--python",
+            _base_python(),
+            "--out-dir",
+            str(dist_dir),
+        ],
+        cwd=REPO_ROOT,
+        env=_clean_subproject_env(cache_dir),
+    )
+    if build_proc.returncode != 0:
+        msg = f"uv build --wheel failed: {build_proc.stdout}{build_proc.stderr}"
+        raise _LiveSmokeError(msg)
+    wheels = sorted(dist_dir.glob("*.whl"))
+    if len(wheels) != 1:
+        msg = f"expected one built wheel in {dist_dir}, found: {wheels}"
+        raise _LiveSmokeError(msg)
+    sys.stdout.write(f"live: built local wheel {wheels[0].name}\n")
+    return dist_dir, wheels[0]
+
+
+def _check_non_python_uvx_route(wheel_path: Path, work_root: Path, cache_dir: Path) -> None:
+    """Run real `init` and `check` on `fixtures/non-python` via `uvx` and the local wheel."""
+    project = work_root / "fixture-non-python"
+    shutil.copytree(NON_PYTHON_FIXTURE_DIR, project)
+
+    uvx_bin = _tool_bin("uvx")
+    base_py = _base_python()
+    uvx_base = [
+        uvx_bin,
+        "--no-python-downloads",
+        "--isolated",
+        "--no-config",
+        "--python",
+        base_py,
+        "--from",
+        str(wheel_path),
+        "smolquint",
+    ]
+
+    init_proc = _run_cmd(
+        [*uvx_base, "init"],
+        cwd=project,
+        env=_clean_subproject_env(cache_dir),
+    )
+    if init_proc.returncode != 0 or not (project / "smolquint.toml").is_file():
+        msg = f"uvx smolquint init failed: {init_proc.stdout}{init_proc.stderr}"
+        raise _LiveSmokeError(msg)
+    for absent in ("pyproject.toml", ".venv", "uv.lock"):
+        if (project / absent).exists():
+            msg = f"uvx route unexpectedly created {absent} in non-Python fixture"
+            raise _LiveSmokeError(msg)
+
+    offline_env = _clean_subproject_env(cache_dir, offline=True)
+    uvx_offline = [uvx_bin, "--offline", *uvx_base[1:]]
+
+    before_files = sorted(p.relative_to(project) for p in project.rglob("*"))
+    check_proc = _run_cmd([*uvx_offline, "check"], cwd=project, env=offline_env)
+    if check_proc.returncode != 0 or "PASS specs/counter.qnt" not in check_proc.stdout:
+        msg = (
+            f"uvx smolquint check failed (rc={check_proc.returncode}):\n"
+            f"stdout:\n{check_proc.stdout}\nstderr:\n{check_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    after_files = sorted(p.relative_to(project) for p in project.rglob("*"))
+    if after_files != before_files:
+        msg = f"uvx smolquint check wrote into non-Python project: {after_files}"
+        raise _LiveSmokeError(msg)
+
+    (project / "specs" / "type_err.qnt").write_text(TYPE_ERR_SPEC, encoding="utf-8")
+    (project / "smolquint.toml").write_text(
+        'schema_version = 1\nspecs = ["specs/counter.qnt", "specs/type_err.qnt"]\n',
+        encoding="utf-8",
+    )
+    fail_proc = _run_cmd([*uvx_offline, "check"], cwd=project, env=offline_env)
+    if (
+        fail_proc.returncode == 0
+        or "PASS specs/counter.qnt" not in fail_proc.stdout
+        or "FAIL specs/type_err.qnt" not in fail_proc.stderr
+    ):
+        msg = (
+            f"uvx failing-spec check gave unexpected result (rc={fail_proc.returncode}):\n"
+            f"stdout:\n{fail_proc.stdout}\nstderr:\n{fail_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+
+    sys.stdout.write(
+        "live: fixtures/non-python ran init and real Quint check through uvx (local wheel)\n"
+    )
+
+
+def _check_python_dev_route(dist_dir: Path, work_root: Path, cache_dir: Path) -> None:
+    """Run real `init` and `check` on `fixtures/python-dev` with smolquint as a dev dependency."""
+    project = work_root / "fixture-python-dev"
+    shutil.copytree(PYTHON_DEV_FIXTURE_DIR, project)
+
+    uv_bin = _tool_bin("uv")
+    sync_proc = _run_cmd(
+        [
+            uv_bin,
+            "sync",
+            "--no-python-downloads",
+            "--python",
+            _base_python(),
+            "--find-links",
+            str(dist_dir),
+        ],
+        cwd=project,
+        env=_clean_subproject_env(cache_dir),
+    )
+    if sync_proc.returncode != 0:
+        msg = f"fixtures/python-dev uv sync failed: {sync_proc.stdout}{sync_proc.stderr}"
+        raise _LiveSmokeError(msg)
+
+    offline_env = _clean_subproject_env(cache_dir, offline=True)
+    uv_run_base = [uv_bin, "run", "--offline", "--no-python-downloads", "--no-sync", "smolquint"]
+
+    init_proc = _run_cmd([*uv_run_base, "init"], cwd=project, env=offline_env)
+    if init_proc.returncode != 0 or not (project / "smolquint.toml").is_file():
+        msg = f"fixtures/python-dev smolquint init failed: {init_proc.stdout}{init_proc.stderr}"
+        raise _LiveSmokeError(msg)
+
+    before_non_venv = sorted(
+        p.relative_to(project)
+        for p in project.rglob("*")
+        if ".venv" not in p.relative_to(project).parts
+    )
+    check_proc = _run_cmd([*uv_run_base, "check"], cwd=project, env=offline_env)
+    if check_proc.returncode != 0 or "PASS specs/counter.qnt" not in check_proc.stdout:
+        msg = (
+            f"fixtures/python-dev smolquint check failed (rc={check_proc.returncode}):\n"
+            f"stdout:\n{check_proc.stdout}\nstderr:\n{check_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    after_non_venv = sorted(
+        p.relative_to(project)
+        for p in project.rglob("*")
+        if ".venv" not in p.relative_to(project).parts
+    )
+    if after_non_venv != before_non_venv:
+        msg = f"fixtures/python-dev smolquint check wrote into project: {after_non_venv}"
+        raise _LiveSmokeError(msg)
+
+    (project / "specs" / "type_err.qnt").write_text(TYPE_ERR_SPEC, encoding="utf-8")
+    (project / "smolquint.toml").write_text(
+        'schema_version = 1\nspecs = ["specs/counter.qnt", "specs/type_err.qnt"]\n',
+        encoding="utf-8",
+    )
+    fail_proc = _run_cmd([*uv_run_base, "check"], cwd=project, env=offline_env)
+    if (
+        fail_proc.returncode == 0
+        or "PASS specs/counter.qnt" not in fail_proc.stdout
+        or "FAIL specs/type_err.qnt" not in fail_proc.stderr
+    ):
+        msg = (
+            f"fixtures/python-dev failing-spec check gave unexpected result "
+            f"(rc={fail_proc.returncode}):\n"
+            f"stdout:\n{fail_proc.stdout}\nstderr:\n{fail_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+
+    sys.stdout.write(
+        "live: fixtures/python-dev ran init and real Quint check as a Python dev dependency\n"
+    )
+
+
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run live Quint download and typecheck verification on a fixture project.",
+        description="Run live Quint download and typecheck verification on fixture projects.",
     )
     parser.add_argument(
         "--cache-dir",
@@ -234,6 +464,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cold_cache = Path(cold_cache_raw)
                 _check_init_and_cold_then_warm_cache(smolquint_bin, work_root, cold_cache)
                 _check_fixture_project_pass_and_fail(smolquint_bin, work_root, cold_cache)
+                dist_dir, wheel_path = _build_local_wheel(work_root, cold_cache)
+                _check_non_python_uvx_route(wheel_path, work_root, cold_cache)
+                _check_python_dev_route(dist_dir, work_root, cold_cache)
     except _LiveSmokeError as exc:
         sys.stderr.write(f"live_smoke: {exc}\n")
         return 1
