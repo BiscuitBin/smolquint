@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -20,7 +21,7 @@ from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
 from smolquint.config import CONFIG_FILENAME, load_config
-from smolquint.errors import ConfigError, ReceiptError
+from smolquint.errors import ConfigError, ReceiptError, UnsupportedPlatformError
 from smolquint.fakes import (
     FakeDownloader,
     FakeManagedProcess,
@@ -29,7 +30,13 @@ from smolquint.fakes import (
     FakeProcessRunner,
 )
 from smolquint.pins import SHIPPED_PINS, ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
+from smolquint.process import (
+    CancellationError,
+    ManagedProcess,
+    ProcessRequest,
+    ProcessResult,
+    cancellation_scope,
+)
 from smolquint.split import (
     RECEIPT_SCHEMA_VERSION,
     PinSetSummary,
@@ -1427,9 +1434,14 @@ def test_join_errors_on_empty_list_bad_config_or_missing_file(
 
 
 def test_decision_0023_and_split_verify_ci_docs_exist_without_touching_own_workflows() -> None:
-    """ADR 0023 is indexed, docs/split-verify-ci.md shows GitHub Actions, repo workflows clean."""
+    """ADR 0023 is indexed, split-verify CI docs are safe, and repo workflows stay untouched."""
     adr = REPO_ROOT / "docs" / "decisions" / "0023-split-verify-and-ci-receipts.md"
     assert adr.is_file(), f"missing {adr}"
+    adr_text = adr.read_text(encoding="utf-8").lower()
+    assert "authenticity" in adr_text
+    assert "not signed" in adr_text
+    assert "trust boundary" in adr_text
+
     index = (REPO_ROOT / "docs" / "decisions" / "README.md").read_text(encoding="utf-8")
     assert "0023-split-verify-and-ci-receipts.md" in index
 
@@ -1442,6 +1454,10 @@ def test_decision_0023_and_split_verify_ci_docs_exist_without_touching_own_workf
     assert "actions/upload-artifact" in doc_text
     assert "actions/download-artifact" in doc_text
     assert "matrix" in doc_text
+    # A part job that exits nonzero must never upload a receipt or allow verify-join to pass.
+    assert "if: ${{ !cancelled() }}" not in doc_text
+    assert "if-no-files-found: error" in doc_text
+    assert "needs.verify.result != 'success'" in doc_text
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "https://github.com/BiscuitBin/smolquint/blob/main/docs/split-verify-ci.md" in readme
@@ -1531,8 +1547,6 @@ def test_receipt_io_error_branches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Wrap mkdir, NamedTemporaryFile, and fstat OSErrors in ReceiptError."""
-    import tempfile as _tempfile  # noqa: PLC0415  Localized patch for error-branch test.
-
     project = _make_full_project(tmp_path / "proj")
     pins, _ = _test_pin_set()
     receipt = _sample_receipt(project, pins)
@@ -1560,7 +1574,7 @@ def test_receipt_io_error_branches(
         raise OSError(err)
 
     with monkeypatch.context() as mp:
-        mp.setattr(_tempfile, "NamedTemporaryFile", boom_tmp)
+        mp.setattr(tempfile, "NamedTemporaryFile", boom_tmp)
         with pytest.raises(ReceiptError, match="no tmp space"):
             write_verify_receipt(tmp_path / "no-tmp.json", receipt)
 
@@ -1572,3 +1586,526 @@ def test_receipt_io_error_branches(
         mp.setattr(os, "fstat", boom_fstat)
         with pytest.raises(ReceiptError, match="fstat failed"):
             load_verify_receipt(receipt_path)
+
+
+# ---------------------------------------------------------------------------
+# 8. Review-hardening tests: content hashes, reclassification, mutant headers,
+#    stale/cancelled receipt cleanup, join signals/JSON limits, output safety,
+#    and smolquint_version matching
+# ---------------------------------------------------------------------------
+
+
+def _make_import_project(root: Path) -> Path:
+    """Create a project with configured specs, transitive Quint imports, and a mutant patch."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "specs" / "lib").mkdir(parents=True, exist_ok=True)
+    (root / "mutants").mkdir(parents=True, exist_ok=True)
+    (root / "specs" / "lib" / "base.qnt").write_text(
+        "module base {\n  pure val LIMIT = 3\n}\n",
+        encoding="utf-8",
+    )
+    (root / "specs" / "lib" / "helper.qnt").write_text(
+        'module helper {\n  import base.* from "./base"\n  pure val MAX_C = LIMIT\n}\n',
+        encoding="utf-8",
+    )
+    (root / "specs" / "counter.qnt").write_text(
+        'module counter {\n  import helper.* from "./lib/helper"\n'
+        "  var count: int\n"
+        "  action init = { count' = 0 }\n"
+        "  action step = { if (count < MAX_C) { count' = count + 1 } else { count' = MAX_C } }\n"
+        "  val non_negative = count >= 0\n"
+        "  val bounded_ok = count >= 0 and count <= MAX_C\n"
+        "  val canary_moves = count < 1\n"
+        "  val reached_one = count == 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (root / "specs" / "extra.qnt").write_text(
+        "module extra {\n  pure val TAG = 1\n}\n",
+        encoding="utf-8",
+    )
+    (root / "mutants" / "mut_a.patch").write_text(
+        "# property: bounded_ok\n"
+        "--- a/specs/counter.qnt\n"
+        "+++ b/specs/counter.qnt\n"
+        "@@ -4,2 +4,2 @@\n"
+        "   action init = { count' = 0 }\n"
+        "-  action step = { if (count < MAX_C) { count' = count + 1 } else { count' = MAX_C } }\n"
+        "+  action step = { if (count < MAX_C) { count' = count + 2 } else { count' = MAX_C } }\n",
+        encoding="utf-8",
+    )
+    (root / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt", "specs/extra.qnt"]\n'
+        "\n"
+        "[[verify.instances]]\n"
+        'name = "alpha"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\n'
+        'init = "init"\n'
+        'step = "step"\n'
+        "max_steps = 5\n"
+        'invariants = ["non_negative", "bounded_ok"]\n'
+        'canary = "canary_moves"\n'
+        'witnesses = ["reached_one"]\n'
+        "\n"
+        "[[verify.mutants]]\n"
+        'name = "mut_a"\n'
+        'instance = "alpha"\n'
+        'patch = "mutants/mut_a.patch"\n',
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_config_hash_and_join_detect_spec_import_and_patch_content_changes(
+    tmp_path: Path,
+) -> None:
+    """Editing a spec, transitive Quint import, extra spec, or patch invalidates config_hash."""
+    proj_a = _make_import_project(tmp_path / "checkout-a")
+    proj_b = _make_import_project(tmp_path / "nested" / "checkout-b")
+
+    base_hash = compute_config_hash(load_config(proj_a))
+    assert compute_config_hash(load_config(proj_b)) == base_hash
+
+    pins, payloads = _test_pin_set()
+    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", proj_a, pins, payloads)
+    assert join_verify_receipts(proj_a, [p1, p2], pins=pins).exit_code == VERIFY_EXIT_OK
+
+    mutations: list[tuple[Path, str]] = [
+        (proj_a / "specs" / "counter.qnt", "// edited entry spec\n"),
+        (proj_a / "specs" / "lib" / "base.qnt", "// edited transitive import\n"),
+        (proj_a / "specs" / "extra.qnt", "// edited configured spec\n"),
+        (proj_a / "mutants" / "mut_a.patch", "# comment making patch content differ\n"),
+    ]
+    for target_file, suffix in mutations:
+        original = target_file.read_text(encoding="utf-8")
+        try:
+            target_file.write_text(original + suffix, encoding="utf-8")
+            assert compute_config_hash(load_config(proj_a)) != base_hash
+            report = join_verify_receipts(proj_a, [p1, p2], pins=pins)
+            assert report.exit_code == VERIFY_EXIT_TOOL_ERROR
+            assert any("Config mismatch" in msg for msg in report.issues)
+        finally:
+            target_file.write_text(original, encoding="utf-8")
+
+    # Deleting a configured spec fails config hashing cleanly with ConfigError.
+    (proj_a / "specs" / "extra.qnt").unlink()
+    with pytest.raises(ConfigError, match=r"extra\.qnt"):
+        compute_config_hash(load_config(proj_a))
+
+
+def test_witness_records_reached_and_join_reclassifies_inconsistent_check_results(
+    tmp_path: Path,
+) -> None:
+    """Witnesses record `witness_reached`; join rejects any check disagreeing with classifiers."""
+    project = _make_full_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+
+    d1 = json.loads(p1.read_text(encoding="utf-8"))
+    d2 = json.loads(p2.read_text(encoding="utf-8"))
+    all_checks = {c["check_id"]: c for c in [*d1["checks"], *d2["checks"]]}
+    assert all_checks["witness:alpha:reached_one"]["witness_reached"] is True
+    assert all_checks["instance:alpha"]["witness_reached"] is None
+    assert all_checks["canary:alpha:canary_moves"]["witness_reached"] is None
+    assert all_checks["mutant:alpha:mut_a"]["witness_reached"] is None
+
+    # A witness observed without its own name records witness_reached=False and outcome=tool_error.
+    def witness_wrong_reached(request: ProcessRequest) -> ProcessResult:
+        if any(a.startswith("--observation=") for a in request.argv):
+            _write_json_out(
+                request,
+                {"stage": "verifying", "status": "observed", "reached": ["other_obs"]},
+            )
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        return _default_passing_quint_handler(request)
+
+    rt_w, _, _, _ = _make_runtime(
+        tmp_path / "wrong-reached",
+        pins=pins,
+        payloads=payloads,
+        runner=_SplitVerifyFakeRunner(witness_wrong_reached),
+    )
+    w_receipt = tmp_path / "wrong-reached.json"
+    w_rep = run_verify(project, rt_w, part=VerifyPart(index=1, total=1), receipt_path=w_receipt)
+    assert w_rep.exit_code == VERIFY_EXIT_TOOL_ERROR
+    loaded_w = load_verify_receipt(w_receipt)
+    witness_res = next(c for c in loaded_w.checks if c.check_id == "witness:alpha:reached_one")
+    assert witness_res.raw_status is QuintVerifyStatus.OBSERVED
+    assert witness_res.witness_reached is False
+    assert witness_res.outcome is VerifyOutcome.TOOL_ERROR
+
+    # Build a single-check template per kind from real passing results and tamper each one.
+    inst_base = dict(all_checks["instance:alpha"])
+    canary_base = dict(all_checks["canary:alpha:canary_moves"])
+    witness_base = dict(all_checks["witness:alpha:reached_one"])
+    mutant_base = dict(all_checks["mutant:alpha:mut_a"])
+
+    inconsistent_cases: list[tuple[str, dict[str, object], str]] = [
+        ("inst_held_nonzero_rc", {**inst_base, "returncode": 1}, "held"),
+        ("inst_held_violation", {**inst_base, "raw_status": "violation", "returncode": 1}, "held"),
+        (
+            "inst_tool_error_labelled_violated",
+            {**inst_base, "raw_status": "tool_error", "outcome": "violated", "returncode": 2},
+            "violated",
+        ),
+        ("inst_ok_labelled_violated", {**inst_base, "outcome": "violated"}, "violated"),
+        ("inst_witness_reached_set", {**inst_base, "witness_reached": True}, "held"),
+        ("canary_held_zero_rc", {**canary_base, "returncode": 0}, "held"),
+        ("canary_held_no_trace", {**canary_base, "has_trace": False}, "held"),
+        (
+            "canary_ok_labelled_tool_error",
+            {**canary_base, "raw_status": "ok", "returncode": 0, "outcome": "tool_error"},
+            "tool_error",
+        ),
+        (
+            "witness_held_not_reached",
+            {**witness_base, "witness_reached": False},
+            "held",
+        ),
+        (
+            "witness_held_nonzero_rc",
+            {**witness_base, "returncode": 1},
+            "held",
+        ),
+        (
+            "witness_missing_reached_bool",
+            {**witness_base, "witness_reached": None},
+            "held",
+        ),
+        (
+            "witness_reached_true_on_not_observed",
+            {
+                **witness_base,
+                "raw_status": "not_observed",
+                "returncode": 1,
+                "outcome": "violated",
+                "witness_reached": True,
+            },
+            "violated",
+        ),
+        (
+            "witness_tool_error_labelled_violated",
+            {
+                **witness_base,
+                "raw_status": "tool_error",
+                "outcome": "violated",
+                "witness_reached": False,
+            },
+            "violated",
+        ),
+        ("mutant_held_zero_rc", {**mutant_base, "returncode": 0}, "held"),
+        (
+            "mutant_tool_error_labelled_violated",
+            {**mutant_base, "raw_status": "tool_error", "outcome": "violated"},
+            "violated",
+        ),
+        (
+            "mutant_ok_wrong_rc",
+            {**mutant_base, "raw_status": "ok", "outcome": "violated", "returncode": 1},
+            "violated",
+        ),
+    ]
+    for name, bad_check, top_outcome in inconsistent_cases:
+        tampered_doc = json.loads(json.dumps(d1))
+        tampered_doc["outcome"] = top_outcome
+        tampered_doc["checks"] = [bad_check]
+        bad_path = tmp_path / f"inconsistent_{name}.json"
+        bad_path.write_text(json.dumps(tampered_doc), encoding="utf-8")
+        with pytest.raises(ReceiptError, match=r"Inconsistent|Invalid"):
+            load_verify_receipt(bad_path)
+        join_rep = join_verify_receipts(project, [bad_path, p2], pins=pins)
+        assert join_rep.exit_code == VERIFY_EXIT_TOOL_ERROR, name
+
+
+def test_join_requires_mutant_target_to_match_patch_header(tmp_path: Path) -> None:
+    """Join parses the current mutant patch header and rejects a different instance invariant."""
+    project = _make_full_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+
+    # Find the receipt containing mutant:alpha:mut_a (header `# property: bounded_ok`,
+    # while instance alpha has invariants = ["non_negative", "bounded_ok"]).
+    chosen, other = p1, p2
+    data = json.loads(chosen.read_text(encoding="utf-8"))
+    if not any(c["check_id"] == "mutant:alpha:mut_a" for c in data["checks"]):
+        chosen, other = p2, p1
+        data = json.loads(chosen.read_text(encoding="utf-8"))
+
+    for entry in data["checks"]:
+        if entry["check_id"] == "mutant:alpha:mut_a":
+            assert entry["target"] == "bounded_ok"
+            # Switch target to a DIFFERENT valid invariant of alpha (`non_negative`).
+            entry["target"] = "non_negative"
+            entry["invariants"] = ["non_negative"]
+
+    tampered = tmp_path / "wrong-mutant-target.json"
+    tampered.write_text(json.dumps(data), encoding="utf-8")
+    report = join_verify_receipts(project, [tampered, other], pins=pins)
+    assert report.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("mutant:alpha:mut_a" in msg and "metadata" in msg for msg in report.issues)
+
+
+def test_failed_preflight_and_cancelled_deferred_write_never_leave_passing_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A preflight failure removes any stale receipt; pending cancellation removes written file."""
+    project = _make_full_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    receipt_path = tmp_path / "part-1.json"
+
+    # 1. Produce an initial passing receipt at receipt_path.
+    rt_ok, _, _, _ = _make_runtime(tmp_path / "run1", pins=pins, payloads=payloads)
+    rep_ok = run_verify(
+        project, rt_ok, part=VerifyPart(index=1, total=2), receipt_path=receipt_path
+    )
+    assert rep_ok.exit_code == VERIFY_EXIT_OK
+    assert receipt_path.is_file()
+
+    # 2. Break smolquint.toml and retry — stale passing receipt must be removed before preflight.
+    original_toml = (project / CONFIG_FILENAME).read_text(encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text("not = [valid toml\n", encoding="utf-8")
+    rt_bad, _, _, _ = _make_runtime(tmp_path / "run2", pins=pins, payloads=payloads)
+    with pytest.raises(ConfigError):
+        run_verify(project, rt_bad, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
+    assert not receipt_path.exists()
+    (project / CONFIG_FILENAME).write_text(original_toml, encoding="utf-8")
+
+    # 3. CLI failure in _build_runtime() (e.g. unsupported platform) also removes stale receipt.
+    rt_ok2, _, _, _ = _make_runtime(tmp_path / "run3", pins=pins, payloads=payloads)
+    run_verify(project, rt_ok2, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
+    assert receipt_path.is_file()
+    monkeypatch.chdir(project)
+
+    def boom_platform() -> Runtime:
+        msg = "unsupported platform"
+        raise UnsupportedPlatformError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_module, "_build_runtime", boom_platform)
+        cli_res = _cli_runner().invoke(
+            cli_module.app,
+            ["verify", "--part", "1/2", "--receipt", str(receipt_path)],
+            prog_name="smolquint",
+        )
+    assert cli_res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert not receipt_path.exists()
+
+    # 4. Cancellation pending when deferred atomic write finishes removes the receipt and exits 3.
+    sample = _sample_receipt(project, pins)
+    real_replace = Path.replace
+
+    def replace_then_sigterm(self: Path, target: Path) -> Path:
+        moved = real_replace(self, target)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return moved
+
+    cancel_path = tmp_path / "cancelled-write.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", replace_then_sigterm)
+        with pytest.raises(CancellationError, match="SIGTERM"), cancellation_scope():
+            write_verify_receipt(cancel_path, sample)
+    assert not cancel_path.exists()
+
+
+def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Join exits 3 on SIGTERM/SIGINT/SIGHUP and on RecursionError/ValueError receipt JSON."""
+    project = _make_full_project(tmp_path / "proj")
+    pins, _ = _test_pin_set()
+
+    # Deeply nested JSON (RecursionError), huge int (ValueError), and NaN constant -> exit 3.
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text("[" * 250_000 + "]" * 250_000, encoding="utf-8")
+    huge_int_json = tmp_path / "huge-int.json"
+    huge_int_json.write_text('{"a": ' + ("9" * 5000) + "}", encoding="utf-8")
+    nan_json = tmp_path / "nan.json"
+    nan_json.write_text('{"a": NaN}', encoding="utf-8")
+
+    for bad_path in (deep_json, huge_int_json, nan_json):
+        with pytest.raises(ReceiptError, match="not valid JSON"):
+            load_verify_receipt(bad_path)
+        rep = join_verify_receipts(project, [bad_path], pins=pins)
+        assert rep.exit_code == VERIFY_EXIT_TOOL_ERROR
+
+    # SIGTERM delivered during `smolquint verify join` must exit 3 (not 143).
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
+
+    def sigterm_during_join(*_args: object, **_kwargs: object) -> object:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_module, "run_verify_join", sigterm_during_join)
+        res_term = _cli_runner().invoke(
+            cli_module.app,
+            ["verify", "join", str(deep_json)],
+            prog_name="smolquint",
+        )
+    assert res_term.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "SIGTERM" in res_term.stderr
+
+    def kbd_during_join(*_args: object, **_kwargs: object) -> object:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_module, "run_verify_join", kbd_during_join)
+        res_kbd = _cli_runner().invoke(
+            cli_module.app,
+            ["verify", "join", str(deep_json)],
+            prog_name="smolquint",
+        )
+    assert res_kbd.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "interrupted" in res_kbd.stderr.lower()
+
+
+def test_receipt_output_path_refuses_fifo_dangling_symlink_and_project_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Output path safety rejects FIFOs, symlinks, and protected project files without deleting."""
+    project = _make_import_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+
+    fifo_path = tmp_path / "out.fifo"
+    os.mkfifo(fifo_path)
+    with pytest.raises(ReceiptError, match="non-regular"):
+        validate_receipt_output_path(fifo_path)
+    assert fifo_path.exists()
+
+    dangling = tmp_path / "dangling.json"
+    dangling.symlink_to(tmp_path / "does-not-exist.json")
+    with pytest.raises(ReceiptError, match="symlink"):
+        validate_receipt_output_path(dangling)
+    assert dangling.is_symlink()
+
+    monkeypatch.chdir(project)
+    protected_targets = [
+        project / CONFIG_FILENAME,
+        project / "specs" / ".." / CONFIG_FILENAME,
+        project / "specs" / "counter.qnt",
+        project / "specs" / "extra.qnt",
+        project / "specs" / "lib" / "helper.qnt",
+        project / "specs" / "lib" / "base.qnt",
+        project / "mutants" / "mut_a.patch",
+    ]
+    for target in protected_targets:
+        before = target.resolve().read_bytes()
+        rt, _, _, _ = _make_runtime(tmp_path / "prot", pins=pins, payloads=payloads)
+        with pytest.raises(ReceiptError, match="protected project file"):
+            run_verify(project, rt, part=VerifyPart(index=1, total=2), receipt_path=target)
+        assert target.resolve().read_bytes() == before
+
+    # Even when smolquint.toml is syntactically broken, --receipt smolquint.toml is refused
+    # without deleting smolquint.toml.
+    broken_toml = "broken = [toml\n"
+    (project / CONFIG_FILENAME).write_text(broken_toml, encoding="utf-8")
+    rt_broken, _, _, _ = _make_runtime(tmp_path / "broken", pins=pins, payloads=payloads)
+    with pytest.raises(ReceiptError, match="protected project file"):
+        run_verify(
+            project,
+            rt_broken,
+            part=VerifyPart(index=1, total=2),
+            receipt_path=project / CONFIG_FILENAME,
+        )
+    assert (project / CONFIG_FILENAME).read_text(encoding="utf-8") == broken_toml
+
+
+def test_join_fails_on_mixed_or_mismatched_smolquint_version(tmp_path: Path) -> None:
+    """Join requires every receipt's `smolquint_version` to match each other and the runner."""
+    project = _make_full_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+
+    # Case A: mixed smolquint_version across receipts with identical config & pin_set hashes.
+    d2 = json.loads(p2.read_text(encoding="utf-8"))
+    d2["smolquint_version"] = "0.99.0"
+    p2_other = tmp_path / "r" / "p2_other_ver.json"
+    p2_other.write_text(json.dumps(d2), encoding="utf-8")
+
+    mixed_report = join_verify_receipts(project, [p1, p2_other], pins=pins)
+    assert mixed_report.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("smolquint version mismatch" in msg for msg in mixed_report.issues)
+    assert any("different smolquint versions" in msg for msg in mixed_report.issues)
+
+    # Case B: both receipts share the same version, which differs from the running smolquint.
+    d1 = json.loads(p1.read_text(encoding="utf-8"))
+    d1["smolquint_version"] = "0.99.0"
+    p1_other = tmp_path / "r" / "p1_other_ver.json"
+    p1_other.write_text(json.dumps(d1), encoding="utf-8")
+
+    stale_ver_report = join_verify_receipts(project, [p1_other, p2_other], pins=pins)
+    assert stale_ver_report.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("smolquint version mismatch" in msg for msg in stale_ver_report.issues)
+
+
+def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(tmp_path: Path) -> None:
+    """Cover invalid mutant headers, non-instance properties, non-bool reached, and null target."""
+    pins, payloads = _test_pin_set()
+
+    # 1. Mutant patch missing `# property:` header: real run emits TOOL_ERROR with target=None.
+    bad_hdr_proj = _make_full_project(tmp_path / "bad-hdr")
+    (bad_hdr_proj / "mutants" / "mut_a.patch").write_text(
+        "--- a/specs/counter.qnt\n+++ b/specs/counter.qnt\n",
+        encoding="utf-8",
+    )
+    rt1, _, _, _ = _make_runtime(tmp_path / "r1", pins=pins, payloads=payloads)
+    r1 = tmp_path / "bad-hdr.json"
+    rep1 = run_verify(bad_hdr_proj, rt1, part=VerifyPart(index=1, total=1), receipt_path=r1)
+    assert rep1.exit_code == VERIFY_EXIT_TOOL_ERROR
+    j1 = join_verify_receipts(bad_hdr_proj, [r1], pins=pins)
+    assert j1.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert j1.issues == ()
+
+    # 2. Mutant patch naming a property not in instance.invariants: TOOL_ERROR matches, HELD fails.
+    unk_prop_proj = _make_full_project(tmp_path / "unk-prop")
+    (unk_prop_proj / "mutants" / "mut_a.patch").write_text(
+        "# property: not_declared\n--- a/specs/counter.qnt\n+++ b/specs/counter.qnt\n",
+        encoding="utf-8",
+    )
+    rt2, _, _, _ = _make_runtime(tmp_path / "r2", pins=pins, payloads=payloads)
+    r2 = tmp_path / "unk-prop.json"
+    rep2 = run_verify(unk_prop_proj, rt2, part=VerifyPart(index=1, total=1), receipt_path=r2)
+    assert rep2.exit_code == VERIFY_EXIT_TOOL_ERROR
+    j2 = join_verify_receipts(unk_prop_proj, [r2], pins=pins)
+    assert j2.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert j2.issues == ()
+
+    # Tamper that mutant entry to claim HELD -> rejected by metadata check.
+    forged_data = json.loads(r2.read_text(encoding="utf-8"))
+    for entry in forged_data["checks"]:
+        if entry["check_id"] == "mutant:alpha:mut_a":
+            entry["outcome"] = "held"
+            entry["raw_status"] = "violation"
+            entry["returncode"] = 1
+            entry["has_trace"] = True
+    forged_data["outcome"] = "held"
+    forged_path = tmp_path / "forged-unk-prop.json"
+    forged_path.write_text(json.dumps(forged_data), encoding="utf-8")
+    j2_forged = join_verify_receipts(unk_prop_proj, [forged_path], pins=pins)
+    assert j2_forged.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("metadata" in msg for msg in j2_forged.issues)
+
+    # 3. Non-bool `witness_reached` and null `target` on canary raise ReceiptError on load.
+    base_doc = json.loads(r1.read_text(encoding="utf-8"))
+    bad_reached = json.loads(json.dumps(base_doc))
+    bad_reached["checks"][0]["witness_reached"] = "yes"
+    p_reached = tmp_path / "bad-reached-type.json"
+    p_reached.write_text(json.dumps(bad_reached), encoding="utf-8")
+    with pytest.raises(ReceiptError, match="witness_reached"):
+        load_verify_receipt(p_reached)
+
+    null_target = json.loads(json.dumps(base_doc))
+    canary_entry = next(c for c in null_target["checks"] if c["kind"] == "canary")
+    canary_entry["target"] = None
+    null_target["checks"] = [canary_entry]
+    null_target["outcome"] = canary_entry["outcome"]
+    p_null = tmp_path / "null-target.json"
+    p_null.write_text(json.dumps(null_target), encoding="utf-8")
+    with pytest.raises(ReceiptError, match="requires a target property"):
+        load_verify_receipt(p_null)

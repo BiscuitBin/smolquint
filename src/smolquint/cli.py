@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Command-line interface for smolquint."""
 
+import contextlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
@@ -20,7 +21,12 @@ from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, PinSet
 from smolquint.process import CancellationError, cancellation_scope
 from smolquint.quint import SpecTestResult, TypecheckSpecResult
-from smolquint.split import VerifyJoinReport, VerifyPart, parse_verify_part
+from smolquint.split import (
+    VerifyJoinReport,
+    VerifyPart,
+    parse_verify_part,
+    prepare_receipt_output_path,
+)
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -291,6 +297,13 @@ def check_command() -> None:
     raise typer.Exit(code=1)
 
 
+def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
+    """Remove any receipt written by an interrupted verify run before exiting 3."""
+    if receipt_path is not None:
+        with contextlib.suppress(OSError):
+            receipt_path.unlink(missing_ok=True)
+
+
 @verify_app.callback(invoke_without_command=True)
 def verify_command(
     ctx: typer.Context,
@@ -327,18 +340,25 @@ def verify_command(
             msg = "`--part` requires `--receipt PATH` to write the verification receipt."
             raise typer.BadParameter(msg, param_hint="'--receipt'")
 
+    prepared_receipt: Path | None = None
     try:
         with cancellation_scope():
+            cwd = Path.cwd()
+            if receipt is not None:
+                prepare_receipt_output_path(receipt, project_dir=cwd)
+                prepared_receipt = receipt
             runtime = _build_runtime()
-            report = run_verify(Path.cwd(), runtime, part=parsed_part, receipt_path=receipt)
+            report = run_verify(cwd, runtime, part=parsed_part, receipt_path=receipt)
             _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
     except SmolquintError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
     except CancellationError as exc:
+        _cleanup_cancelled_receipt(prepared_receipt)
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
     except KeyboardInterrupt as exc:
+        _cleanup_cancelled_receipt(prepared_receipt)
         typer.echo("Error: Verification interrupted.", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
 
@@ -354,11 +374,18 @@ def verify_join_command(
 ) -> None:
     """Validate and join split-verify receipts offline against the current config and pin set."""
     try:
-        report = run_verify_join(Path.cwd(), receipts, pins=_build_pin_set())
+        with cancellation_scope():
+            report = run_verify_join(Path.cwd(), receipts, pins=_build_pin_set())
+            _emit_verify_join_report(report)
     except SmolquintError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    _emit_verify_join_report(report)
+    except CancellationError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    except KeyboardInterrupt as exc:
+        typer.echo("Error: Verification join interrupted.", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
 
 
 @app.command("doctor")

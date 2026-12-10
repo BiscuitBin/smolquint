@@ -39,6 +39,8 @@ from smolquint.split import (
     build_verify_receipt,
     join_verify_receipts,
     plan_verify_checks,
+    prepare_receipt_output_path,
+    protected_paths_for_config,
     select_verify_part,
     validate_receipt_output_path,
     write_verify_receipt,
@@ -318,9 +320,14 @@ def run_verify(
         raise ReceiptError(msg)
 
     with cancellation_scope():
-        config = _preflight_verify_config(project_dir)
         if receipt_path is not None:
-            validate_receipt_output_path(receipt_path)
+            prepare_receipt_output_path(receipt_path, project_dir=project_dir)
+
+        config = _preflight_verify_config(project_dir)
+        protected: frozenset[Path] = frozenset()
+        if receipt_path is not None:
+            protected = protected_paths_for_config(config)
+            validate_receipt_output_path(receipt_path, protected_paths=protected)
 
         if part is not None:
             planned = plan_verify_checks(config)
@@ -379,7 +386,7 @@ def run_verify(
                 part=effective_part,
                 report=report,
             )
-            write_verify_receipt(receipt_path, receipt)
+            write_verify_receipt(receipt_path, receipt, protected_paths=protected)
 
         return report
 
@@ -391,4 +398,5 @@ def run_verify_join(
     pins: PinSet = SHIPPED_PINS,
 ) -> VerifyJoinReport:
     """Validate and join verification receipts against the current config and pin set offline."""
-    return join_verify_receipts(project_dir, receipt_paths, pins=pins)
+    with cancellation_scope():
+        return join_verify_receipts(project_dir, receipt_paths, pins=pins)

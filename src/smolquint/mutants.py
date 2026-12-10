@@ -6,7 +6,7 @@ import re
 import shutil
 import tempfile
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -653,27 +653,16 @@ def _resolve_import_candidate(
     return None
 
 
-def _discover_allowed_specs(
+def discover_spec_files(
     resolved_project: Path,
     *,
-    entry_spec: Path,
-    configured_specs: tuple[Path, ...],
-) -> tuple[Path, frozenset[Path]]:
-    """Compute canonical entry path and allowlist of configured specs + transitive imports."""
-    try:
-        resolved_entry = (resolved_project / entry_spec).resolve()
-    except (OSError, ValueError, RuntimeError) as exc:
-        msg = f"Invalid verify spec path {entry_spec.as_posix()!r}: {exc}"
-        raise _CopySetupError(msg) from exc
-    if not resolved_entry.is_relative_to(resolved_project) or not resolved_entry.is_file():
-        msg = f"Verify spec {entry_spec.as_posix()!r} is not a contained project file."
-        raise _CopySetupError(msg)
-    canonical_entry = resolved_entry.relative_to(resolved_project)
+    seed_specs: Sequence[Path],
+) -> frozenset[Path]:
+    """Return canonical project-relative paths of `seed_specs` and all transitive Quint imports."""
+    allowed: set[Path] = set()
+    queue: deque[Path] = deque()
 
-    allowed: set[Path] = {canonical_entry}
-    queue: deque[Path] = deque([canonical_entry])
-
-    for spec in configured_specs:
+    for spec in seed_specs:
         with contextlib.suppress(OSError, ValueError, RuntimeError):
             resolved_spec = (resolved_project / spec).resolve()
             if resolved_spec.is_relative_to(resolved_project) and resolved_spec.is_file():
@@ -699,7 +688,30 @@ def _discover_allowed_specs(
                 allowed.add(imp_rel)
                 queue.append(imp_rel)
 
-    return canonical_entry, frozenset(allowed)
+    return frozenset(allowed)
+
+
+def _discover_allowed_specs(
+    resolved_project: Path,
+    *,
+    entry_spec: Path,
+    configured_specs: tuple[Path, ...],
+) -> tuple[Path, frozenset[Path]]:
+    """Compute canonical entry path and allowlist of configured specs + transitive imports."""
+    try:
+        resolved_entry = (resolved_project / entry_spec).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        msg = f"Invalid verify spec path {entry_spec.as_posix()!r}: {exc}"
+        raise _CopySetupError(msg) from exc
+    if not resolved_entry.is_relative_to(resolved_project) or not resolved_entry.is_file():
+        msg = f"Verify spec {entry_spec.as_posix()!r} is not a contained project file."
+        raise _CopySetupError(msg)
+    canonical_entry = resolved_entry.relative_to(resolved_project)
+    allowed = discover_spec_files(
+        resolved_project,
+        seed_specs=(canonical_entry, *configured_specs),
+    )
+    return canonical_entry, allowed
 
 
 def _copy_allowed_specs(

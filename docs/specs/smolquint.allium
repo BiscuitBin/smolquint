@@ -159,11 +159,16 @@
 --     cross-machine deterministic share of all planned instance, canary,
 --     witness, and mutant checks.
 --   verify receipt: a versioned JSON file written by a verify part recording
---     the part `N/M`, platform, effective config hash, pin set hash and tool
---     versions, per-check results, and overall part outcome.
---   verify join: the read-only offline step validating receipts against the
---     project's effective verify config and shipped pin set to prove every
---     part and every expected check ran exactly once and held.
+--     `smolquint_version`, the part `N/M`, platform, effective config and
+--     source/import/patch content hash, pin set hash and tool versions,
+--     per-check results (including `witness_reached` for witnesses), and
+--     overall part outcome.
+--   verify join: the read-only offline step (run inside the same cancellation
+--     scope as `verify`) validating receipts against the running
+--     `smolquint_version`, the project's effective verify config and
+--     source/import/patch content hash, mutant patch headers, and shipped pin
+--     set to prove every part and every expected check ran exactly once and
+--     held.
 --   virtualization probe: seam reporting whether host hardware virtualization
 --     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
 --
@@ -244,12 +249,14 @@ enum VerifyJoinOutcome {
     | tool_error
     | config_error
     | receipt_error
+    | version_mismatch
     | config_mismatch
     | pin_set_mismatch
     | part_mismatch
     | missing_check
     | duplicate_check
     | unexpected_check
+    | interrupted
 }
 
 enum QuintOutcome {
@@ -528,6 +535,7 @@ entity StudioCapabilityEvaluation {
 
 -- A versioned JSON verification receipt emitted by one verify part.
 entity VerifyReceipt {
+    smolquint_version: String
     part: VerifyPart
     platform: Platform
     config_hash: String
@@ -1962,6 +1970,7 @@ rule VerifyPartPassesAndWritesReceipt {
     requires: receipt_writable
     requires: part_outcome = held
     ensures: VerifyReceipt.created(
+        smolquint_version: installed_version(),
         part: part,
         platform: platform,
         config_hash: effective_config_hash(project),
@@ -1980,14 +1989,20 @@ rule VerifyPartPassesAndWritesReceipt {
     )
 
     @guidance
-        -- Builds the canonical check plan across all configured instance,
-        -- canary, witness, and mutant checks sorted deterministically by kind
-        -- and `check_id`, selects slice `part` (`N/M`) by round-robin index
-        -- (`i % M == N - 1`), runs only those checks (allowing empty parts
-        -- when `N` exceeds the check count without downloading tools), writes
-        -- the versioned JSON receipt atomically naming the part, platform,
-        -- effective config SHA-256, full pin-set SHA-256 and versions, every
-        -- check result, and overall outcome, and exits 0.
+        -- Removes any pre-existing regular receipt at the validated `--receipt`
+        -- path before preflight so a retry that fails preflight never leaves an
+        -- earlier passing receipt behind. Builds the canonical check plan
+        -- across all configured instance, canary, witness, and mutant checks
+        -- sorted deterministically by kind and `check_id`, selects slice `part`
+        -- (`N/M`) by round-robin index (`i % M == N - 1`), runs only those
+        -- checks (allowing empty parts when `N` exceeds the check count without
+        -- downloading tools), records `witness_reached` on every witness check,
+        -- writes the versioned JSON receipt atomically (via a temp file in the
+        -- same directory plus `os.replace`) naming `smolquint_version`, the
+        -- part, platform, effective config + configured spec / instance spec /
+        -- transitive Quint import / mutant patch content SHA-256, full pin-set
+        -- SHA-256 and versions, every check result, and overall outcome, and
+        -- exits 0.
 }
 
 rule VerifyPartReportsViolationAndWritesReceipt {
@@ -2004,6 +2019,7 @@ rule VerifyPartReportsViolationAndWritesReceipt {
     requires: receipt_writable
     requires: part_outcome = violated
     ensures: VerifyReceipt.created(
+        smolquint_version: installed_version(),
         part: part,
         platform: platform,
         config_hash: effective_config_hash(project),
@@ -2042,6 +2058,7 @@ rule VerifyPartReportsToolErrorAndWritesReceipt {
     requires: receipt_writable
     requires: part_outcome = tool_error
     ensures: VerifyReceipt.created(
+        smolquint_version: installed_version(),
         part: part,
         platform: platform,
         config_hash: effective_config_hash(project),
@@ -2082,9 +2099,33 @@ rule VerifyPartFailsOnReceiptWriteError {
     )
 
     @guidance
-        -- Fails with exit code 3 when the requested `--receipt` path is
-        -- invalid (contains NUL, is a directory or symlink, or has a non-
-        -- directory parent) or cannot be written atomically.
+        -- Fails with exit code 3 (without unlinking protected files or non-
+        -- regular files) when the requested `--receipt` path contains NUL, has
+        -- a symlink final component, points to an existing directory or non-
+        -- regular file (such as a FIFO), has a non-directory parent, resolves
+        -- to `smolquint.toml` or any configured spec, instance spec,
+        -- transitive Quint import, or mutant patch, or cannot be written
+        -- atomically via a temp file in the same directory plus `os.replace`.
+}
+
+rule VerifyPartInterruptedLeavesNoReceipt {
+    when: OperatorInterruptsVerifyPart(operator, project, part)
+    requires: part.total >= 1 and part.index >= 1 and part.index <= part.total
+    ensures: VerifyPartInvocation.created(
+        operator: operator,
+        project: project,
+        part: part,
+        receipt_written: false,
+        outcome: interrupted,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- On `SIGINT`, `SIGTERM`, or `SIGHUP` (including a deferred signal
+        -- arriving during receipt write or report emission), tears down active
+        -- child process groups, removes any receipt written during the
+        -- interrupted run so no passing or partial receipt remains on disk,
+        -- and exits 3.
 }
 
 rule VerifyJoinFailsOnInvalidOrEmptyConfig {
@@ -2114,15 +2155,39 @@ rule VerifyJoinFailsOnInvalidOrEmptyReceipt {
     @guidance
         -- Fails with exit code 3 when no receipts are supplied or any receipt
         -- file is missing, non-regular (such as a directory or FIFO), invalid
-        -- UTF-8 or JSON, uses an unknown schema version or unknown keys, fails
-        -- field validation, or has an inconsistent top-level or per-check
-        -- outcome.
+        -- UTF-8, malformed or deeply nested JSON (`JSONDecodeError`,
+        -- `RecursionError`, `ValueError`, or non-standard JSON constants),
+        -- uses an unknown schema version or unknown keys, fails field
+        -- validation, or disagrees with outcomes re-derived from raw fields
+        -- (`returncode`, `raw_status`, `has_trace`, `witness_reached`) via
+        -- `classify_instance_outcome`, `classify_canary_outcome`,
+        -- `classify_witness_outcome`, and `classify_mutant_outcome`.
+}
+
+rule VerifyJoinFailsOnVersionMismatch {
+    when: OperatorRunsVerifyJoin(operator, project, batch)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
+    requires: exists r in batch.receipts with r.smolquint_version != installed_version()
+    ensures: VerifyJoinInvocation.created(
+        operator: operator,
+        project: project,
+        batch: batch,
+        outcome: version_mismatch,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Refuses receipts produced by mixed `smolquint` releases or by a
+        -- `smolquint_version` other than the running `smolquint`'s version,
+        -- exiting 3.
 }
 
 rule VerifyJoinFailsOnConfigMismatch {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
+    requires: for r in batch.receipts: r.smolquint_version = installed_version()
     requires: exists r in batch.receipts with r.config_hash != effective_config_hash(project)
     ensures: VerifyJoinInvocation.created(
         operator: operator,
@@ -2134,15 +2199,17 @@ rule VerifyJoinFailsOnConfigMismatch {
 
     @guidance
         -- Refuses any receipt whose `config_hash` does not match the current
-        -- project's effective verify configuration (including when receipts in
-        -- the batch were produced from different configs), exiting 3.
+        -- project's effective verify configuration and SHA-256 digests of
+        -- configured specs, instance specs, transitive Quint imports, and
+        -- mutant patches (including when receipts in the batch came from
+        -- different configs or file contents), exiting 3.
 }
 
 rule VerifyJoinFailsOnPinSetMismatch {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project)
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project)
     requires: exists r in batch.receipts with r.pin_set_hash != shipped_pin_set_hash()
     ensures: VerifyJoinInvocation.created(
         operator: operator,
@@ -2162,7 +2229,7 @@ rule VerifyJoinFailsOnPartMismatch {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
     requires: batch.has_total_mismatch or batch.has_missing_part or batch.has_duplicate_part or batch.has_wrong_part_check
     ensures: VerifyJoinInvocation.created(
         operator: operator,
@@ -2183,7 +2250,7 @@ rule VerifyJoinFailsOnMissingCheck {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
     requires: not batch.has_total_mismatch and not batch.has_missing_part and not batch.has_duplicate_part and not batch.has_wrong_part_check
     requires: batch.has_missing_check
     ensures: VerifyJoinInvocation.created(
@@ -2199,7 +2266,7 @@ rule VerifyJoinFailsOnDuplicateCheck {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
     requires: not batch.has_total_mismatch and not batch.has_missing_part and not batch.has_duplicate_part and not batch.has_wrong_part_check
     requires: not batch.has_missing_check and batch.has_duplicate_check
     ensures: VerifyJoinInvocation.created(
@@ -2215,7 +2282,7 @@ rule VerifyJoinFailsOnUnexpectedCheck {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
     requires: not batch.has_total_mismatch and not batch.has_missing_part and not batch.has_duplicate_part and not batch.has_wrong_part_check
     requires: not batch.has_missing_check and not batch.has_duplicate_check and batch.has_unexpected_check
     ensures: VerifyJoinInvocation.created(
@@ -2231,7 +2298,7 @@ rule VerifyJoinPassesWhenAllChecksRanOnceAndHeld {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
     requires: not batch.has_total_mismatch and not batch.has_missing_part and not batch.has_duplicate_part and not batch.has_wrong_part_check
     requires: not batch.has_missing_check and not batch.has_duplicate_check and not batch.has_unexpected_check
     requires: for r in batch.receipts: r.outcome = held
@@ -2246,16 +2313,20 @@ rule VerifyJoinPassesWhenAllChecksRanOnceAndHeld {
     @guidance
         -- Read-only offline join: never downloads tools or runs Apalache.
         -- Exits 0 only when every part `1..M` is present once, every receipt
-        -- matches the effective config and shipped pin set, every planned
-        -- instance, canary, witness, and mutant check ran once in its assigned
-        -- part, and every check held.
+        -- matches the running `smolquint_version`, the effective config and
+        -- source/import/patch content hash, and the shipped pin set, every
+        -- check outcome matches re-classification from raw fields, every
+        -- mutant check's `target` matches the property declared in that
+        -- mutant's patch header in the current checkout (`parse_mutant_header`),
+        -- every planned instance, canary, witness, and mutant check ran once
+        -- in its assigned part, and every check held.
 }
 
 rule VerifyJoinReportsViolationWithDistinctExitCode {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
     requires: not batch.has_total_mismatch and not batch.has_missing_part and not batch.has_duplicate_part and not batch.has_wrong_part_check
     requires: not batch.has_missing_check and not batch.has_duplicate_check and not batch.has_unexpected_check
     requires: for r in batch.receipts: r.outcome != tool_error
@@ -2278,7 +2349,7 @@ rule VerifyJoinFailsOnToolErrorCheck {
     when: OperatorRunsVerifyJoin(operator, project, batch)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
     requires: batch.receipts.count > 0 and (for r in batch.receipts: r.schema_valid)
-    requires: for r in batch.receipts: r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
+    requires: for r in batch.receipts: r.smolquint_version = installed_version() and r.config_hash = effective_config_hash(project) and r.pin_set_hash = shipped_pin_set_hash()
     requires: not batch.has_total_mismatch and not batch.has_missing_part and not batch.has_duplicate_part and not batch.has_wrong_part_check
     requires: not batch.has_missing_check and not batch.has_duplicate_check and not batch.has_unexpected_check
     requires: exists r in batch.receipts with r.outcome = tool_error
@@ -2294,6 +2365,21 @@ rule VerifyJoinFailsOnToolErrorCheck {
         -- When any check in the joined receipts recorded a tool error (even
         -- alongside violations), names every failing check on stderr and
         -- exits 3.
+}
+
+rule VerifyJoinInterruptedExitsToolError {
+    when: OperatorInterruptsVerifyJoin(operator, project, batch)
+    ensures: VerifyJoinInvocation.created(
+        operator: operator,
+        project: project,
+        batch: batch,
+        outcome: interrupted,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Runs inside the same `cancellation_scope()` as `verify` so `SIGINT`,
+        -- `SIGTERM`, and `SIGHUP` exit 3 rather than `128 + signal`.
 }
 
 ------------------------------------------------------------
@@ -2462,7 +2548,9 @@ surface CliCommands {
         OperatorVerifyArchiveFails(operator, project, jre_cache, apalache_cache)
         OperatorInterruptsVerify(operator, project)
         OperatorRunsVerifyPart(operator, project, platform, part, quint_cache, jre_cache, apalache_cache, part_outcome, receipt_writable)
+        OperatorInterruptsVerifyPart(operator, project, part)
         OperatorRunsVerifyJoin(operator, project, batch)
+        OperatorInterruptsVerifyJoin(operator, project, batch)
         OperatorRunsDoctor(operator, host, platform, cache, output_format)
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
@@ -2601,26 +2689,46 @@ surface CliCommands {
         -- errors clearly (`tool_error`, exit 3).
 
     @guarantee VerifySplitAndJoin
-        -- `smolquint verify --part N/M --receipt <path>` deterministically
-        -- partitions all configured instance, canary, witness, and mutant
-        -- checks across machines (independent of OS, checkout path, TOML order,
-        -- or Python hash seed), runs only the checks assigned to part `N/M`
-        -- (allowing empty parts cleanly without downloading tools), writes a
-        -- versioned JSON receipt atomically carrying `part`, `platform`,
-        -- `config_hash` (SHA-256 of the normalized effective verify config),
-        -- `pin_set_hash` and `pin_set` versions (SHA-256 of the full shipped
-        -- pin set), every check result, and overall `outcome` (even on
+        -- `smolquint verify --part N/M --receipt <path>` validates the receipt
+        -- path (refusing NUL, a symlink final component, an existing directory
+        -- or non-regular file such as a FIFO, a non-directory parent, or any
+        -- path resolving to `smolquint.toml`, a configured spec, an instance
+        -- spec, a transitive Quint import, or a mutant patch), removes any
+        -- pre-existing regular receipt at that path before preflight so a
+        -- failing retry never leaves an older passing receipt behind,
+        -- deterministically partitions all configured instance, canary,
+        -- witness, and mutant checks across machines (independent of OS,
+        -- checkout path, TOML order, or Python hash seed), runs only the
+        -- checks assigned to part `N/M` (allowing empty parts cleanly without
+        -- downloading tools), records `witness_reached` on witnesses, writes a
+        -- versioned JSON receipt atomically (temp file in the same directory
+        -- plus `os.replace`, removing the receipt if cancellation is pending
+        -- when the deferred write finishes) carrying `smolquint_version`,
+        -- `part`, `platform`, `config_hash` (SHA-256 of the normalized
+        -- effective verify config plus SHA-256 digests of configured specs,
+        -- instance specs and their transitive Quint imports, and mutant
+        -- patches), `pin_set_hash` and `pin_set` versions (SHA-256 of the full
+        -- shipped pin set), every check result, and overall `outcome` (even on
         -- violation or tool error), and exits 0 (held), 1 (violated), 2 (usage
         -- error such as bad `--part` or missing `--receipt`), or 3 (tool,
         -- config, install, interruption, or receipt-write error).
-        -- `smolquint verify join <receipt>...` runs offline and read-only,
-        -- validates every receipt's schema, internal consistency, effective
-        -- config hash, pin-set hash and versions, part completeness/uniqueness,
-        -- part-to-check assignment, and check coverage/outcomes, and exits 0
-        -- only when every part `1..M` and every expected check ran once and
-        -- held, 1 when complete and consistent with violations and zero tool
-        -- errors, and 3 on any missing, duplicated, unexpected, malformed,
-        -- mismatched, or tool-errored check or receipt.
+        -- `smolquint verify join <receipt>...` runs offline and read-only
+        -- inside the same cancellation scope as `verify` (`SIGINT`, `SIGTERM`,
+        -- and `SIGHUP` exit 3), treats deeply nested or malformed JSON
+        -- (`JSONDecodeError`, `RecursionError`, `ValueError`, non-standard
+        -- JSON constants) as receipt errors with exit 3, re-derives every
+        -- check's outcome from its raw fields via the verify/mutant
+        -- classifiers (including `witness_reached` and `returncode`), verifies
+        -- every mutant's `target` against its patch header in the current
+        -- checkout (`parse_mutant_header`), requires every receipt's
+        -- `smolquint_version`, `config_hash`, `pin_set_hash`, and `pin_set`
+        -- versions to agree with each other and the running checkout/release,
+        -- checks part completeness/uniqueness and part-to-check assignment,
+        -- and exits 0 only when every part `1..M` and every expected check ran
+        -- once and held, 1 when complete and consistent with violations and
+        -- zero tool errors, and 3 on any missing, duplicated, unexpected,
+        -- malformed, inconsistent, mismatched, interrupted, or tool-errored
+        -- check or receipt.
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,
@@ -2894,6 +3002,7 @@ surface VerifyReceiptView {
     context receipt: VerifyReceipt
 
     exposes:
+        receipt.smolquint_version
         receipt.part
         receipt.platform
         receipt.config_hash

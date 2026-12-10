@@ -17,27 +17,33 @@ Large Quint specifications can accumulate many verification checks across `[[ver
    smolquint verify --part N/M --receipt /path/to/part-N.json
    ```
 
-   - `--part N/M` requires `--receipt PATH` (otherwise `smolquint` exits `2`) so receipts are written only where CI expects them and never dirty the project worktree.
+   - `--part N/M` requires an explicit `--receipt PATH` (otherwise `smolquint` exits `2`) so `smolquint` never writes implicit receipt files into your repository. Pass a path outside the repository (such as `"${RUNNER_TEMP}/verify-receipts/part-${PART}.json"` in CI or `/tmp/part-1.json` locally) to keep your project worktree clean.
+   - `smolquint` refuses a `--receipt` path whose final component is a symlink or existing non-regular file (directory, FIFO) or that resolves to `smolquint.toml`, any configured spec, any instance spec or transitive Quint import, or any mutant patch.
+   - At the start of a `--receipt` run (before config preflight), `smolquint` removes any pre-existing regular receipt at `--receipt PATH` so a retry that fails preflight cannot leave an earlier passing receipt behind.
    - If `M` exceeds the total number of checks, empty parts still validate `smolquint.toml` and spec/patch paths, skip tool downloads, write a valid empty-check receipt for `N/M`, and exit `0`.
-   - If a check in the part fails with a violation (`1`) or tool error (`3`), `smolquint` still writes the receipt atomically before exiting with that code so the join step can report every failure across the matrix.
+   - Receipts are written atomically via a temporary file in the same directory plus `os.replace`. If a check in the part fails with a violation (`1`) or tool error (`3`), `smolquint` still writes the receipt recording those failures before exiting with that code. If `SIGINT`, `SIGTERM`, or `SIGHUP` cancels the run (even while the deferred atomic write is finishing), `smolquint` removes the receipt before exiting `3`.
    - Passing `--receipt PATH` without `--part` runs all checks as part `1/1` and writes a single receipt.
 3. **Receipt identity:** Each versioned JSON receipt (`schema_version = 1`) records:
-   - `part` (`index`, `total`) and `platform`
-   - `config_hash`: SHA-256 of the normalized effective verify configuration (`schema_version`, `specs`, `[verify]`, `[[verify.instances]]`, and `[[verify.mutants]]`)
+   - `smolquint_version`, `part` (`index`, `total`), and `platform`
+   - `config_hash`: SHA-256 of the normalized effective verify configuration (`schema_version`, `specs`, `[verify]`, `[[verify.instances]]`, `[[verify.mutants]]`) **and** the SHA-256 content digests of every configured spec, every instance spec and its transitive Quint imports, and every mutant patch
    - `pin_set_hash` and `pin_set`: SHA-256 and tool versions (`quint_version`, `evaluator_version`, `jre_version`, `apalache_version`) of the full shipped pin set
-   - `outcome` and every `checks` entry (`check_id`, `kind`, `instance`, `spec`, `main`, `outcome`, `raw_status`, `target`, `invariants`, `detail`, `returncode`, `port`, `attempts`, `has_trace`)
-4. **Offline join:** After all parts upload their receipts, the join job runs offline without downloading Quint, Java, or Apalache:
+   - `outcome` and every `checks` entry (`check_id`, `kind`, `instance`, `spec`, `main`, `outcome`, `raw_status`, `target`, `invariants`, `detail`, `returncode`, `port`, `attempts`, `has_trace`, `witness_reached`)
+4. **Offline join:** After all parts upload their receipts, the join job runs offline without downloading Quint, Java, or Apalache (inside the same signal cancellation scope as `verify`, so `SIGINT`/`SIGTERM`/`SIGHUP` exit `3`):
 
    ```sh
    smolquint verify join /path/to/receipts/part-*.json
    ```
 
-   `smolquint verify join` validates every receipt against the checked-out `smolquint.toml` and active pin set, failing on:
-   - missing, unreadable, non-regular, malformed, or schema-invalid receipts,
-   - receipts from a different effective config (`config_hash` mismatch) or a different pin set (`pin_set_hash` or `pin_set` version mismatch),
+   `smolquint verify join` validates every receipt against the checked-out `smolquint.toml`, specs, patches, running `smolquint_version`, and active pin set, failing on:
+   - missing, unreadable, non-regular, malformed, deeply nested, oversized-integer, or schema-invalid receipts,
+   - any check whose recorded `outcome` disagrees with re-classification from its raw fields (`returncode`, `raw_status`, `has_trace`, and `witness_reached`) using the verify/mutant classifiers,
+   - receipts from mixed `smolquint` versions or a version other than the running `smolquint`,
+   - receipts from a different effective config or different spec, imported module, or mutant patch contents (`config_hash` mismatch), or a different pin set (`pin_set_hash` or `pin_set` version mismatch),
    - disagreeing total part counts, missing parts (including empty parts), duplicate parts, or checks assigned to the wrong part,
-   - missing, duplicated, unexpected, or metadata-mismatched checks, and
+   - missing, duplicated, unexpected, or metadata-mismatched checks (including mutant checks whose `target` does not match the `# property:` header parsed from the current checkout's mutant patch), and
    - any check whose outcome is `violated` or `tool_error`.
+
+   > Receipts give integrity and completeness checks, **not authenticity**: they are unsigned JSON files, so CI artifact permissions are the trust boundary.
 
 ### Exit codes
 
@@ -46,11 +52,13 @@ Large Quint specifications can accumulate many verification checks across `[[ver
 | `0` | All checks in the part (or all expected checks across all parts in `join`) held |
 | `1` | Complete, consistent run with one or more specification, canary, witness, or mutant violations and zero tool errors |
 | `2` | CLI usage error (invalid `--part`, `--part` without `--receipt`, or missing receipt arguments) |
-| `3` | Tool, config, install, interruption, receipt I/O/schema, mismatch, or missing/duplicate check error |
+| `3` | Tool, config, install, interruption (`SIGINT`/`SIGTERM`/`SIGHUP`), receipt I/O/schema/consistency, version/config/pin-set mismatch, or missing/duplicate check error |
 
 ## GitHub Actions example
 
-Copy and adapt this workflow into your project's `.github/workflows/verify.yml` (adjust `TOTAL_PARTS` and pin `SMOLQUINT_VERSION` to the release you use). Because every job runs the exact same pinned `smolquint` version on the same commit, all receipts carry matching `config_hash` and `pin_set_hash` values.
+Copy and adapt this workflow into your project's `.github/workflows/verify.yml` (adjust `TOTAL_PARTS` and pin `SMOLQUINT_VERSION` to the release you use). Because every job runs the exact same pinned `smolquint` version on the same commit, all receipts carry matching `smolquint_version`, `config_hash`, and `pin_set_hash` values.
+
+A part job uploads its receipt only when `Run verification part` succeeds (`if: ${{ success() }}` with `if-no-files-found: error`), and `verify-join` fails whenever `needs.verify.result != 'success'`, so a shard that exits nonzero, fails a later step, or is cancelled can never contribute a passing receipt.
 
 ```yaml
 name: Verify
@@ -66,7 +74,7 @@ permissions:
 
 env:
   # Pin one smolquint release across every shard and the join job so all jobs
-  # share the exact same tool pin set.
+  # share the exact same smolquint_version and tool pin set.
   SMOLQUINT_VERSION: '0.1.0'
   TOTAL_PARTS: '4'
 
@@ -76,8 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      # Let every shard finish and upload its receipt so `verify-join` reports
-      # all failures across the suite in one CI run.
+      # Let every shard finish so the PR shows all failing shards in one run.
       fail-fast: false
       matrix:
         part: [1, 2, 3, 4]
@@ -104,18 +111,19 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           mkdir -p "${RUNNER_TEMP}/verify-receipts"
+          rm -f "${RUNNER_TEMP}/verify-receipts/part-${PART}.json"
           uvx --from "smolquint==${SMOLQUINT_VERSION}" \
             smolquint verify \
             --part "${PART}/${TOTAL_PARTS}" \
             --receipt "${RUNNER_TEMP}/verify-receipts/part-${PART}.json"
 
       - name: Upload part receipt
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-receipt-${{ matrix.part }}
           path: ${{ runner.temp }}/verify-receipts/part-${{ matrix.part }}.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
 
   # Single required status check for branch protection. `if: always()` ensures
@@ -127,8 +135,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Fail if verify shards were cancelled or skipped
-        if: always() && (needs.verify.result == 'cancelled' || needs.verify.result == 'skipped')
+      - name: Fail if any verify shard did not succeed
+        if: ${{ needs.verify.result != 'success' }}
         shell: bash
         env:
           VERIFY_RESULT: ${{ needs.verify.result }}
@@ -156,8 +164,10 @@ jobs:
       - name: Join and validate receipts offline
         shell: bash
         run: |
+          shopt -s nullglob
+          receipts=("${RUNNER_TEMP}/verify-receipts"/part-*.json)
           uvx --from "smolquint==${SMOLQUINT_VERSION}" \
-            smolquint verify join "${RUNNER_TEMP}/verify-receipts"/part-*.json
+            smolquint verify join "${receipts[@]}"
 ```
 
 ### Using the Python dev-dependency route
@@ -173,7 +183,9 @@ uv run --frozen smolquint verify \
 and in `verify-join`:
 
 ```sh
-uv run --frozen smolquint verify join "${RUNNER_TEMP}/verify-receipts"/part-*.json
+shopt -s nullglob
+receipts=("${RUNNER_TEMP}/verify-receipts"/part-*.json)
+uv run --frozen smolquint verify join "${receipts[@]}"
 ```
 
-See [decision 0023](decisions/0023-split-verify-and-ci-receipts.md) for the partitioning algorithm, receipt schema, and join validation contract.
+See [decision 0023](decisions/0023-split-verify-and-ci-receipts.md) for the partitioning algorithm, receipt schema, trust boundary, and join validation contract.

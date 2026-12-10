@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import tempfile
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,25 +16,36 @@ from typing import TypeVar
 
 import smolquint
 from smolquint.config import (
+    CONFIG_FILENAME,
     ProjectConfig,
     VerifyInstanceConfig,
     VerifyMutantConfig,
+    find_project_root,
     load_config,
 )
-from smolquint.errors import ConfigError, ReceiptError
-from smolquint.mutants import mutant_check_id
+from smolquint.errors import ConfigError, MutantHeaderError, ReceiptError
+from smolquint.mutants import (
+    classify_mutant_outcome,
+    discover_spec_files,
+    mutant_check_id,
+    parse_mutant_header,
+)
 from smolquint.pins import SHIPPED_PINS, ArtifactPin, PinSet, Platform
-from smolquint.process import defer_cancellation
+from smolquint.process import defer_cancellation, is_cancellation_pending
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
     VERIFY_EXIT_VIOLATION,
+    ParsedQuintVerify,
     QuintVerifyStatus,
     VerifyCheckKind,
     VerifyCheckResult,
     VerifyOutcome,
     VerifyReport,
     canary_check_id,
+    classify_canary_outcome,
+    classify_instance_outcome,
+    classify_witness_outcome,
     instance_check_id,
     witness_check_id,
 )
@@ -84,6 +96,7 @@ _CHECK_KEYS = frozenset(
         "port",
         "attempts",
         "has_trace",
+        "witness_reached",
     }
 )
 
@@ -248,11 +261,103 @@ def _canonical_sha256(payload: Mapping[str, object]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _read_regular_file_bytes(
+    path: Path,
+    *,
+    error_cls: type[ConfigError] | type[ReceiptError],
+    label: str,
+) -> bytes:
+    """Read raw bytes from a regular file non-blockingly so FIFOs and directories fail fast."""
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        msg = f"{label} path {raw_str!r} contains a NUL character."
+        raise error_cls(msg)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        msg = f"Unable to open {label.lower()} {path}: {exc}"
+        raise error_cls(msg) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            msg = f"{label} path {path} is not a regular file."
+            raise error_cls(msg)
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read()
+    except OSError as exc:
+        msg = f"Unable to read {label.lower()} {path}: {exc}"
+        raise error_cls(msg) from exc
+    finally:
+        os.close(fd)
+
+
+def _hash_contained_project_file(
+    resolved_project: Path,
+    rel_path: Path,
+    *,
+    label: str,
+) -> tuple[str, str]:
+    """Resolve one project-contained file and return `(canonical_posix_path, sha256_hex)`."""
+    try:
+        resolved = (resolved_project / rel_path).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        msg = f"Invalid {label} path {rel_path.as_posix()!r}: {exc}"
+        raise ConfigError(msg) from exc
+    if not resolved.is_relative_to(resolved_project):
+        msg = f"{label} path {rel_path.as_posix()!r} escapes project root."
+        raise ConfigError(msg)
+    data = _read_regular_file_bytes(resolved, error_cls=ConfigError, label=label)
+    canonical_rel = resolved.relative_to(resolved_project).as_posix()
+    return canonical_rel, hashlib.sha256(data).hexdigest()
+
+
+def _collect_source_content_hashes(
+    config: ProjectConfig,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Hash every configured spec, instance spec + transitive Quint imports, and mutant patch."""
+    resolved_project = config.root.resolve()
+    seed_specs = (*config.specs, *(inst.spec for inst in config.verify.instances))
+    spec_files: dict[str, str] = {}
+    for spec in seed_specs:
+        rel_posix, digest = _hash_contained_project_file(
+            resolved_project,
+            spec,
+            label="Verify spec",
+        )
+        spec_files[rel_posix] = digest
+
+    discovered = discover_spec_files(resolved_project, seed_specs=seed_specs)
+    for rel in sorted(discovered, key=lambda item: item.as_posix()):
+        rel_posix = rel.as_posix()
+        if rel_posix not in spec_files:
+            _, digest = _hash_contained_project_file(
+                resolved_project,
+                rel,
+                label="Imported Quint spec",
+            )
+            spec_files[rel_posix] = digest
+
+    patch_files: dict[str, str] = {}
+    for mutant in sorted(config.verify.mutants, key=lambda item: (item.instance, item.name)):
+        rel_posix, digest = _hash_contained_project_file(
+            resolved_project,
+            mutant.patch,
+            label="Mutant patch",
+        )
+        patch_files[rel_posix] = digest
+
+    return spec_files, patch_files
+
+
 def compute_config_hash(config: ProjectConfig) -> str:
-    """Compute the cross-machine SHA-256 hash of a project's effective verify configuration."""
+    """Compute the cross-machine SHA-256 hash of effective verify config and source contents."""
+    spec_files, patch_files = _collect_source_content_hashes(config)
     payload: dict[str, object] = {
         "schema_version": config.schema_version,
         "specs": sorted(spec.as_posix() for spec in config.specs),
+        "spec_files": spec_files,
+        "patch_files": patch_files,
         "verify": {
             "timeout_seconds": config.verify.timeout_seconds,
             "instances": [
@@ -401,27 +506,155 @@ def build_verify_receipt(  # noqa: PLR0913  Explicit keyword-only receipt constr
     )
 
 
-def validate_receipt_output_path(path: Path) -> None:
+def protected_paths_for_config(config: ProjectConfig) -> frozenset[Path]:
+    """Return resolved paths of `smolquint.toml`, specs, transitive imports, and mutant patches."""
+    resolved_project = config.root.resolve()
+    protected: set[Path] = {config.config_path.resolve()}
+    seed_specs = (*config.specs, *(inst.spec for inst in config.verify.instances))
+    for spec in seed_specs:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            protected.add((resolved_project / spec).resolve())
+    for rel in discover_spec_files(resolved_project, seed_specs=seed_specs):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            protected.add((resolved_project / rel).resolve())
+    for mutant in config.verify.mutants:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            protected.add((resolved_project / mutant.patch).resolve())
+    return frozenset(protected)
+
+
+def _extract_raw_toml_paths(raw_doc: Mapping[str, object]) -> tuple[list[Path], list[Path]]:
+    """Best-effort extract spec and mutant patch paths from raw parsed `smolquint.toml`."""
+    spec_paths: list[Path] = []
+    patch_paths: list[Path] = []
+    raw_specs = raw_doc.get("specs")
+    if isinstance(raw_specs, list):
+        spec_paths.extend(Path(item) for item in raw_specs if isinstance(item, str) and item)
+
+    raw_verify = raw_doc.get("verify")
+    if not isinstance(raw_verify, dict):
+        return spec_paths, patch_paths
+
+    raw_instances = raw_verify.get("instances")
+    if isinstance(raw_instances, list):
+        spec_paths.extend(
+            Path(entry["spec"])
+            for entry in raw_instances
+            if isinstance(entry, dict) and isinstance(entry.get("spec"), str) and entry["spec"]
+        )
+
+    raw_mutants = raw_verify.get("mutants")
+    if isinstance(raw_mutants, list):
+        patch_paths.extend(
+            Path(entry["patch"])
+            for entry in raw_mutants
+            if isinstance(entry, dict) and isinstance(entry.get("patch"), str) and entry["patch"]
+        )
+    return spec_paths, patch_paths
+
+
+def protected_paths_for_project_dir(project_dir: Path) -> frozenset[Path]:
+    """Return best-effort protected project file paths before full config preflight runs."""
+    found_root = find_project_root(project_dir)
+    resolved_project = (project_dir if found_root is None else found_root).resolve()
+    config_path = resolved_project / CONFIG_FILENAME
+    protected: set[Path] = {config_path.resolve()}
+    if not config_path.is_file():
+        return frozenset(protected)
+
+    try:
+        raw_doc: object = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return frozenset(protected)
+    if not isinstance(raw_doc, dict):
+        return frozenset(protected)
+
+    spec_paths, patch_paths = _extract_raw_toml_paths(raw_doc)
+    for rel in (*spec_paths, *patch_paths):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            protected.add((resolved_project / rel).resolve())
+    for discovered in discover_spec_files(resolved_project, seed_specs=spec_paths):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            protected.add((resolved_project / discovered).resolve())
+    return frozenset(protected)
+
+
+def _check_existing_output_target(path: Path) -> None:
+    """Reject a receipt path whose final component is a symlink, directory, or non-regular file."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        msg = f"Cannot inspect receipt path {path}: {exc}"
+        raise ReceiptError(msg) from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        msg = f"Refusing to write receipt through symlink: {path}"
+        raise ReceiptError(msg)
+    if stat.S_ISDIR(st.st_mode):
+        msg = f"Receipt path is a directory: {path}"
+        raise ReceiptError(msg)
+    if not stat.S_ISREG(st.st_mode):
+        msg = f"Refusing to write receipt to non-regular file: {path}"
+        raise ReceiptError(msg)
+
+
+def _check_not_protected_target(path: Path, protected_paths: frozenset[Path]) -> None:
+    """Refuse writing a receipt over `smolquint.toml`, specs, imports, or mutant patches."""
+    if not protected_paths:
+        return
+    try:
+        resolved_target = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        msg = f"Cannot resolve receipt path {path}: {exc}"
+        raise ReceiptError(msg) from exc
+    if resolved_target in protected_paths:
+        msg = f"Refusing to write receipt over protected project file: {path}"
+        raise ReceiptError(msg)
+
+
+def validate_receipt_output_path(
+    path: Path,
+    *,
+    protected_paths: frozenset[Path] = frozenset(),
+) -> None:
     """Validate that `path` is a safe destination for writing a JSON receipt."""
     raw = str(path)
     if "\x00" in raw:
         msg = f"Receipt path {raw!r} contains a NUL character."
         raise ReceiptError(msg)
-    if path.is_symlink():
-        msg = f"Refusing to write receipt through symlink: {path}"
-        raise ReceiptError(msg)
-    if path.is_dir():
-        msg = f"Receipt path is a directory: {path}"
-        raise ReceiptError(msg)
+
     parent = path.parent
     if parent.exists() and not parent.is_dir():
         msg = f"Receipt parent path is not a directory: {parent}"
         raise ReceiptError(msg)
 
+    _check_existing_output_target(path)
+    _check_not_protected_target(path, protected_paths)
 
-def write_verify_receipt(path: Path, receipt: VerifyReceipt) -> Path:
-    """Atomically write `receipt` as UTF-8 JSON to `path`."""
-    validate_receipt_output_path(path)
+
+def prepare_receipt_output_path(path: Path, *, project_dir: Path) -> None:
+    """Validate `path` against protected project files and remove any stale regular receipt."""
+    validate_receipt_output_path(
+        path,
+        protected_paths=protected_paths_for_project_dir(project_dir),
+    )
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        msg = f"Failed to remove previous receipt at {path}: {exc}"
+        raise ReceiptError(msg) from exc
+
+
+def write_verify_receipt(
+    path: Path,
+    receipt: VerifyReceipt,
+    *,
+    protected_paths: frozenset[Path] = frozenset(),
+) -> Path:
+    """Atomically write `receipt` as UTF-8 JSON to `path`, cleaning up on deferred cancel."""
+    validate_receipt_output_path(path, protected_paths=protected_paths)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -449,39 +682,27 @@ def write_verify_receipt(path: Path, receipt: VerifyReceipt) -> Path:
                     tmp_path.unlink(missing_ok=True)
             msg = f"Failed to write receipt to {path}: {exc}"
             raise ReceiptError(msg) from exc
+        finally:
+            if is_cancellation_pending():
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
     return path
 
 
 def _read_regular_file_utf8(path: Path) -> str:
-    """Read a regular UTF-8 file non-blockingly so FIFOs and directories fail immediately."""
-    raw_str = str(path)
-    if "\x00" in raw_str:
-        msg = f"Receipt path {raw_str!r} contains a NUL character."
-        raise ReceiptError(msg)
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError as exc:
-        msg = f"Unable to open receipt {path}: {exc}"
-        raise ReceiptError(msg) from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            msg = f"Receipt path {path} is not a regular file."
-            raise ReceiptError(msg)
-        with os.fdopen(fd, "rb", closefd=False) as fh:
-            data = fh.read()
-    except OSError as exc:
-        msg = f"Unable to read receipt {path}: {exc}"
-        raise ReceiptError(msg) from exc
-    finally:
-        os.close(fd)
-
+    """Read a regular UTF-8 receipt file non-blockingly so FIFOs and directories fail fast."""
+    data = _read_regular_file_bytes(path, error_cls=ReceiptError, label="Receipt")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
         msg = f"Receipt {path} is not valid UTF-8: {exc}"
         raise ReceiptError(msg) from exc
+
+
+def _reject_json_constant(token: str) -> object:
+    """Reject non-standard JSON constants such as `NaN`, `Infinity`, and `-Infinity`."""
+    msg = f"Unsupported JSON constant {token!r}"
+    raise ValueError(msg)
 
 
 def _require_exact_keys(
@@ -536,6 +757,15 @@ def _require_optional_int(value: object, *, label: str) -> int | None:
     return _require_int(value, label=label)
 
 
+def _require_optional_bool(value: object, *, label: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        msg = f"Invalid {label}: expected a boolean or null."
+        raise ReceiptError(msg)
+    return value
+
+
 def _require_sha256(value: object, *, label: str) -> str:
     if not isinstance(value, str) or _SHA256_HEX_RE.fullmatch(value) is None:
         msg = f"Invalid {label}: expected a 64-character lowercase SHA-256 hex digest."
@@ -577,32 +807,112 @@ def _parse_receipt_pin_set(raw: object, *, path: Path) -> PinSetSummary:
     )
 
 
-def _validate_held_check_consistency(check: VerifyCheckResult, *, path: Path) -> None:
-    """Reject a receipt check claiming `held` with an incompatible `raw_status` or trace."""
-    if check.outcome is not VerifyOutcome.HELD:
-        return
-    valid = (
-        (check.kind is VerifyCheckKind.INSTANCE and check.raw_status is QuintVerifyStatus.OK)
-        or (
-            check.kind is VerifyCheckKind.CANARY
-            and check.raw_status is QuintVerifyStatus.VIOLATION
-            and check.has_trace
-        )
-        or (
-            check.kind is VerifyCheckKind.WITNESS
-            and check.raw_status is QuintVerifyStatus.OBSERVED
-        )
-        or (
-            check.kind is VerifyCheckKind.MUTANT
-            and check.raw_status is QuintVerifyStatus.VIOLATION
-            and check.has_trace
-        )
-    )
-    if not valid:
+_EXIT_ZERO_STATUSES = frozenset({QuintVerifyStatus.OK, QuintVerifyStatus.OBSERVED})
+_EXIT_ONE_STATUSES = frozenset(
+    {QuintVerifyStatus.VIOLATION, QuintVerifyStatus.DEADLOCK, QuintVerifyStatus.NOT_OBSERVED}
+)
+
+
+def _validate_raw_check_fields(check: VerifyCheckResult, *, path: Path) -> None:
+    """Validate raw Quint fields (`returncode`, `has_trace`, `witness_reached`, `target`)."""
+    if check.raw_status in _EXIT_ZERO_STATUSES and check.returncode != 0:
         msg = (
             f"Inconsistent check {check.check_id!r} in receipt {path}: "
-            f"outcome='held' conflicts with kind={check.kind.value!r}, "
-            f"raw_status={check.raw_status.value!r}, has_trace={check.has_trace}."
+            f"raw_status={check.raw_status.value!r} requires returncode=0, got {check.returncode}."
+        )
+        raise ReceiptError(msg)
+    if check.raw_status in _EXIT_ONE_STATUSES and check.returncode != 1:
+        msg = (
+            f"Inconsistent check {check.check_id!r} in receipt {path}: "
+            f"raw_status={check.raw_status.value!r} requires returncode=1, got {check.returncode}."
+        )
+        raise ReceiptError(msg)
+    if check.raw_status is QuintVerifyStatus.VIOLATION and not check.has_trace:
+        msg = (
+            f"Inconsistent check {check.check_id!r} in receipt {path}: "
+            "raw_status='violation' requires has_trace=True."
+        )
+        raise ReceiptError(msg)
+    _validate_kind_specific_raw_fields(check, path=path)
+
+
+def _validate_kind_specific_raw_fields(check: VerifyCheckResult, *, path: Path) -> None:
+    """Validate kind-dependent `witness_reached` and `target` raw fields."""
+    if check.kind is VerifyCheckKind.WITNESS:
+        if check.witness_reached is None:
+            msg = (
+                f"Inconsistent check {check.check_id!r} in receipt {path}: "
+                "witness check requires boolean `witness_reached`."
+            )
+            raise ReceiptError(msg)
+        if check.witness_reached and check.raw_status is not QuintVerifyStatus.OBSERVED:
+            msg = (
+                f"Inconsistent check {check.check_id!r} in receipt {path}: "
+                f"witness_reached=True conflicts with raw_status={check.raw_status.value!r}."
+            )
+            raise ReceiptError(msg)
+    elif check.witness_reached is not None:
+        msg = (
+            f"Inconsistent check {check.check_id!r} in receipt {path}: "
+            f"non-witness kind={check.kind.value!r} must have witness_reached=None."
+        )
+        raise ReceiptError(msg)
+
+    needs_target = check.kind in {VerifyCheckKind.CANARY, VerifyCheckKind.WITNESS} or (
+        check.kind is VerifyCheckKind.MUTANT
+        and check.raw_status is not QuintVerifyStatus.TOOL_ERROR
+    )
+    if needs_target and check.target is None:
+        msg = (
+            f"Inconsistent check {check.check_id!r} in receipt {path}: "
+            f"kind={check.kind.value!r} with raw_status={check.raw_status.value!r} "
+            "requires a target property."
+        )
+        raise ReceiptError(msg)
+
+
+def _derive_check_outcome(check: VerifyCheckResult) -> VerifyOutcome:
+    """Re-derive `VerifyOutcome` from recorded raw fields via the verify/mutant classifiers."""
+    reached = (
+        (check.target,)
+        if (
+            check.kind is VerifyCheckKind.WITNESS
+            and check.witness_reached is True
+            and check.target is not None
+        )
+        else ()
+    )
+    parsed = ParsedQuintVerify(
+        status=check.raw_status,
+        detail=check.detail,
+        reached=reached,
+        has_trace=check.has_trace,
+    )
+    if check.kind is VerifyCheckKind.INSTANCE:
+        return classify_instance_outcome(parsed)[0]
+    if check.kind is VerifyCheckKind.CANARY:
+        return classify_canary_outcome(parsed, canary=check.target or "")[0]
+    if check.kind is VerifyCheckKind.WITNESS:
+        return classify_witness_outcome(parsed, witness=check.target or "")[0]
+    return classify_mutant_outcome(
+        check.raw_status,
+        has_trace=check.has_trace,
+        property_name=check.target or "",
+        raw_detail=check.detail,
+    )[0]
+
+
+def _validate_check_consistency(check: VerifyCheckResult, *, path: Path) -> None:
+    """Reject any receipt check whose recorded outcome disagrees with its raw fields."""
+    _validate_raw_check_fields(check, path=path)
+    derived = _derive_check_outcome(check)
+    if check.outcome is not derived:
+        msg = (
+            f"Inconsistent check {check.check_id!r} in receipt {path}: "
+            f"recorded outcome={check.outcome.value!r} disagrees with derived "
+            f"outcome={derived.value!r} for kind={check.kind.value!r}, "
+            f"raw_status={check.raw_status.value!r}, has_trace={check.has_trace}, "
+            f"witness_reached={check.witness_reached}."
         )
         raise ReceiptError(msg)
 
@@ -657,6 +967,10 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
     if not isinstance(raw_has_trace, bool):
         msg = f"Invalid {label}.has_trace: expected a boolean."
         raise ReceiptError(msg)
+    witness_reached = _require_optional_bool(
+        raw["witness_reached"],
+        label=f"{label}.witness_reached",
+    )
 
     result = VerifyCheckResult(
         check_id=check_id,
@@ -673,8 +987,9 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
         port=port,
         attempts=attempts,
         has_trace=raw_has_trace,
+        witness_reached=witness_reached,
     )
-    _validate_held_check_consistency(result, path=path)
+    _validate_check_consistency(result, path=path)
     return result
 
 
@@ -682,8 +997,8 @@ def load_verify_receipt(path: Path) -> VerifyReceipt:
     """Load and strictly validate a JSON verification receipt from `path`."""
     raw_text = _read_regular_file_utf8(path)
     try:
-        parsed: object = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        parsed: object = json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (RecursionError, ValueError) as exc:
         msg = f"Receipt {path} is not valid JSON: {exc}"
         raise ReceiptError(msg) from exc
 
@@ -739,7 +1054,45 @@ def load_verify_receipt(path: Path) -> VerifyReceipt:
     )
 
 
-def _kind_metadata_valid(check: VerifyCheckResult, planned: PlannedVerifyCheck) -> bool:
+def _expected_mutant_properties(config: ProjectConfig) -> dict[str, str | None]:
+    """Read each configured mutant patch's `# property:` header via `parse_mutant_header`."""
+    properties: dict[str, str | None] = {}
+    for mutant in config.verify.mutants:
+        check_id = mutant_check_id(mutant.instance, mutant.name)
+        patch_file = config.root / mutant.patch
+        try:
+            patch_text = patch_file.read_text(encoding="utf-8")
+            properties[check_id] = parse_mutant_header(patch_text, patch_path=mutant.patch)
+        except (OSError, UnicodeDecodeError, MutantHeaderError):
+            properties[check_id] = None
+    return properties
+
+
+def _mutant_metadata_valid(
+    check: VerifyCheckResult,
+    inst: VerifyInstanceConfig,
+    expected_property: str | None,
+) -> bool:
+    """Return True iff mutant `target` and `invariants` match its current patch header property."""
+    if expected_property is None:
+        return (
+            check.outcome is VerifyOutcome.TOOL_ERROR
+            and check.target is None
+            and check.invariants == ()
+        )
+    if check.target != expected_property or check.invariants != (expected_property,):
+        return False
+    if expected_property not in inst.invariants:
+        return check.outcome is VerifyOutcome.TOOL_ERROR
+    return True
+
+
+def _kind_metadata_valid(
+    check: VerifyCheckResult,
+    planned: PlannedVerifyCheck,
+    *,
+    expected_mutant_property: str | None,
+) -> bool:
     """Return True if kind-specific `target` and `invariants` match `planned`."""
     inst = planned.instance
     if planned.kind is VerifyCheckKind.INSTANCE:
@@ -748,10 +1101,7 @@ def _kind_metadata_valid(check: VerifyCheckResult, planned: PlannedVerifyCheck) 
         return check.target == planned.target and check.invariants == (planned.target,)
     if planned.kind is VerifyCheckKind.WITNESS:
         return check.target == planned.target and check.invariants == ()
-    expected_invs = () if check.target is None else (check.target,)
-    return check.invariants == expected_invs and (
-        check.outcome is VerifyOutcome.TOOL_ERROR or check.target in inst.invariants
-    )
+    return _mutant_metadata_valid(check, inst, expected_mutant_property)
 
 
 def _check_metadata_matches_plan(
@@ -759,6 +1109,7 @@ def _check_metadata_matches_plan(
     planned: PlannedVerifyCheck,
     *,
     path: Path,
+    expected_mutant_property: str | None,
 ) -> str | None:
     """Return an error message if a receipt check's metadata disagrees with the config plan."""
     inst = planned.instance
@@ -768,36 +1119,56 @@ def _check_metadata_matches_plan(
         and check.spec.as_posix() == inst.spec.as_posix()
         and check.main == inst.main
     )
-    if not base_ok or not _kind_metadata_valid(check, planned):
+    if not base_ok or not _kind_metadata_valid(
+        check,
+        planned,
+        expected_mutant_property=expected_mutant_property,
+    ):
         return f"Check {check.check_id} in {path} has metadata disagreeing with current config."
     return None
+
+
+@dataclass(frozen=True)
+class _ExpectedJoinIdentity:
+    """Expected release, config/source, and pin-set identity for an offline join."""
+
+    smolquint_version: str
+    config_hash: str
+    pin_set_hash: str
+    pin_set: PinSetSummary
 
 
 def _validate_receipt_identities(
     loaded: Sequence[tuple[Path, VerifyReceipt]],
     *,
-    expected_config_hash: str,
-    expected_pin_set_hash: str,
-    expected_pin_set: PinSetSummary,
+    expected: _ExpectedJoinIdentity,
 ) -> list[str]:
-    """Validate config hashes, pin-set hashes, and pin-set versions across all loaded receipts."""
+    """Validate smolquint version, config hash, and pin-set identity across all loaded receipts."""
     issues: list[str] = []
     for path, receipt in loaded:
-        if receipt.config_hash != expected_config_hash:
+        if receipt.smolquint_version != expected.smolquint_version:
+            issues.append(
+                f"smolquint version mismatch in {path}: receipt version "
+                f"{receipt.smolquint_version!r} does not match current smolquint "
+                f"{expected.smolquint_version!r}."
+            )
+        if receipt.config_hash != expected.config_hash:
             issues.append(
                 f"Config mismatch in {path}: receipt config_hash {receipt.config_hash[:12]} "
-                f"does not match current config {expected_config_hash[:12]}."
+                f"does not match current config {expected.config_hash[:12]}."
             )
-        if receipt.pin_set_hash != expected_pin_set_hash:
+        if receipt.pin_set_hash != expected.pin_set_hash:
             issues.append(
                 f"Pin set mismatch in {path}: receipt pin_set_hash {receipt.pin_set_hash[:12]} "
-                f"does not match current pin set {expected_pin_set_hash[:12]}."
+                f"does not match current pin set {expected.pin_set_hash[:12]}."
             )
-        elif receipt.pin_set != expected_pin_set:
+        elif receipt.pin_set != expected.pin_set:
             issues.append(
                 f"Pin set metadata mismatch in {path}: receipt tool versions disagree with "
                 "the current pin set."
             )
+    if len({receipt.smolquint_version for _, receipt in loaded}) > 1:
+        issues.append("Receipts were produced by different smolquint versions.")
     if len({receipt.config_hash for _, receipt in loaded}) > 1:
         issues.append("Receipts were produced from different effective configurations.")
     if len({receipt.pin_set_hash for _, receipt in loaded}) > 1:
@@ -889,6 +1260,7 @@ def _validate_check_coverage(
     *,
     planned: tuple[PlannedVerifyCheck, ...],
     expected_by_id: Mapping[str, PlannedVerifyCheck],
+    mutant_properties: Mapping[str, str | None],
 ) -> tuple[list[str], tuple[VerifyCheckResult, ...]]:
     """Validate every expected check ran once with valid metadata and return ordered results."""
     issues: list[str] = []
@@ -898,7 +1270,12 @@ def _validate_check_coverage(
             seen.setdefault(check.check_id, []).append((path, check))
             planned_check = expected_by_id.get(check.check_id)
             if planned_check is not None:
-                meta_err = _check_metadata_matches_plan(check, planned_check, path=path)
+                meta_err = _check_metadata_matches_plan(
+                    check,
+                    planned_check,
+                    path=path,
+                    expected_mutant_property=mutant_properties.get(check.check_id),
+                )
                 if meta_err is not None:
                     issues.append(meta_err)
 
@@ -924,6 +1301,7 @@ def join_verify_receipts(
     receipt_paths: Sequence[Path],
     *,
     pins: PinSet = SHIPPED_PINS,
+    smolquint_version: str | None = None,
 ) -> VerifyJoinReport:
     """Validate receipt files against the project's config and pin set offline."""
     config = load_config(project_dir)
@@ -937,11 +1315,17 @@ def join_verify_receipts(
         msg = "At least one verification receipt path is required."
         raise ReceiptError(msg)
 
-    expected_config_hash = compute_config_hash(config)
-    expected_pin_set_hash = compute_pin_set_hash(pins)
-    expected_pin_set = PinSetSummary.from_pin_set(pins)
+    expected = _ExpectedJoinIdentity(
+        smolquint_version=(
+            smolquint.__version__ if smolquint_version is None else smolquint_version
+        ),
+        config_hash=compute_config_hash(config),
+        pin_set_hash=compute_pin_set_hash(pins),
+        pin_set=PinSetSummary.from_pin_set(pins),
+    )
     planned = plan_verify_checks(config)
     expected_by_id = {check.check_id: check for check in planned}
+    mutant_properties = _expected_mutant_properties(config)
 
     issues: list[str] = []
     loaded: list[tuple[Path, VerifyReceipt]] = []
@@ -951,26 +1335,20 @@ def join_verify_receipts(
         except ReceiptError as exc:
             issues.append(str(exc))
 
-    issues.extend(
-        _validate_receipt_identities(
-            loaded,
-            expected_config_hash=expected_config_hash,
-            expected_pin_set_hash=expected_pin_set_hash,
-            expected_pin_set=expected_pin_set,
-        )
-    )
+    issues.extend(_validate_receipt_identities(loaded, expected=expected))
     issues.extend(
         _validate_receipt_parts(
             loaded,
             planned=planned,
             expected_by_id=expected_by_id,
-            expected_config_hash=expected_config_hash,
+            expected_config_hash=expected.config_hash,
         )
     )
     coverage_issues, ordered_checks = _validate_check_coverage(
         loaded,
         planned=planned,
         expected_by_id=expected_by_id,
+        mutant_properties=mutant_properties,
     )
     issues.extend(coverage_issues)
 
@@ -979,6 +1357,6 @@ def join_verify_receipts(
         checks=ordered_checks,
         issues=tuple(issues),
         expected_check_count=len(planned),
-        config_hash=expected_config_hash,
-        pin_set_hash=expected_pin_set_hash,
+        config_hash=expected.config_hash,
+        pin_set_hash=expected.pin_set_hash,
     )

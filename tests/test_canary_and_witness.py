@@ -635,6 +635,7 @@ def test_verify_witness_runs_single_observation_flag_and_checks_reached(tmp_path
     assert as_dict["target"] == "reached_three"
     assert as_dict["outcome"] == "held"
     assert as_dict["raw_status"] == "observed"
+    assert as_dict["witness_reached"] is True
 
 
 def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
