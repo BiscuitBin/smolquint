@@ -1,0 +1,20 @@
+schema_version = 1
+specs = ["specs/counter.qnt"]
+
+[[verify.instances]]
+name = "counter_holds"
+spec = "specs/counter.qnt"
+main = "counter"
+init = "init"
+step = "step"
+max_steps = 5
+invariants = ["bounded_ok"]
+
+[[verify.instances]]
+name = "counter_violated"
+spec = "specs/counter.qnt"
+main = "counter"
+init = "init"
+step = "step"
+max_steps = 5
+invariants = ["too_small"]

@@ -1,12 +1,14 @@
 # Copyright 2026 Steven Cutting
-"""Live end-to-end smoke check running a real pinned Quint binary against a fixture project.
+"""Live end-to-end smoke check running pinned Quint, JRE, and Apalache against fixture projects.
 
-This script downloads the pinned Quint release over HTTPS, verifies its SHA-256
-digest into a per-user cache, confirms warm cache reuse with outbound network
-blocked (with a negative control on an empty cache), and exercises
-`smolquint init` and `smolquint check` (passing and failing specs). Because it
-requires network access, it runs only via `just live` and the non-required
-`.github/workflows/live.yml` job — never in `just check`.
+This script downloads the pinned Quint binary, Eclipse Temurin 21 JRE, and
+Apalache archives over HTTPS, verifies their SHA-256 digests into a per-user
+cache, confirms warm cache reuse with outbound network blocked (with negative
+controls on empty caches), and exercises `smolquint init`, `smolquint check`
+(passing and failing specs), and `smolquint verify` (holding, violated, and
+tool-error instances). Because it requires network access, it runs only via
+`just live` and the non-required `.github/workflows/live.yml` job — never in
+`just check`.
 """
 
 import argparse
@@ -20,8 +22,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_DIR = REPO_ROOT / "fixtures" / "basic"
+VERIFY_FIXTURE_DIR = REPO_ROOT / "fixtures" / "verify"
 PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 POISON_PROXY = "http://127.0.0.1:1"
+VERIFY_EXIT_OK = 0
+VERIFY_EXIT_VIOLATION = 1
+VERIFY_EXIT_TOOL_ERROR = 3
 
 
 class _LiveSmokeError(Exception):
@@ -80,6 +86,27 @@ def _offline_env(cache_dir: Path) -> dict[str, str]:
     for var in proxy_vars:
         env[var] = POISON_PROXY
     return env
+
+
+def _assert_no_leftover_server(cache_dir: Path) -> None:
+    """Confirm no background Java/Apalache process referencing `cache_dir` remains alive."""
+    pgrep = shutil.which("pgrep")
+    if pgrep is None:
+        return
+    probe = subprocess.run(
+        [pgrep, "-u", str(os.getuid()), "-f", str(cache_dir.resolve())],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    pids = [
+        int(line)
+        for line in probe.stdout.splitlines()
+        if line.strip().isdigit() and int(line) != os.getpid()
+    ]
+    if pids:
+        msg = f"leftover processes referencing {cache_dir}: {pids}"
+        raise _LiveSmokeError(msg)
 
 
 def _check_init_and_cold_then_warm_cache(
@@ -202,9 +229,144 @@ def _check_fixture_project_pass_and_fail(
     sys.stdout.write("live: failing spec reported accurately against specs/type_err.qnt\n")
 
 
+def _assert_verify_mixed_output(proc: subprocess.CompletedProcess[str], label: str) -> None:
+    """Assert `fixtures/verify` reported one held, one violated, and zero tool errors (exit 1)."""
+    if proc.returncode != VERIFY_EXIT_VIOLATION:
+        msg = (
+            f"{label}: expected exit {VERIFY_EXIT_VIOLATION}, got {proc.returncode}:\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    if "HELD instance:counter_holds" not in proc.stdout:
+        msg = f"{label}: missing HELD instance:counter_holds in stdout: {proc.stdout!r}"
+        raise _LiveSmokeError(msg)
+    if "VIOLATED instance:counter_violated" not in proc.stderr:
+        msg = f"{label}: missing VIOLATED instance:counter_violated in stderr: {proc.stderr!r}"
+        raise _LiveSmokeError(msg)
+    if "found a counterexample" not in proc.stderr:
+        msg = f"{label}: missing counterexample detail in stderr: {proc.stderr!r}"
+        raise _LiveSmokeError(msg)
+    if "1 held, 1 violated, 0 tool error(s)" not in proc.stderr:
+        msg = f"{label}: unexpected verify summary in stderr: {proc.stderr!r}"
+        raise _LiveSmokeError(msg)
+
+
+def _check_verify_fixture(
+    smolquint_bin: str,
+    work_root: Path,
+    cache_dir: Path,
+) -> None:
+    """Exercise cold/warm `smolquint verify` on fixtures/verify (held, violated, tool error)."""
+    verify_copy = work_root / "fixture-verify"
+    shutil.copytree(VERIFY_FIXTURE_DIR, verify_copy)
+    before_files = sorted(p.relative_to(verify_copy) for p in verify_copy.rglob("*"))
+
+    # Cold verify downloads pinned Temurin 21 JRE and Apalache into cache_dir.
+    cold_verify = _run_smolquint(
+        smolquint_bin,
+        ["verify"],
+        cwd=verify_copy,
+        env=_base_env(cache_dir),
+    )
+    _assert_verify_mixed_output(cold_verify, "cold verify")
+
+    after_files = sorted(p.relative_to(verify_copy) for p in verify_copy.rglob("*"))
+    if after_files != before_files:
+        msg = f"smolquint verify wrote into project directory: {after_files}"
+        raise _LiveSmokeError(msg)
+
+    jre_bins = [p for p in (cache_dir / "tools" / "jre").rglob("java") if p.is_file()]
+    apalache_bins = [
+        p for p in (cache_dir / "tools" / "apalache").rglob("apalache-mc") if p.is_file()
+    ]
+    if len(jre_bins) != 1 or len(apalache_bins) != 1:
+        msg = (
+            f"expected cached JRE and Apalache under {cache_dir}, got {jre_bins}, {apalache_bins}"
+        )
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write(
+        "live: cold verify cached JRE and Apalache and reported "
+        "counter_holds=HELD, counter_violated=VIOLATED (exit 1)\n"
+    )
+
+    # Offline negative control on an empty cache must fail with exit 3 (tool error).
+    empty_verify_cache = work_root / "empty-verify-offline-cache"
+    empty_verify_cache.mkdir()
+    miss_verify = _run_smolquint(
+        smolquint_bin,
+        ["verify"],
+        cwd=verify_copy,
+        env=_offline_env(empty_verify_cache),
+    )
+    if miss_verify.returncode != VERIFY_EXIT_TOOL_ERROR:
+        msg = (
+            f"offline verify negative control expected exit {VERIFY_EXIT_TOOL_ERROR}, "
+            f"got {miss_verify.returncode}: {miss_verify.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    sys.stdout.write("live: offline verify negative control failed with exit 3 on empty cache\n")
+
+    # Warm offline verify reuses cached Quint, JRE, and Apalache on holding + violated fixture.
+    offline_env = _offline_env(cache_dir)
+    warm_verify = _run_smolquint(smolquint_bin, ["verify"], cwd=verify_copy, env=offline_env)
+    _assert_verify_mixed_output(warm_verify, "warm offline verify")
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write("live: warm offline verify reused Quint/JRE/Apalache cache cleanly\n")
+
+    # Holding-only project must exit 0.
+    ok_only = work_root / "fixture-verify-ok"
+    shutil.copytree(VERIFY_FIXTURE_DIR, ok_only)
+    (ok_only / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_holds"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n',
+        encoding="utf-8",
+    )
+    ok_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=ok_only, env=offline_env)
+    if ok_proc.returncode != VERIFY_EXIT_OK or "HELD instance:counter_holds" not in ok_proc.stdout:
+        msg = (
+            f"holding-only verify expected exit 0, got {ok_proc.returncode}:\n"
+            f"stdout:\n{ok_proc.stdout}\nstderr:\n{ok_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    sys.stdout.write("live: holding-only verify exited 0\n")
+
+    # Spec/argument tool error must exit 3 (distinct from exit 1 violation).
+    err_copy = work_root / "fixture-verify-err"
+    shutil.copytree(VERIFY_FIXTURE_DIR, err_copy)
+    (err_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_missing_inv"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["no_such_invariant"]\n',
+        encoding="utf-8",
+    )
+    err_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=err_copy, env=offline_env)
+    if (
+        err_proc.returncode != VERIFY_EXIT_TOOL_ERROR
+        or "TOOL_ERROR instance:counter_missing_inv" not in err_proc.stderr
+    ):
+        msg = (
+            f"tool-error verify expected exit {VERIFY_EXIT_TOOL_ERROR}, "
+            f"got {err_proc.returncode}:\n"
+            f"stdout:\n{err_proc.stdout}\nstderr:\n{err_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write("live: tool-error verify exited 3 distinctly from violation exit 1\n")
+
+
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run live Quint download and typecheck verification on a fixture project.",
+        description="Run live Quint, JRE, and Apalache checks on fixture projects.",
     )
     parser.add_argument(
         "--cache-dir",
@@ -234,11 +396,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cold_cache = Path(cold_cache_raw)
                 _check_init_and_cold_then_warm_cache(smolquint_bin, work_root, cold_cache)
                 _check_fixture_project_pass_and_fail(smolquint_bin, work_root, cold_cache)
+                _check_verify_fixture(smolquint_bin, work_root, cold_cache)
     except _LiveSmokeError as exc:
         sys.stderr.write(f"live_smoke: {exc}\n")
         return 1
 
-    sys.stdout.write("live: all real-Quint checks passed\n")
+    sys.stdout.write("live: all real-Quint and Apalache checks passed\n")
     return 0
 
 
