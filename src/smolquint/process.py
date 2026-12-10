@@ -4,6 +4,7 @@
 import contextlib
 import os
 import signal
+import socket
 import subprocess
 import time
 from collections.abc import Mapping
@@ -44,6 +45,24 @@ class ProcessRunner(Protocol):
 
     def run(self, request: ProcessRequest) -> ProcessResult:
         """Execute `request` and return its captured exit code and output."""
+
+
+class PortAllocator(Protocol):
+    """Seam for allocating an ephemeral loopback TCP port for an Apalache server."""
+
+    def allocate(self) -> int:
+        """Return a currently unbound TCP port on 127.0.0.1."""
+
+
+class LoopbackPortAllocator:
+    """Production port allocator using an OS-assigned TCP bind on 127.0.0.1."""
+
+    def allocate(self) -> int:
+        """Bind an ephemeral TCP socket on 127.0.0.1 and return its assigned port."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port: int = sock.getsockname()[1]
+            return port
 
 
 def _signal_process_group(pgid: int, sig: int) -> None:

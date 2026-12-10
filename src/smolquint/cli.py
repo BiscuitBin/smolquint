@@ -10,7 +10,14 @@ import smolquint
 from smolquint.config import CONFIG_FILENAME, STARTER_SPEC_RELPATH, init_project
 from smolquint.errors import SmolquintError
 from smolquint.quint import TypecheckSpecResult
-from smolquint.workflows import Runtime, default_runtime, run_check
+from smolquint.verify import (
+    VERIFY_EXIT_OK,
+    VERIFY_EXIT_TOOL_ERROR,
+    VerifyCheckResult,
+    VerifyInterruptedError,
+    VerifyOutcome,
+)
+from smolquint.workflows import Runtime, default_runtime, run_check, run_verify
 
 app = typer.Typer(name="smolquint", no_args_is_help=True, add_completion=False)
 
@@ -32,6 +39,20 @@ def _format_failure_details(result: TypecheckSpecResult) -> str:
     parts: list[str] = []
     if result.error:
         parts.append(result.error)
+    if result.stderr.strip():
+        parts.append(result.stderr.strip())
+    if result.stdout.strip():
+        parts.append(result.stdout.strip())
+    return "\n".join(parts)
+
+
+def _format_verify_details(result: VerifyCheckResult) -> str:
+    """Collect diagnostic text for a violated or tool-errored verify check result."""
+    parts: list[str] = []
+    if result.detail:
+        parts.append(result.detail)
+    if result.invariants and result.outcome is VerifyOutcome.VIOLATED:
+        parts.append(f"invariants: {', '.join(result.invariants)}")
     if result.stderr.strip():
         parts.append(result.stderr.strip())
     if result.stdout.strip():
@@ -106,3 +127,42 @@ def check_command() -> None:
 
     typer.echo(summary, err=True)
     raise typer.Exit(code=1)
+
+
+@app.command("verify")
+def verify_command() -> None:
+    """Verify each configured instance in `smolquint.toml` with Apalache."""
+    try:
+        runtime = _build_runtime()
+        report = run_verify(Path.cwd(), runtime)
+    except SmolquintError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    except (KeyboardInterrupt, VerifyInterruptedError) as exc:
+        typer.echo("Error: Verification interrupted.", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+
+    for item in report.checks:
+        label = f"{item.check_id} ({item.spec.as_posix()} :: {item.main})"
+        if item.outcome is VerifyOutcome.HELD:
+            typer.echo(f"HELD {label}")
+        else:
+            prefix = "VIOLATED" if item.outcome is VerifyOutcome.VIOLATED else "TOOL_ERROR"
+            typer.echo(f"{prefix} {label}", err=True)
+            details = _format_verify_details(item)
+            if details:
+                for line in details.splitlines():
+                    typer.echo(f"  {line}", err=True)
+
+    summary = (
+        f"Verified {len(report.checks)} check(s): "
+        f"{report.held_count} held, {report.violated_count} violated, "
+        f"{report.tool_error_count} tool error(s)."
+    )
+    exit_code = report.exit_code
+    if exit_code == VERIFY_EXIT_OK:
+        typer.echo(summary)
+        return
+
+    typer.echo(summary, err=True)
+    raise typer.Exit(code=exit_code)

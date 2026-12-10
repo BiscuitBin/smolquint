@@ -8,8 +8,10 @@ import pytest
 
 from smolquint.config import (
     CONFIG_FILENAME,
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
     SCHEMA_VERSION,
     STARTER_SPEC_RELPATH,
+    VerifyInstanceConfig,
     init_project,
     load_config,
 )
@@ -232,6 +234,150 @@ def test_load_config_rejects_invalid_configs(
 ) -> None:
     """Malformed TOML, bad schema versions, unknown keys, and bad spec lists are rejected."""
     (tmp_path / CONFIG_FILENAME).write_text(toml_text, encoding="utf-8")
+
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path)
+
+
+def test_load_config_without_verify_defaults_to_empty_verify_config(tmp_path: Path) -> None:
+    """Omitting `[verify]` produces an empty VerifyConfig with the default timeout."""
+    (tmp_path / CONFIG_FILENAME).write_text(
+        'schema_version = 1\nspecs = ["specs/counter.qnt"]\n',
+        encoding="utf-8",
+    )
+
+    cfg = load_config(tmp_path)
+
+    assert cfg.verify.instances == ()
+    assert cfg.verify.timeout_seconds == DEFAULT_VERIFY_TIMEOUT_SECONDS
+
+    (tmp_path / CONFIG_FILENAME).write_text(
+        'schema_version = 1\nspecs = ["specs/counter.qnt"]\n[verify]\ntimeout_seconds = 90\n',
+        encoding="utf-8",
+    )
+    cfg_timeout_only = load_config(tmp_path)
+    expected_timeout = 90.0
+    assert cfg_timeout_only.verify.instances == ()
+    assert cfg_timeout_only.verify.timeout_seconds == expected_timeout
+
+
+def test_load_config_parses_explicit_verify_instances_and_timeouts(tmp_path: Path) -> None:
+    """Explicit `[[verify.instances]]` entries preserve order, fields, and timeout overrides."""
+    (tmp_path / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "\n"
+        "[verify]\n"
+        "timeout_seconds = 180\n"
+        "\n"
+        "[[verify.instances]]\n"
+        'name = "counter_safe"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\n'
+        'init = "init"\n'
+        'step = "step"\n'
+        "max_steps = 5\n"
+        'invariants = ["non_negative", "bounded"]\n'
+        "\n"
+        "[[verify.instances]]\n"
+        'name = "counter.init-only"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\n'
+        'init = "M::init"\n'
+        'step = "M::step"\n'
+        "max_steps = 0\n"
+        'invariants = ["non_negative"]\n'
+        "timeout_seconds = 45.5\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(tmp_path)
+    expected_default_timeout = 180.0
+    expected_override_timeout = 45.5
+    assert cfg.verify.timeout_seconds == expected_default_timeout
+    assert cfg.verify.instances == (
+        VerifyInstanceConfig(
+            name="counter_safe",
+            spec=Path("specs/counter.qnt"),
+            main="counter",
+            init="init",
+            step="step",
+            max_steps=5,
+            invariants=("non_negative", "bounded"),
+            timeout_seconds=expected_default_timeout,
+        ),
+        VerifyInstanceConfig(
+            name="counter.init-only",
+            spec=Path("specs/counter.qnt"),
+            main="counter",
+            init="M::init",
+            step="M::step",
+            max_steps=0,
+            invariants=("non_negative",),
+            timeout_seconds=expected_override_timeout,
+        ),
+    )
+
+
+def _instance_toml(**overrides: str | None) -> str:
+    """Build one `[[verify.instances]]` TOML table with optional overrides or omitted keys."""
+    fields: dict[str, str] = {
+        "name": '"a"',
+        "spec": '"specs/counter.qnt"',
+        "main": '"m"',
+        "init": '"i"',
+        "step": '"s"',
+        "max_steps": "1",
+        "invariants": '["ok"]',
+    }
+    for key, val in overrides.items():
+        if val is None:
+            fields.pop(key, None)
+        else:
+            fields[key] = val
+    lines = ["[[verify.instances]]", *(f"{k} = {v}" for k, v in fields.items())]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("verify_toml", "match"),
+    [
+        ('verify = "bad"\n', r"`verify`.*table"),
+        ("[verify]\nunknown = 1\n", "Unknown key"),
+        ("[verify]\ntimeout_seconds = 0\n", "timeout_seconds"),
+        ("[verify]\ntimeout_seconds = -5\n", "timeout_seconds"),
+        ("[verify]\ntimeout_seconds = true\n", "timeout_seconds"),
+        ("[verify]\ntimeout_seconds = inf\n", "timeout_seconds"),
+        ("[verify]\ntimeout_seconds = nan\n", "timeout_seconds"),
+        ("[verify]\ninstances = []\n", "empty"),
+        ('[verify]\ninstances = "bad"\n', "list"),
+        ('[verify]\ninstances = ["not-a-table"]\n', "table"),
+        (_instance_toml(extra="1"), "Unknown key"),
+        (_instance_toml(name=None), "name"),
+        (_instance_toml(name='"bad:name"'), "name"),
+        (_instance_toml(name='"dup"') + _instance_toml(name='"dup"'), "Duplicate verify instance"),
+        (_instance_toml(spec='"../escape.qnt"'), "project directory"),
+        (_instance_toml(main='"--flag"'), "main"),
+        (_instance_toml(init=None), "init"),
+        (_instance_toml(step=None), "step"),
+        (_instance_toml(max_steps="-1"), "max_steps"),
+        (_instance_toml(max_steps="true"), "max_steps"),
+        (_instance_toml(invariants="[]"), "invariants"),
+        (_instance_toml(invariants='["ok", "ok"]'), "Duplicate invariant"),
+        (_instance_toml(invariants='["a,b"]'), "invariants"),
+        (_instance_toml(timeout_seconds='"fast"'), "timeout_seconds"),
+    ],
+)
+def test_load_config_rejects_invalid_verify_configs(
+    tmp_path: Path,
+    verify_toml: str,
+    match: str,
+) -> None:
+    """Invalid `[verify]` tables and instance declarations raise ConfigError."""
+    (tmp_path / CONFIG_FILENAME).write_text(
+        f'schema_version = 1\nspecs = ["specs/counter.qnt"]\n\n{verify_toml}',
+        encoding="utf-8",
+    )
 
     with pytest.raises(ConfigError, match=match):
         load_config(tmp_path)

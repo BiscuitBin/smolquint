@@ -4,6 +4,7 @@
 import io
 import os
 import signal
+import socket
 import sys
 import urllib.error
 import urllib.request
@@ -15,8 +16,13 @@ import pytest
 
 from smolquint.download import HttpsOnlyRedirectHandler, UrllibDownloader
 from smolquint.errors import DownloadError, ToolExecutionError
-from smolquint.fakes import FakeDownloader, FakeProcessRunner
-from smolquint.process import ProcessRequest, ProcessResult, SubprocessRunner
+from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner
+from smolquint.process import (
+    LoopbackPortAllocator,
+    ProcessRequest,
+    ProcessResult,
+    SubprocessRunner,
+)
 
 EXPECTED_NONZERO_RC = 7
 REDIRECT_CODE = 302
@@ -376,3 +382,38 @@ def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) ->
     res = default_runner.run(ProcessRequest(argv=("quint", "--version")))
     assert res == ProcessResult(returncode=0, stdout="", stderr="")
     assert len(default_runner.calls) == 1
+
+
+def test_loopback_port_allocator_returns_bindable_ports() -> None:
+    """LoopbackPortAllocator yields ephemeral ports on 127.0.0.1 that are free to bind."""
+    allocator = LoopbackPortAllocator()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        occupied_port = occupied.getsockname()[1]
+
+        port = allocator.allocate()
+        max_tcp_port = 65_535
+        assert 1 <= port <= max_tcp_port
+        assert port != occupied_port
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", port))
+
+
+def test_fake_port_allocator_returns_scripted_and_sequential_ports() -> None:
+    """FakePortAllocator returns scripted ports first and then increments sequentially."""
+    expected_scripted = (45_001, 45_002)
+    expected_next = 49_000
+    allocator = FakePortAllocator(expected_scripted, start=expected_next)
+
+    assert allocator.allocate() == expected_scripted[0]
+    assert allocator.allocate() == expected_scripted[1]
+    assert allocator.allocate() == expected_next
+    assert allocator.allocate() == expected_next + 1
+    assert allocator.allocated == [
+        expected_scripted[0],
+        expected_scripted[1],
+        expected_next,
+        expected_next + 1,
+    ]

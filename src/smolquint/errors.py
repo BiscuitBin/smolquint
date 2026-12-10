@@ -58,5 +58,9 @@ class ChecksumMismatchError(SmolquintError):
         )
 
 
+class ArchiveError(SmolquintError):
+    """Raised when a downloaded tool archive fails safe-extraction or layout validation."""
+
+
 class ToolExecutionError(SmolquintError):
     """Raised when a managed external tool process cannot be started."""

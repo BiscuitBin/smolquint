@@ -12,10 +12,15 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_QUINT_VERSION = "0.35.0"
 EXPECTED_LINUX_SHA256 = "97168714b661bda7383383f1104e1482d2fc5bda245ac8f49d292c17464c0b39"
 EXPECTED_DARWIN_SHA256 = "1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa"
+EXPECTED_JRE_VERSION = "jdk-21.0.13.1+2"
+EXPECTED_LINUX_JRE_SHA256 = "18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0"
+EXPECTED_DARWIN_JRE_SHA256 = "848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260"
+EXPECTED_APALACHE_VERSION = "0.62.4"
+EXPECTED_APALACHE_SHA256 = "8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2"
 
 
 def test_shipped_pins_cover_linux_x86_64_and_darwin_arm64() -> None:
-    """The shipped pin set pins Quint version, HTTPS URL, and SHA-256 for both platforms."""
+    """The shipped pin set pins Quint, Temurin 21 JRE, and Apalache with SHA-256 digests."""
     assert SHIPPED_PINS.quint_version == EXPECTED_QUINT_VERSION
     assert set(SHIPPED_PINS.quint) == {Platform.LINUX_X86_64, Platform.DARWIN_ARM64}
 
@@ -39,11 +44,54 @@ def test_shipped_pins_cover_linux_x86_64_and_darwin_arm64() -> None:
     )
     assert darwin_pin.url.endswith("/quint-macos-arm64")
 
+    assert SHIPPED_PINS.jre_version == EXPECTED_JRE_VERSION
+    assert set(SHIPPED_PINS.jre) == {Platform.LINUX_X86_64, Platform.DARWIN_ARM64}
+
+    linux_jre = SHIPPED_PINS.jre_for(Platform.LINUX_X86_64)
+    assert linux_jre.name == "jre"
+    assert linux_jre.version == EXPECTED_JRE_VERSION
+    assert linux_jre.platform is Platform.LINUX_X86_64
+    assert linux_jre.sha256 == EXPECTED_LINUX_JRE_SHA256
+    assert SHA256_RE.fullmatch(linux_jre.sha256)
+    assert linux_jre.url.startswith(
+        "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/"
+    )
+    assert linux_jre.url.endswith("/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz")
+    assert linux_jre.entrypoint == "jdk-21.0.13.1+2-jre/bin/java"
+
+    darwin_jre = SHIPPED_PINS.jre_for(Platform.DARWIN_ARM64)
+    assert darwin_jre.name == "jre"
+    assert darwin_jre.version == EXPECTED_JRE_VERSION
+    assert darwin_jre.platform is Platform.DARWIN_ARM64
+    assert darwin_jre.sha256 == EXPECTED_DARWIN_JRE_SHA256
+    assert SHA256_RE.fullmatch(darwin_jre.sha256)
+    assert darwin_jre.url.startswith(
+        "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/"
+    )
+    assert darwin_jre.url.endswith("/OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz")
+    assert darwin_jre.entrypoint == "jdk-21.0.13.1+2-jre/Contents/Home/bin/java"
+
+    assert SHIPPED_PINS.apalache_version == EXPECTED_APALACHE_VERSION
+    apalache = SHIPPED_PINS.apalache
+    assert apalache.name == "apalache"
+    assert apalache.version == EXPECTED_APALACHE_VERSION
+    assert apalache.platform is None
+    assert apalache.sha256 == EXPECTED_APALACHE_SHA256
+    assert SHA256_RE.fullmatch(apalache.sha256)
+    assert apalache.url == (
+        "https://github.com/apalache-mc/apalache/releases/download/v0.62.4/apalache.tgz"
+    )
+    assert apalache.entrypoint == "apalache/bin/apalache-mc"
+
 
 def test_shipped_pins_mapping_is_immutable() -> None:
-    """The shipped pin table cannot be mutated at runtime."""
+    """The shipped pin tables cannot be mutated at runtime."""
     with pytest.raises(TypeError):
         SHIPPED_PINS.quint[Platform.LINUX_X86_64] = SHIPPED_PINS.quint_for(  # type: ignore[index]
+            Platform.DARWIN_ARM64
+        )
+    with pytest.raises(TypeError):
+        SHIPPED_PINS.jre[Platform.LINUX_X86_64] = SHIPPED_PINS.jre_for(  # type: ignore[index]
             Platform.DARWIN_ARM64
         )
 

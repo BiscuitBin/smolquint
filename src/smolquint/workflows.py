@@ -1,27 +1,39 @@
 # Copyright 2026 Steven Cutting
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from smolquint.cache import ToolCache, resolve_cache_dir
 from smolquint.config import load_config
 from smolquint.download import Downloader, UrllibDownloader
-from smolquint.errors import MissingSpecsError
+from smolquint.errors import ArchiveError, ConfigError, MissingSpecsError
 from smolquint.pins import SHIPPED_PINS, PinSet, Platform, detect_platform
-from smolquint.process import ProcessRunner, SubprocessRunner
+from smolquint.process import (
+    LoopbackPortAllocator,
+    PortAllocator,
+    ProcessRunner,
+    SubprocessRunner,
+)
 from smolquint.quint import TypecheckSpecResult, typecheck_spec
+from smolquint.verify import (
+    VerifyReport,
+    VerifyToolchain,
+    handle_sigterm_as_interrupt,
+    verify_instance,
+)
 
 
 @dataclass(frozen=True)
 class Runtime:
-    """Injected platform, cache, pin set, and process/download seams."""
+    """Injected platform, cache, pin set, port allocator, and process/download seams."""
 
     platform: Platform
     cache_dir: Path
     downloader: Downloader
     process_runner: ProcessRunner
     pins: PinSet = SHIPPED_PINS
+    port_allocator: PortAllocator = field(default_factory=LoopbackPortAllocator)
 
 
 def default_runtime() -> Runtime:
@@ -32,6 +44,7 @@ def default_runtime() -> Runtime:
         downloader=UrllibDownloader(),
         process_runner=SubprocessRunner(),
         pins=SHIPPED_PINS,
+        port_allocator=LoopbackPortAllocator(),
     )
 
 
@@ -83,3 +96,61 @@ def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
         for spec in config.specs
     )
     return CheckReport(specs=results)
+
+
+def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
+    """Validate verify config, cache Quint/JRE/Apalache, and verify every configured instance."""
+    config = load_config(project_dir)
+    if not config.verify.instances:
+        msg = (
+            f"No verify instances configured in {config.config_path}: "
+            "add one or more `[[verify.instances]]` tables."
+        )
+        raise ConfigError(msg)
+
+    missing: list[Path] = []
+    seen_missing: set[Path] = set()
+    for inst in config.verify.instances:
+        if not (config.root / inst.spec).is_file() and inst.spec not in seen_missing:
+            seen_missing.add(inst.spec)
+            missing.append(inst.spec)
+    if missing:
+        raise MissingSpecsError(tuple(missing))
+
+    cache = ToolCache(
+        cache_dir=runtime.cache_dir,
+        downloader=runtime.downloader,
+        project_root=config.root,
+    )
+    quint_pin = runtime.pins.quint_for(runtime.platform)
+    jre_pin = runtime.pins.jre_for(runtime.platform)
+    apalache_pin = runtime.pins.apalache
+
+    quint_binary = cache.ensure_binary(quint_pin)
+    jre_tree = cache.ensure_archive(jre_pin)
+    apalache_tree = cache.ensure_archive(apalache_pin)
+
+    if jre_pin.entrypoint is None:
+        msg = f"Pinned JRE artifact {jre_pin.version!r} is missing its entrypoint path."
+        raise ArchiveError(msg)
+    java_bin_dir = (jre_tree / jre_pin.entrypoint).parent
+
+    toolchain = VerifyToolchain(
+        quint_binary=quint_binary,
+        java_bin_dir=java_bin_dir,
+        apalache_tree=apalache_tree,
+        apalache_version=runtime.pins.apalache_version,
+    )
+
+    with handle_sigterm_as_interrupt():
+        results = tuple(
+            verify_instance(
+                toolchain=toolchain,
+                project_root=config.root,
+                instance=inst,
+                runner=runtime.process_runner,
+                port_allocator=runtime.port_allocator,
+            )
+            for inst in config.verify.instances
+        )
+    return VerifyReport(checks=results)

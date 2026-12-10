@@ -1,7 +1,7 @@
 # Copyright 2026 Steven Cutting
-"""In-memory fakes for Downloader and ProcessRunner seams used by offline tests (decision 0015)."""
+"""In-memory fakes for Downloader, ProcessRunner, and PortAllocator seams (decision 0015)."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,3 +59,28 @@ class FakeProcessRunner:
         if self._handler is None:
             return ProcessResult(returncode=0, stdout="", stderr="")
         return self._handler(request)
+
+
+class FakePortAllocator:
+    """Deterministic PortAllocator fake returning scripted or sequential port numbers."""
+
+    def __init__(
+        self,
+        ports: Sequence[int] | None = None,
+        *,
+        start: int = 41_000,
+    ) -> None:
+        """Configure optional scripted ports and the sequential fallback starting port."""
+        self._queue: list[int] = [] if ports is None else list(ports)
+        self._next = start
+        self.allocated: list[int] = []
+
+    def allocate(self) -> int:
+        """Return the next scripted port, or increment sequentially once scripted ports drain."""
+        if self._queue:
+            port = self._queue.pop(0)
+        else:
+            port = self._next
+            self._next += 1
+        self.allocated.append(port)
+        return port

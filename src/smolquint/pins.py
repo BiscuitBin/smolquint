@@ -50,6 +50,49 @@ class ArtifactPin:
     url: str
     sha256: str
     filename: str
+    entrypoint: str | None = None
+
+
+QUINT_VERSION = "0.35.0"
+JRE_VERSION = "jdk-21.0.13.1+2"
+APALACHE_VERSION = "0.62.4"
+
+_SHIPPED_JRE_PINS: dict[Platform, ArtifactPin] = {
+    Platform.LINUX_X86_64: ArtifactPin(
+        name="jre",
+        version=JRE_VERSION,
+        platform=Platform.LINUX_X86_64,
+        url=(
+            "https://github.com/adoptium/temurin21-binaries/releases/download/"
+            "jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz"
+        ),
+        sha256="18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0",
+        filename="OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+        entrypoint="jdk-21.0.13.1+2-jre/bin/java",
+    ),
+    Platform.DARWIN_ARM64: ArtifactPin(
+        name="jre",
+        version=JRE_VERSION,
+        platform=Platform.DARWIN_ARM64,
+        url=(
+            "https://github.com/adoptium/temurin21-binaries/releases/download/"
+            "jdk-21.0.13.1%2B2/OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz"
+        ),
+        sha256="848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260",
+        filename="OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz",
+        entrypoint="jdk-21.0.13.1+2-jre/Contents/Home/bin/java",
+    ),
+}
+
+_SHIPPED_APALACHE_PIN: ArtifactPin = ArtifactPin(
+    name="apalache",
+    version=APALACHE_VERSION,
+    platform=None,
+    url=f"https://github.com/apalache-mc/apalache/releases/download/v{APALACHE_VERSION}/apalache.tgz",
+    sha256="8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2",
+    filename="apalache.tgz",
+    entrypoint="apalache/bin/apalache-mc",
+)
 
 
 @dataclass(frozen=True)
@@ -58,21 +101,44 @@ class PinSet:
 
     quint_version: str
     quint: Mapping[Platform, ArtifactPin]
+    jre: Mapping[Platform, ArtifactPin]
+    apalache: ArtifactPin
 
     @classmethod
-    def create(cls, *, quint_version: str, quint: Mapping[Platform, ArtifactPin]) -> "PinSet":
-        """Construct an immutable PinSet wrapping its platform table in MappingProxyType."""
+    def create(
+        cls,
+        *,
+        quint_version: str,
+        quint: Mapping[Platform, ArtifactPin],
+        jre: Mapping[Platform, ArtifactPin] | None = None,
+        apalache: ArtifactPin | None = None,
+    ) -> "PinSet":
+        """Construct an immutable PinSet wrapping platform tables in MappingProxyType."""
         return cls(
             quint_version=quint_version,
             quint=MappingProxyType(dict(quint)),
+            jre=MappingProxyType(dict(_SHIPPED_JRE_PINS if jre is None else jre)),
+            apalache=_SHIPPED_APALACHE_PIN if apalache is None else apalache,
         )
+
+    @property
+    def jre_version(self) -> str:
+        """Return the pinned JRE version from this pin set."""
+        return next(iter(self.jre.values())).version
+
+    @property
+    def apalache_version(self) -> str:
+        """Return the pinned Apalache version from this pin set."""
+        return self.apalache.version
 
     def quint_for(self, target_platform: Platform) -> ArtifactPin:
         """Return the pinned Quint binary descriptor for `target_platform`."""
         return self.quint[target_platform]
 
+    def jre_for(self, target_platform: Platform) -> ArtifactPin:
+        """Return the pinned Temurin JRE archive descriptor for `target_platform`."""
+        return self.jre[target_platform]
 
-QUINT_VERSION = "0.35.0"
 
 SHIPPED_PINS: PinSet = PinSet.create(
     quint_version=QUINT_VERSION,
@@ -100,4 +166,6 @@ SHIPPED_PINS: PinSet = PinSet.create(
             filename="quint-macos-arm64",
         ),
     },
+    jre=_SHIPPED_JRE_PINS,
+    apalache=_SHIPPED_APALACHE_PIN,
 )
