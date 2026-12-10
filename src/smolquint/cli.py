@@ -1,6 +1,8 @@
 # Copyright 2026 Steven Cutting
 """Command-line interface for smolquint."""
 
+import contextlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
@@ -16,8 +18,15 @@ from smolquint.doctor import (
     run_doctor,
 )
 from smolquint.errors import SmolquintError
+from smolquint.pins import SHIPPED_PINS, PinSet
 from smolquint.process import CancellationError, cancellation_scope
 from smolquint.quint import SpecTestResult, TypecheckSpecResult
+from smolquint.split import (
+    VerifyJoinReport,
+    VerifyPart,
+    parse_verify_part,
+    prepare_receipt_output_path,
+)
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -26,9 +35,23 @@ from smolquint.verify import (
     VerifyOutcome,
     VerifyReport,
 )
-from smolquint.workflows import Runtime, default_runtime, run_check, run_quint, run_verify
+from smolquint.workflows import (
+    Runtime,
+    default_runtime,
+    run_check,
+    run_quint,
+    run_verify,
+    run_verify_join,
+)
 
 app = typer.Typer(name="smolquint", no_args_is_help=True, add_completion=False)
+verify_app = typer.Typer(
+    name="verify",
+    help="Verify configured instances with Apalache, optionally split across CI jobs.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(verify_app, name="verify")
 
 
 class _PassthroughCommand(typer.core.TyperCommand):
@@ -48,6 +71,11 @@ def _build_runtime() -> Runtime:
 def _build_doctor_runtime() -> DoctorRuntime:
     """Construct the runtime seams for a `smolquint doctor` invocation."""
     return default_doctor_runtime()
+
+
+def _build_pin_set() -> PinSet:
+    """Return the active PinSet for offline `smolquint verify join` validation."""
+    return SHIPPED_PINS
 
 
 def _print_version(*, requested: bool) -> None:
@@ -87,9 +115,9 @@ def _format_verify_details(result: VerifyCheckResult) -> str:
     return "\n".join(parts)
 
 
-def _emit_verify_report(report: VerifyReport) -> None:
-    """Print per-check verify results and summary, raising `typer.Exit` on non-zero exit."""
-    for item in report.checks:
+def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
+    """Print per-check verify results to stdout (held) or stderr (violated/tool error)."""
+    for item in checks:
         label = f"{item.check_id} ({item.spec.as_posix()} :: {item.main})"
         if item.outcome is VerifyOutcome.HELD:
             typer.echo(f"HELD {label}")
@@ -101,10 +129,50 @@ def _emit_verify_report(report: VerifyReport) -> None:
                 for line in details.splitlines():
                     typer.echo(f"  {line}", err=True)
 
+
+def _emit_verify_report(
+    report: VerifyReport,
+    *,
+    part: VerifyPart | None = None,
+    receipt_path: Path | None = None,
+) -> None:
+    """Print per-check verify results and summary, raising `typer.Exit` on non-zero exit."""
+    _emit_verify_checks(report.checks)
+    if receipt_path is not None:
+        typer.echo(f"Wrote receipt {receipt_path}")
+
+    if part is None:
+        summary = (
+            f"Verified {len(report.checks)} check(s): "
+            f"{report.held_count} held, {report.violated_count} violated, "
+            f"{report.tool_error_count} tool error(s)."
+        )
+    else:
+        summary = (
+            f"Verified part {part.label} ({len(report.checks)} check(s)): "
+            f"{report.held_count} held, {report.violated_count} violated, "
+            f"{report.tool_error_count} tool error(s)."
+        )
+    exit_code = report.exit_code
+    if exit_code == VERIFY_EXIT_OK:
+        typer.echo(summary)
+        return
+
+    typer.echo(summary, err=True)
+    raise typer.Exit(code=exit_code)
+
+
+def _emit_verify_join_report(report: VerifyJoinReport) -> None:
+    """Print joined verify check results, join errors, and summary, exiting with status code."""
+    _emit_verify_checks(report.checks)
+    for issue in report.issues:
+        typer.echo(f"JOIN_ERROR {issue}", err=True)
+
     summary = (
-        f"Verified {len(report.checks)} check(s): "
+        f"Joined {len(report.receipts)} receipt(s), "
+        f"{len(report.checks)}/{report.expected_check_count} check(s): "
         f"{report.held_count} held, {report.violated_count} violated, "
-        f"{report.tool_error_count} tool error(s)."
+        f"{report.tool_error_count} tool error(s), {len(report.issues)} join error(s)."
     )
     exit_code = report.exit_code
     if exit_code == VERIFY_EXIT_OK:
@@ -229,14 +297,86 @@ def check_command() -> None:
     raise typer.Exit(code=1)
 
 
-@app.command("verify")
-def verify_command() -> None:
-    """Verify each configured instance in `smolquint.toml` with Apalache."""
+def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
+    """Remove any smolquint receipt written by an interrupted verify run before exiting 3."""
+    if receipt_path is not None:
+        with contextlib.suppress(SmolquintError, OSError):
+            prepare_receipt_output_path(receipt_path)
+
+
+@verify_app.callback(invoke_without_command=True)
+def verify_command(
+    ctx: typer.Context,
+    *,
+    part: Annotated[
+        str | None,
+        typer.Option(
+            "--part",
+            help="Run only part N/M (1-based, e.g. 1/4) of all verification checks.",
+        ),
+    ] = None,
+    receipt: Annotated[
+        Path | None,
+        typer.Option(
+            "--receipt",
+            help="Write a JSON verification receipt to this path (required with --part).",
+        ),
+    ] = None,
+) -> None:
+    """Verify configured instances, canaries, witnesses, and mutants with Apalache."""
+    if ctx.invoked_subcommand is not None:
+        if part is not None or receipt is not None:
+            msg = "`--part` and `--receipt` cannot be used with `verify` subcommands."
+            raise typer.BadParameter(msg)
+        return
+
+    parsed_part: VerifyPart | None = None
+    if part is not None:
+        try:
+            parsed_part = parse_verify_part(part)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="'--part'") from exc
+        if receipt is None:
+            msg = "`--part` requires `--receipt PATH` to write the verification receipt."
+            raise typer.BadParameter(msg, param_hint="'--receipt'")
+
+    prepared_receipt: Path | None = None
     try:
         with cancellation_scope():
+            cwd = Path.cwd()
+            if receipt is not None:
+                prepare_receipt_output_path(receipt)
+                prepared_receipt = receipt
             runtime = _build_runtime()
-            report = run_verify(Path.cwd(), runtime)
-            _emit_verify_report(report)
+            report = run_verify(cwd, runtime, part=parsed_part, receipt_path=receipt)
+            _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
+    except SmolquintError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    except CancellationError as exc:
+        _cleanup_cancelled_receipt(prepared_receipt)
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    except KeyboardInterrupt as exc:
+        _cleanup_cancelled_receipt(prepared_receipt)
+        typer.echo("Error: Verification interrupted.", err=True)
+        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+
+
+@verify_app.command("join")
+def verify_join_command(
+    receipts: Annotated[
+        list[Path],
+        typer.Argument(
+            help="JSON receipt files produced by `smolquint verify --part N/M --receipt ...`.",
+        ),
+    ],
+) -> None:
+    """Validate and join split-verify receipts offline against the current config and pin set."""
+    try:
+        with cancellation_scope():
+            report = run_verify_join(Path.cwd(), receipts, pins=_build_pin_set())
+            _emit_verify_join_report(report)
     except SmolquintError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
@@ -244,7 +384,7 @@ def verify_command() -> None:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
     except KeyboardInterrupt as exc:
-        typer.echo("Error: Verification interrupted.", err=True)
+        typer.echo("Error: Verification join interrupted.", err=True)
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
 
 

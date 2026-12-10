@@ -187,6 +187,8 @@ class _FakeLiveSmokeRunner:
         self.verify_overrides = verify_overrides or {}
         self.verify_configs: list[list[dict[str, object]]] = []
         self.verify_mutant_names: list[str] = []
+        self.verify_split_parts: list[str] = []
+        self.verify_join_calls: list[int] = []
         self.built_wheel: Path | None = None
 
     @staticmethod
@@ -253,7 +255,7 @@ class _FakeLiveSmokeRunner:
         if subcommand == "quint":
             return self._handle_quint(cmd, subargs[1:])
         if subcommand == "verify":
-            return self._handle_verify(cmd, cwd, env)
+            return self._handle_verify(cmd, subargs[1:], cwd, env)
         if subcommand == "doctor":
             payload = {
                 "tools": [
@@ -336,12 +338,48 @@ class _FakeLiveSmokeRunner:
         msg = f"unexpected quint passthrough args: {quint_args!r}"
         raise AssertionError(msg)
 
+    def _handle_verify_split_or_join(
+        self,
+        cmd: list[str],
+        verify_args: list[str],
+    ) -> subprocess.CompletedProcess[str] | None:
+        if verify_args and verify_args[0] == "join":
+            receipts = verify_args[1:]
+            self.verify_join_calls.append(len(receipts))
+            expected_two_receipts = 2
+            if len(receipts) == expected_two_receipts:
+                return self._completed(
+                    cmd,
+                    stdout=(
+                        "Joined 2 receipt(s), 4/4 check(s): 4 held, 0 violated, "
+                        "0 tool error(s), 0 join error(s).\n"
+                    ),
+                )
+            return self._completed(
+                cmd,
+                returncode=3,
+                stderr="JOIN_ERROR Missing receipt(s) for part(s): 2/2.\n",
+            )
+        if "--part" in verify_args:
+            part_label = verify_args[verify_args.index("--part") + 1]
+            receipt_out = Path(verify_args[verify_args.index("--receipt") + 1])
+            receipt_out.parent.mkdir(parents=True, exist_ok=True)
+            receipt_out.write_text(json.dumps({"part": part_label}), encoding="utf-8")
+            self.verify_split_parts.append(part_label)
+            return self._completed(cmd, stdout=f"Verified part {part_label}\n")
+        return None
+
     def _handle_verify(
         self,
         cmd: list[str],
+        verify_args: list[str],
         cwd: Path,
         env: dict[str, str],
     ) -> subprocess.CompletedProcess[str]:
+        split_result = self._handle_verify_split_or_join(cmd, verify_args)
+        if split_result is not None:
+            return split_result
+
         cache_dir = Path(env["SMOLQUINT_CACHE_DIR"])
         offline = env.get("HTTP_PROXY") == "http://127.0.0.1:1"
         has_apalache = (
@@ -515,6 +553,8 @@ def test_live_smoke_main_runs_vacuous_canary_and_unreachable_witness_cases(
 
     # Ticket 09's mutant smoke cases run through the same driver after the merge.
     assert runner.verify_mutant_names == ["exceed_bound", "surviving_wrong_property"]
+    assert runner.verify_split_parts == ["1/2", "2/2"]
+    assert runner.verify_join_calls == [2, 1]
 
 
 @pytest.mark.parametrize(

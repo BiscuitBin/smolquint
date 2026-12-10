@@ -148,6 +148,14 @@ def defer_cancellation() -> Iterator[None]:
             raise CancellationError(sig_name, check_id=check_id)
 
 
+def is_cancellation_pending() -> bool:
+    """Return True if a deferred cancellation signal is waiting on the main thread."""
+    return (
+        threading.current_thread() is threading.main_thread()
+        and _CANCELLATION.pending_signal is not None
+    )
+
+
 @dataclass(frozen=True)
 class ProcessRequest:
     """Specification of a single child process invocation."""
