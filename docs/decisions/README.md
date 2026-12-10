@@ -49,3 +49,5 @@ Add the new record to the index below.
 | [0013](0013-per-user-tool-cache.md) | Per-user tool cache keyed by version and checksum |
 | [0014](0014-single-shipped-pin-set.md) | One shipped pin set per release |
 | [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes |
+| [0019](0019-explicit-verify-config.md) | Explicit `smolquint.toml` verify config over naming conventions |
+| [0020](0020-verify-lifecycle-and-exit-codes.md) | Verify server lifecycle, port allocation, archive cache, and exit codes |
