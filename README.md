@@ -4,7 +4,7 @@
 
 ## Status
 
-Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec), `smolquint check` (installing the release-pinned Quint binary into a per-user cache with SHA-256 verification and typechecking every configured spec), and `--version` / `version` (`smolquint.__version__`). Spec tests, Apalache verification, Quint Studio, and VM features are not built yet.
+Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec), `smolquint check` (installing the release-pinned Quint binary into a per-user cache with SHA-256 verification and typechecking every configured spec), `smolquint doctor` (reporting platform, virtualization availability, pinned tool cache state, and runnable features in human or `--json` form), and `--version` / `version` (`smolquint.__version__`). Spec tests, Apalache verification, Quint Studio, and VM features are not built yet.
 
 ## Installation and usage
 
@@ -45,12 +45,14 @@ uv run smolquint check
 Or install into your project's virtual environment (for example `pip install --group dev smolquint` or `pip install smolquint`) and run the same commands directly:
 
 ```sh
+smolquint doctor
 smolquint init
 smolquint check
 ```
 
-### What `init` and `check` do
+### What `doctor`, `init` and `check` do
 
+- `smolquint doctor` (or `smolquint doctor --json`) inspects the host platform, hardware virtualization availability, pinned tools in your per-user cache (whether installed and matching the pinned SHA-256), and which features (`check`, `verify`, `studio`) can run here without downloading or modifying files.
 - `smolquint init` writes `smolquint.toml` and `specs/counter.qnt`, and refuses to overwrite an existing config or starter spec.
 - `smolquint check` downloads the single release-pinned Quint binary for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies its SHA-256 digest before use, reuses the cache on later runs (including across installation routes), and typechecks every spec listed in `smolquint.toml`.
 

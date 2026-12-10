@@ -4,10 +4,13 @@
 --
 -- Scope
 --   The command-line behaviour of `smolquint`: reporting the installed package
---   version (`--version` / `version`), initializing a project (`init`), and
+--   version (`--version` / `version`), initializing a project (`init`),
 --   typechecking configured Quint specs with a pinned, checksum-verified Quint
 --   binary stored in a per-user cache (`check`), identically whether invoked
---   as a standalone tool (`uvx` or `pipx`) or as a Python dev dependency.
+--   as a standalone tool (`uvx` or `pipx`) or as a Python dev dependency, and
+--   diagnosing host platform, virtualization availability, pinned tool cache
+--   status, and runnable features (`doctor` plus the reusable Studio
+--   capability check).
 --
 -- Includes
 --   - Two equally supported installation routes (`standalone_tool` via `uvx`
@@ -30,10 +33,20 @@
 --     cached binaries on subsequent runs, and checks every configured spec,
 --     reporting each typecheck failure or per-spec tool error (launch failure,
 --     timeout, or signal exit) against its spec.
+--   - `smolquint doctor`: read-only diagnostic command (human-readable or
+--     `--json`) reporting the host platform, hardware virtualization
+--     availability behind a probe seam, each shipped pinned tool's installation
+--     and pin-match status in the per-user cache without downloading or
+--     mutating files, and whether `check`, `verify`, and `studio` can run on
+--     this host.
+--   - Reusable Studio capability check: allows Studio only on macOS arm64 with
+--     hardware virtualization available, and refuses clearly otherwise so later
+--     Studio commands can reuse it directly.
 --
 -- Excludes
 --   Help output, usage errors, argument parsing mechanics, `quint` passthrough,
---   spec tests, `doctor`, Apalache verification, Quint Studio, and VM behaviour.
+--   spec tests, Apalache verification execution, Quint Studio execution, and VM
+--   behaviour.
 --
 -- Vocabulary
 --   operator: the person or script running `smolquint`.
@@ -48,9 +61,12 @@
 --     to its pinned Quint version, HTTPS URL, and SHA-256 digest.
 --   per-user cache: a user-scoped directory outside any project or worktree,
 --     keyed by tool, version, platform, and SHA-256 checksum.
+--   virtualization probe: seam reporting whether host hardware virtualization
+--     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
 --
 -- Black box functions (pure): installed_version, format_version_line,
--- starter_spec_path, shipped_quint_pin, verify_sha256.
+-- starter_spec_path, shipped_quint_pin, verify_sha256, host_matches_platform,
+-- tool_cache_state.
 -- Their contracts are stated where they are used.
 
 ------------------------------------------------------------
@@ -80,6 +96,12 @@ enum CheckOutcome {
     | checksum_mismatch
 }
 
+enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
+
+enum OutputFormat { human | json }
+
+enum ToolCacheState { missing | valid | corrupt | error }
+
 ------------------------------------------------------------
 -- Value types
 ------------------------------------------------------------
@@ -98,6 +120,12 @@ value ArtifactPin {
 -- installation routes.
 entity Operator {
     install_route: InstallRoute
+}
+
+-- A host environment probed for platform and hardware virtualization.
+entity HostEnvironment {
+    host_platform: HostPlatform
+    virtualization_available: Boolean
 }
 
 -- A project directory managed by `smolquint` (Python or non-Python).
@@ -160,6 +188,33 @@ entity SpecTypecheckResult {
     invocation: CheckInvocation
     spec: SpecFile
     outcome: SpecOutcome
+}
+
+-- One `smolquint doctor` invocation and its reported capabilities.
+entity DoctorInvocation {
+    operator: Operator
+    host: HostEnvironment
+    output_format: OutputFormat
+    check_can_run: Boolean
+    verify_can_run: Boolean
+    studio_can_run: Boolean
+    has_cache_error: Boolean
+    exit_code: ExitCode
+}
+
+-- Per-tool cache inspection emitted during a `smolquint doctor` run.
+entity DoctorToolReport {
+    invocation: DoctorInvocation
+    pin: ArtifactPin
+    state: ToolCacheState
+    installed: Boolean
+    matches_pin: Boolean
+}
+
+-- One reusable Studio capability evaluation (used by doctor and future Studio commands).
+entity StudioCapabilityEvaluation {
+    host: HostEnvironment
+    allowed: Boolean
 }
 
 ------------------------------------------------------------
@@ -478,6 +533,124 @@ rule CheckFailsAndReportsEverySpecResult {
         -- path with its cause, exiting 1.
 }
 
+rule DoctorReportsSupportedHost {
+    when: OperatorRunsDoctor(operator, host, platform, cache, output_format)
+    requires: host.host_platform != unsupported
+    requires: host_matches_platform(host.host_platform, platform)
+    requires: cache.pin = shipped_quint_pin(platform)
+    ensures: inv = DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: true,
+        verify_can_run: true,
+        studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: false,
+        exit_code: ok
+    )
+    ensures: DoctorToolReport.created(
+        invocation: inv,
+        pin: cache.pin,
+        state: tool_cache_state(cache.present, cache.usable, cache.checksum_valid),
+        installed: cache.present,
+        matches_pin: cache.present and cache.usable and cache.checksum_valid
+    )
+
+    @guidance
+        -- Read-only inspection: never downloads binaries or mutates the cache
+        -- or working directory, and inspects cached paths non-blockingly
+        -- (`lstat` regular-file check plus `O_NOFOLLOW | O_NONBLOCK` and
+        -- `fstat`) so FIFOs or symlinks are reported as `corrupt` without
+        -- blocking. Reports platform, virtualization availability via the
+        -- probe seam, each pinned tool's installation and pin-match status
+        -- (`missing`, `valid`, or `corrupt`), and whether `check`, `verify`,
+        -- and `studio` can run on this host. Writes human-readable text by
+        -- default or structured JSON when `--json` is passed, writes nothing
+        -- to stderr, and exits 0.
+}
+
+rule DoctorReportsSupportedHostCacheError {
+    when: OperatorRunsDoctorCacheError(operator, host, platform, output_format)
+    requires: host.host_platform != unsupported
+    requires: host_matches_platform(host.host_platform, platform)
+    ensures: inv = DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: true,
+        verify_can_run: true,
+        studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: true,
+        exit_code: failed
+    )
+    ensures: DoctorToolReport.created(
+        invocation: inv,
+        pin: shipped_quint_pin(platform),
+        state: error,
+        installed: false,
+        matches_pin: false
+    )
+
+    @guidance
+        -- When resolving the cache directory or inspecting a pinned tool fails
+        -- on a supported host (for example `SMOLQUINT_CACHE_DIR=~nonexistent-user`
+        -- or an override pointing at a regular file), doctor still prints the
+        -- full human or JSON report with tool state `error` and its diagnostic
+        -- reason, then exits 1.
+}
+
+rule DoctorReportsUnsupportedHost {
+    when: OperatorRunsDoctorUnsupported(operator, host, output_format)
+    requires: host.host_platform = unsupported
+    ensures: DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: false,
+        verify_can_run: false,
+        studio_can_run: false,
+        has_cache_error: false,
+        exit_code: ok
+    )
+
+    @guidance
+        -- On an unsupported host platform, cache directory resolution is
+        -- best-effort so a broken cache override never prevents doctor from
+        -- printing its report. Reports the platform as unsupported, probes
+        -- virtualization availability, lists no pinned tools for the platform,
+        -- marks `check`, `verify`, and `studio` unavailable with clear
+        -- reasons, writes nothing to stderr, and exits 0.
+}
+
+rule EvaluateStudioCapabilityAllowed {
+    when: CheckStudioCapability(host)
+    requires: host.host_platform = darwin_arm64
+    requires: host.virtualization_available
+    ensures: StudioCapabilityEvaluation.created(
+        host: host,
+        allowed: true
+    )
+
+    @guidance
+        -- Studio is allowed only on macOS arm64 (`darwin-arm64`) when hardware
+        -- virtualization (Apple Hypervisor.framework) is available.
+}
+
+rule EvaluateStudioCapabilityRefused {
+    when: CheckStudioCapability(host)
+    requires: host.host_platform != darwin_arm64 or not host.virtualization_available
+    ensures: StudioCapabilityEvaluation.created(
+        host: host,
+        allowed: false
+    )
+
+    @guidance
+        -- Reusable public capability check for Studio commands: refuses on
+        -- Linux, on unsupported platforms, and on macOS arm64 without hardware
+        -- virtualization, providing a clear refusal reason naming the platform
+        -- or missing virtualization.
+}
+
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
@@ -509,6 +682,37 @@ invariant SupportedInstallRoutes {
         op.install_route = standalone_tool or op.install_route = python_dev_dependency
 }
 
+invariant DoctorExitCodeMatchesCacheErrors {
+    for d in DoctorInvocations:
+        (not d.has_cache_error and d.exit_code = ok)
+        or (d.has_cache_error and d.exit_code = failed)
+}
+
+invariant DoctorCheckAndVerifyRequireSupportedPlatform {
+    for d in DoctorInvocations:
+        (d.check_can_run implies d.host.host_platform != unsupported)
+        and (d.verify_can_run implies d.host.host_platform != unsupported)
+}
+
+invariant DoctorStudioRequiresDarwinArm64AndVirtualization {
+    for d in DoctorInvocations:
+        d.studio_can_run implies (
+            d.host.host_platform = darwin_arm64 and d.host.virtualization_available
+        )
+}
+
+invariant DoctorToolMatchRequiresInstalled {
+    for t in DoctorToolReports:
+        t.matches_pin implies t.installed
+}
+
+invariant StudioCapabilityMatchesHostPolicy {
+    for e in StudioCapabilityEvaluations:
+        e.allowed implies (
+            e.host.host_platform = darwin_arm64 and e.host.virtualization_available
+        )
+}
+
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
@@ -526,6 +730,10 @@ surface CliCommands {
         DownloadPinnedQuint(cache, downloaded_sha256)
         OperatorCheckDownloadFails(operator, project, cache)
         OperatorCheckChecksumFails(operator, project, cache)
+        OperatorRunsDoctor(operator, host, platform, cache, output_format)
+        OperatorRunsDoctorCacheError(operator, host, platform, output_format)
+        OperatorRunsDoctorUnsupported(operator, host, output_format)
+        CheckStudioCapability(host)
 
     @guarantee EqualInstallRoutes
         -- Invoking `smolquint` as a standalone tool (`uvx` or `pipx`,
@@ -566,6 +774,25 @@ surface CliCommands {
         -- configured spec is missing, and otherwise runs every configured spec
         -- and reports each typecheck failure or per-spec tool error (launch
         -- error, timeout, or signal termination) against its spec.
+
+    @guarantee DoctorReadOnlyReport
+        -- `smolquint doctor` is read-only (never downloads or modifies files,
+        -- and never blocks on a FIFO at a cache path), works outside a
+        -- project, supports human-readable and `--json` machine-readable
+        -- output, always prints a report (best-effort cache resolution on
+        -- unsupported hosts; tool state `error` with reason and exit 1 on
+        -- supported hosts with cache errors), and reports platform,
+        -- virtualization availability, each pinned tool's installation and
+        -- pin-match status, and whether `check`, `verify`, and `studio` can
+        -- run here.
+
+    @guarantee StudioCapabilityPolicy
+        -- The reusable Studio capability check allows Studio only on macOS
+        -- arm64 (`darwin-arm64`) with hardware virtualization available, and
+        -- refuses with a clear diagnostic message on Linux, unsupported
+        -- platforms, or macOS arm64 without virtualization; `check` and
+        -- `verify` still run directly on Linux and macOS arm64 without
+        -- virtualization.
 }
 
 surface VersionOutput {
@@ -632,4 +859,39 @@ surface CacheStatus {
         cache.usable
         cache.checksum_valid
         cache.download_count
+}
+
+surface DoctorOutput {
+    facing operator: Operator
+    context invocation: DoctorInvocation where operator = operator
+
+    exposes:
+        invocation.host
+        invocation.output_format
+        invocation.check_can_run
+        invocation.verify_can_run
+        invocation.studio_can_run
+        invocation.has_cache_error
+        invocation.exit_code
+}
+
+surface DoctorToolOutput {
+    facing operator: Operator
+    context report: DoctorToolReport where invocation.operator = operator
+
+    exposes:
+        report.invocation
+        report.pin
+        report.state
+        report.installed
+        report.matches_pin
+}
+
+surface StudioCapabilityOutput {
+    facing operator: Operator
+    context evaluation: StudioCapabilityEvaluation
+
+    exposes:
+        evaluation.host
+        evaluation.allowed
 }

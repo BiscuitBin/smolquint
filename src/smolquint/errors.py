@@ -60,3 +60,7 @@ class ChecksumMismatchError(SmolquintError):
 
 class ToolExecutionError(SmolquintError):
     """Raised when a managed external tool process cannot be started."""
+
+
+class StudioUnavailableError(SmolquintError):
+    """Raised when Quint Studio cannot run on the current host platform or virtualization setup."""

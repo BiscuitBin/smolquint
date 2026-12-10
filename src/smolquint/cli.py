@@ -8,6 +8,13 @@ import typer
 
 import smolquint
 from smolquint.config import CONFIG_FILENAME, STARTER_SPEC_RELPATH, init_project
+from smolquint.doctor import (
+    DoctorRuntime,
+    default_doctor_runtime,
+    format_doctor_human,
+    format_doctor_json,
+    run_doctor,
+)
 from smolquint.errors import SmolquintError
 from smolquint.quint import TypecheckSpecResult
 from smolquint.workflows import Runtime, default_runtime, run_check
@@ -18,6 +25,11 @@ app = typer.Typer(name="smolquint", no_args_is_help=True, add_completion=False)
 def _build_runtime() -> Runtime:
     """Construct the runtime seams for a CLI command invocation."""
     return default_runtime()
+
+
+def _build_doctor_runtime() -> DoctorRuntime:
+    """Construct the runtime seams for a `smolquint doctor` invocation."""
+    return default_doctor_runtime()
 
 
 def _print_version(*, requested: bool) -> None:
@@ -106,3 +118,25 @@ def check_command() -> None:
 
     typer.echo(summary, err=True)
     raise typer.Exit(code=1)
+
+
+@app.command("doctor")
+def doctor_command(
+    *,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit a machine-readable JSON diagnostic report.",
+        ),
+    ] = False,
+) -> None:
+    """Inspect host platform, virtualization, pinned tool cache, and runnable features."""
+    runtime = _build_doctor_runtime()
+    report = run_doctor(runtime)
+    if json_output:
+        typer.echo(format_doctor_json(report))
+    else:
+        typer.echo(format_doctor_human(report))
+    if report.has_errors:
+        raise typer.Exit(code=1)

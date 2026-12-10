@@ -98,9 +98,15 @@ def resolve_cache_dir(
 
 
 def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result] | None:
-    """Open `path` read-only without following symlinks, returning `(fd, fstat)` if regular."""
+    """Open `path` read-only without following symlinks or blocking on FIFOs."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        lstat_res = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(lstat_res.st_mode):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     st = os.fstat(fd)
@@ -172,6 +178,10 @@ class ToolCache:
             / pin.name
         )
 
+    def artifact_path(self, pin: ArtifactPin) -> Path:
+        """Return the deterministic cache path for any pinned tool artifact."""
+        return self.binary_path(pin)
+
     def inspect_binary(self, pin: ArtifactPin) -> CacheState:
         """Report whether `pin` is missing, valid, or corrupt in the cache."""
         target = self.binary_path(pin)
@@ -190,6 +200,10 @@ class ToolCache:
         finally:
             os.close(fd)
         return CacheState.CORRUPT
+
+    def inspect(self, pin: ArtifactPin) -> CacheState:
+        """Read-only integrity inspection for any pinned tool artifact in the cache."""
+        return self.inspect_binary(pin)
 
     def ensure_binary(self, pin: ArtifactPin) -> Path:
         """Return a verified executable path for `pin`, recovering corrupt entries via download."""

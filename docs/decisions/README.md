@@ -50,3 +50,4 @@ Add the new record to the index below.
 | [0014](0014-single-shipped-pin-set.md) | One shipped pin set per release |
 | [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes |
 | [0017](0017-dual-install-routes-and-fixture-testing.md) | Dual installation routes (`uvx`/`pipx` and Python dev dependency) and offline/live fixture testing |
+| [0018](0018-doctor-and-capability-checks.md) | `smolquint doctor`, virtualization probe seam, and Studio capability checks |
