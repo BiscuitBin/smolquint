@@ -14,5 +14,5 @@
 - [x] `smolquint check` typechecks every configured spec and reports each failure against its spec
 - [x] `smolquint check` fails when no specs are configured or a configured spec is missing
 - [x] Tests run offline against fake download and process seams
-- [ ] A live recipe and a CI job run a real Quint on a fixture project
+- [x] A live recipe and a CI job run a real Quint on a fixture project
 - [x] Decision records for `smolquint.toml` as the config file, the per-user cache, one shipped pin set per release, and process seams with fakes
