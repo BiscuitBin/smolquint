@@ -13,7 +13,7 @@ Accepted
 - Place every external network transfer behind the `Downloader` protocol (`smolquint.download.Downloader`) and every external child process behind the `ProcessRunner` protocol (`smolquint.process.ProcessRunner`), bundled with platform, cache root, and pin set inside an injected `Runtime` container (`smolquint.workflows.Runtime`).
 - Provide stdlib-only production implementations:
   - `UrllibDownloader`: HTTPS-only downloads (including HTTPS-only redirects) over TLS 1.2+ with chunked streaming.
-  - `SubprocessRunner`: no-shell `subprocess.Popen` in a dedicated session (`start_new_session=True`), explicit environment passing, timeout enforcement, and `SIGTERM`-then-`SIGKILL` process-group teardown.
+  - `SubprocessRunner`: no-shell `subprocess.Popen` in a dedicated session (`start_new_session=True`), explicit environment passing, timeout enforcement, process-group-bounded `SIGTERM`-then-`SIGKILL` teardown (escalating even when the leader exits before a descendant), and a bounded final pipe drain. Launch failures, timeouts, and signal exits are recorded per spec so every configured spec is checked and reported.
 - Provide in-memory fakes (`smolquint.fakes.FakeDownloader` and `smolquint.fakes.FakeProcessRunner`) that record every request and return scripted payloads, errors, or dynamic handler results so unit and CLI tests exercise all workflows and failure modes offline.
 - Keep real network downloads and real Quint executions exclusively in a separate `just live` recipe (`scripts/live_smoke.py`) and a separate, non-required `.github/workflows/live.yml` workflow covering Linux x86_64 and macOS arm64; `just check` never invokes `just live`.
 

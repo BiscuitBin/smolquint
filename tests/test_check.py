@@ -391,3 +391,92 @@ def test_default_runtime_uses_detected_platform_and_cache_override(
 
     assert runtime.cache_dir == override.resolve()
     assert runtime.platform in {Platform.LINUX_X86_64, Platform.DARWIN_ARM64}
+
+
+def test_cli_check_refuses_cache_dir_inside_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`smolquint check` refuses a cache directory inside the project before downloading."""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    assert _cli_runner().invoke(cli_module.app, ["init"], prog_name="smolquint").exit_code == 0
+
+    pins = _test_pin_set()
+    pin = pins.quint_for(Platform.LINUX_X86_64)
+    downloader = FakeDownloader({pin.url: FAKE_QUINT_BYTES})
+    proc_runner = FakeProcessRunner()
+    bad_runtime = Runtime(
+        platform=Platform.LINUX_X86_64,
+        cache_dir=project / ".cache",
+        downloader=downloader,
+        process_runner=proc_runner,
+        pins=pins,
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: bad_runtime)
+
+    result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
+
+    assert result.exit_code == 1
+    assert "inside project" in result.stderr
+    assert downloader.calls == []
+    assert proc_runner.calls == []
+
+
+def test_cli_check_records_launch_failure_and_signal_exits_per_spec_without_aborting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Launch errors and signal exits are reported per spec without hiding other spec results."""
+    import signal  # noqa: PLC0415  Local import for signal constant.
+
+    project = tmp_path / "project"
+    specs_dir = project / "specs"
+    specs_dir.mkdir(parents=True)
+    spec_names = ("ok.qnt", "launch_fail.qnt", "sigkilled.qnt", "unknown_sig.qnt", "type_err.qnt")
+    for name in spec_names:
+        module_name = name.removesuffix(".qnt")
+        (specs_dir / name).write_text(f"module {module_name} {{}}\n", encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/ok.qnt", "specs/launch_fail.qnt", "specs/sigkilled.qnt", '
+        '"specs/unknown_sig.qnt", "specs/type_err.qnt"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(project)
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        name = Path(request.argv[-1]).name
+        if name == "launch_fail.qnt":
+            msg = "Failed to start quint: permission denied"
+            raise ToolExecutionError(msg)
+        if name == "sigkilled.qnt":
+            return ProcessResult(returncode=-signal.SIGKILL, stdout="", stderr="")
+        if name == "unknown_sig.qnt":
+            return ProcessResult(returncode=-999, stdout="", stderr="")
+        if name == "type_err.qnt":
+            return ProcessResult(returncode=1, stdout="", stderr="Error [QNT000]: mismatch")
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runtime, _downloader, proc_runner = _make_runtime(
+        tmp_path,
+        process_runner=FakeProcessRunner(handle),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
+
+    expected_spec_count = 5
+    assert result.exit_code == 1
+    assert len(proc_runner.calls) == expected_spec_count
+    assert "PASS specs/ok.qnt" in result.stdout
+    assert "FAIL specs/launch_fail.qnt" in result.stderr
+    assert "permission denied" in result.stderr
+    assert "FAIL specs/sigkilled.qnt" in result.stderr
+    assert "SIGKILL" in result.stderr
+    assert "FAIL specs/unknown_sig.qnt" in result.stderr
+    assert "signal 999" in result.stderr
+    assert "FAIL specs/type_err.qnt" in result.stderr
+    assert "Error [QNT000]: mismatch" in result.stderr
+    assert "1 passed, 4 failed" in result.stderr

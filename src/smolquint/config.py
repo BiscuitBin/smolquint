@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Project configuration (`smolquint.toml`) initialization and validation (decision 0012)."""
 
+import contextlib
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,28 +58,87 @@ def _path_occupied(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+def _ensure_contained(path: Path, *, project_root: Path, label: str) -> None:
+    """Ensure `path` resolves inside `project_root`, raising ConfigError otherwise."""
+    try:
+        resolved = path.resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        msg = f"Invalid path {label!r} in {project_root}: {exc}"
+        raise ConfigError(msg) from exc
+    if not resolved.is_relative_to(project_root):
+        msg = f"Path {label!r} escapes the project directory {project_root}."
+        raise ConfigError(msg)
+
+
+def _write_exclusive(path: Path, content: str, created: list[Path]) -> None:
+    """Create `path` exclusively (`mode='x'`), recording it in `created` on creation."""
+    try:
+        with path.open("x", encoding="utf-8") as fh:
+            created.append(path)
+            fh.write(content)
+    except FileExistsError as exc:
+        msg = f"{path.name} already exists at {path}; refusing to overwrite."
+        raise ConfigExistsError(msg) from exc
+    except OSError as exc:
+        msg = f"Failed to write {path}: {exc}"
+        raise ConfigError(msg) from exc
+
+
+def _rollback_created(created_files: list[Path], created_dir: Path | None) -> None:
+    """Remove only files and directories created during a failed `init_project` call."""
+    for created_file in reversed(created_files):
+        created_file.unlink(missing_ok=True)
+    if created_dir is not None:
+        with contextlib.suppress(OSError):
+            created_dir.rmdir()
+
+
 def init_project(project_dir: Path) -> InitResult:
-    """Write `smolquint.toml` and a starter spec without overwriting existing files."""
+    """Write `smolquint.toml` and a starter spec exclusively without overwriting existing files."""
     if not project_dir.is_dir():
         msg = f"Project directory does not exist: {project_dir}"
         raise ConfigError(msg)
 
-    config_path = project_dir / CONFIG_FILENAME
+    root = project_dir.resolve()
+    config_path = root / CONFIG_FILENAME
+    spec_path = root / STARTER_SPEC_RELPATH
+
+    _ensure_contained(config_path, project_root=root, label=CONFIG_FILENAME)
+    _ensure_contained(
+        spec_path.parent,
+        project_root=root,
+        label=STARTER_SPEC_RELPATH.parent.as_posix(),
+    )
+    _ensure_contained(spec_path, project_root=root, label=STARTER_SPEC_RELPATH.as_posix())
+
     if _path_occupied(config_path):
         msg = f"{CONFIG_FILENAME} already exists at {config_path}; refusing to overwrite."
         raise ConfigExistsError(msg)
 
-    spec_path = project_dir / STARTER_SPEC_RELPATH
-    if _path_occupied(spec_path):
-        msg = (
-            f"Starter spec {STARTER_SPEC_RELPATH.as_posix()} already exists at {spec_path}; "
-            "refusing to overwrite."
-        )
-        raise ConfigExistsError(msg)
+    spec_dir = spec_path.parent
+    created_files: list[Path] = []
+    created_dir: Path | None = None
 
-    spec_path.parent.mkdir(parents=True, exist_ok=True)
-    spec_path.write_text(STARTER_SPEC_TEMPLATE, encoding="utf-8")
-    config_path.write_text(STARTER_CONFIG_TEMPLATE, encoding="utf-8")
+    try:
+        try:
+            spec_dir.mkdir(parents=True, exist_ok=False)
+            created_dir = spec_dir
+        except FileExistsError:
+            if not spec_dir.is_dir():
+                msg = f"Cannot create starter spec directory: {spec_dir} is not a directory."
+                raise ConfigError(msg) from None
+            _ensure_contained(
+                spec_dir,
+                project_root=root,
+                label=STARTER_SPEC_RELPATH.parent.as_posix(),
+            )
+
+        _write_exclusive(spec_path, STARTER_SPEC_TEMPLATE, created_files)
+        _write_exclusive(config_path, STARTER_CONFIG_TEMPLATE, created_files)
+    except BaseException:
+        _rollback_created(created_files, created_dir)
+        raise
+
     return InitResult(config_path=config_path, spec_path=spec_path)
 
 
@@ -93,6 +153,34 @@ def _validate_schema_version(raw: object, config_path: Path) -> int:
         )
         raise ConfigError(msg)
     return raw
+
+
+def _validate_spec_entry(
+    entry: object,
+    *,
+    project_root: Path,
+    config_path: Path,
+) -> tuple[Path, Path]:
+    """Validate one spec path string and return `(relative_path, resolved_path)`."""
+    if not isinstance(entry, str) or not entry.strip():
+        msg = f"Every entry in `specs` in {config_path} must be a non-empty string."
+        raise ConfigError(msg)
+    if "\x00" in entry:
+        msg = f"Spec path {entry!r} in {config_path} contains a NUL character."
+        raise ConfigError(msg)
+    rel = Path(entry)
+    if rel.is_absolute():
+        msg = f"Spec path {entry!r} in {config_path} must be relative to the project root."
+        raise ConfigError(msg)
+    try:
+        resolved = (project_root / rel).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        msg = f"Invalid spec path {entry!r} in {config_path}: {exc}"
+        raise ConfigError(msg) from exc
+    if not resolved.is_relative_to(project_root):
+        msg = f"Spec path {entry!r} in {config_path} escapes the project directory."
+        raise ConfigError(msg)
+    return rel, resolved
 
 
 def _validate_specs(raw: object, *, project_root: Path, config_path: Path) -> tuple[Path, ...]:
@@ -110,17 +198,11 @@ def _validate_specs(raw: object, *, project_root: Path, config_path: Path) -> tu
     parsed: list[Path] = []
     seen_resolved: set[Path] = set()
     for entry in raw:
-        if not isinstance(entry, str) or not entry.strip():
-            msg = f"Every entry in `specs` in {config_path} must be a non-empty string."
-            raise ConfigError(msg)
-        rel = Path(entry)
-        if rel.is_absolute():
-            msg = f"Spec path {entry!r} in {config_path} must be relative to the project root."
-            raise ConfigError(msg)
-        resolved = (project_root / rel).resolve()
-        if not resolved.is_relative_to(project_root):
-            msg = f"Spec path {entry!r} in {config_path} escapes the project directory."
-            raise ConfigError(msg)
+        rel, resolved = _validate_spec_entry(
+            entry,
+            project_root=project_root,
+            config_path=config_path,
+        )
         if resolved in seen_resolved:
             msg = f"Duplicate spec path {entry!r} in {config_path}."
             raise ConfigError(msg)
@@ -139,8 +221,17 @@ def load_config(project_dir: Path) -> ProjectConfig:
         raise ConfigError(msg)
 
     try:
-        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raw_text = config_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        msg = f"Invalid UTF-8 in {config_path}: {exc}"
+        raise ConfigError(msg) from exc
+    except OSError as exc:
+        msg = f"Unable to read {config_path}: {exc}"
+        raise ConfigError(msg) from exc
+
+    try:
+        data = tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
         msg = f"Invalid TOML in {config_path}: {exc}"
         raise ConfigError(msg) from exc
 

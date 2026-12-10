@@ -2,11 +2,13 @@
 """Quint invocation helpers following decision 0011's isolated child-environment contract."""
 
 import os
+import signal
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from smolquint.errors import ToolExecutionError
 from smolquint.process import ProcessRequest, ProcessRunner
 
 DEFAULT_TYPECHECK_TIMEOUT_SECONDS = 120.0
@@ -19,10 +21,11 @@ class TypecheckSpecResult:
 
     spec: Path
     passed: bool
-    returncode: int
+    returncode: int | None
     stdout: str
     stderr: str
     error: str | None = None
+    tool_error: bool = False
 
 
 def normalize_path(path: Path) -> str:
@@ -47,6 +50,14 @@ def build_quint_env(
     }
 
 
+def _describe_signal(signum: int) -> str:
+    """Format a POSIX signal number with its symbolic name when known."""
+    try:
+        return f"{signal.Signals(signum).name} ({signum})"
+    except ValueError:
+        return f"signal {signum}"
+
+
 def typecheck_spec(
     *,
     quint_binary: Path,
@@ -67,14 +78,24 @@ def typecheck_spec(
         quint_home.mkdir()
 
         env = build_quint_env(home_dir=home_dir, tmp_dir=tmp_dir, quint_home=quint_home)
-        result = runner.run(
-            ProcessRequest(
-                argv=(normalize_path(quint_binary), "typecheck", spec_abs),
-                cwd=project_root.resolve(),
-                env=env,
-                timeout_seconds=timeout_seconds,
-            )
+        request = ProcessRequest(
+            argv=(normalize_path(quint_binary), "typecheck", spec_abs),
+            cwd=project_root.resolve(),
+            env=env,
+            timeout_seconds=timeout_seconds,
         )
+        try:
+            result = runner.run(request)
+        except ToolExecutionError as exc:
+            return TypecheckSpecResult(
+                spec=spec_relpath,
+                passed=False,
+                returncode=None,
+                stdout="",
+                stderr="",
+                error=f"tool error: {exc}",
+                tool_error=True,
+            )
 
     if result.timed_out:
         return TypecheckSpecResult(
@@ -83,7 +104,20 @@ def typecheck_spec(
             returncode=result.returncode,
             stdout=result.stdout,
             stderr=result.stderr,
-            error=f"quint typecheck timed out after {timeout_seconds:g}s",
+            error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
+            tool_error=True,
+        )
+
+    if result.returncode < 0:
+        sig_desc = _describe_signal(-result.returncode)
+        return TypecheckSpecResult(
+            spec=spec_relpath,
+            passed=False,
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            error=f"tool error: quint terminated by {sig_desc}",
+            tool_error=True,
         )
 
     return TypecheckSpecResult(

@@ -4,6 +4,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 from smolquint.config import load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -102,3 +104,46 @@ def test_ticket_03_decision_records_exist_and_are_indexed() -> None:
     for filename in expected_records:
         assert (DECISIONS_DIR / filename).is_file(), f"missing decision record {filename}"
         assert filename in index, f"{filename} missing from docs/decisions/README.md"
+
+
+def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`live_smoke._offline_env` strips proxy/no_proxy case-insensitively and poisons proxies."""
+    import importlib.util  # noqa: PLC0415  Load standalone repository script cleanly.
+
+    script_path = REPO_ROOT / "scripts" / "live_smoke.py"
+    spec = importlib.util.spec_from_file_location("live_smoke", script_path)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "github.com")
+    monkeypatch.setenv("No_Proxy", "127.0.0.1")
+    monkeypatch.setenv("Https_Proxy", "http://corporate.proxy:8080")
+    monkeypatch.setenv("ALL_PROXY", "socks5://corporate.proxy:1080")
+
+    env = mod._offline_env(tmp_path / "cache")  # noqa: SLF001  Direct test of script helper.
+
+    assert "NO_PROXY" not in env
+    assert "no_proxy" not in env
+    assert "No_Proxy" not in env
+    assert "Https_Proxy" not in env
+    poisoned_keys = (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    )
+    for key in poisoned_keys:
+        assert env[key] == "http://127.0.0.1:1"
+    assert env["SMOLQUINT_CACHE_DIR"] == str(tmp_path / "cache")
+
+    script_text = script_path.read_text(encoding="utf-8")
+    assert "cold-cache-" in script_text
+    assert "empty-offline-cache" in script_text

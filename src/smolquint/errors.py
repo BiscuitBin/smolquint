@@ -30,6 +30,10 @@ class UnsupportedPlatformError(SmolquintError):
     """Raised when the host OS/architecture has no shipped tool pin."""
 
 
+class CacheLocationError(SmolquintError):
+    """Raised when the configured tool cache directory resolves inside the project root."""
+
+
 class DownloadError(SmolquintError):
     """Raised when downloading a pinned tool artifact fails."""
 

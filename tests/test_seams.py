@@ -255,6 +255,112 @@ def test_subprocess_runner_terminates_group_on_keyboard_interrupt(
         os.kill(observed_pids[0], 0)
 
 
+def test_subprocess_runner_kills_group_when_leader_exits_before_descendant(
+    tmp_path: Path,
+) -> None:
+    """If leader exits while a descendant ignores SIGTERM and holds pipes, SIGKILL clears group."""
+    import time  # noqa: PLC0415  Local import for elapsed bound assertion.
+
+    pid_file = tmp_path / "descendant.pid"
+    descendant_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    leader_code = (
+        "import pathlib, subprocess, sys; "
+        f"child = subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}]); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.15, drain_timeout_seconds=0.5)
+
+    start = time.monotonic()
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", leader_code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=0.4,
+        )
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.timed_out is True
+    assert elapsed < 3.0  # noqa: PLR2004  Upper bound proving we did not block for 60s.
+    assert pid_file.is_file()
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(descendant_pid, 0)
+
+
+def test_subprocess_runner_bounds_final_pipe_drain_on_escaped_descendant(
+    tmp_path: Path,
+) -> None:
+    """Final pipe drain is bounded even if a descendant escaped the process group."""
+    import contextlib  # noqa: PLC0415  Local import for test cleanup.
+    import time  # noqa: PLC0415  Local import for elapsed bound assertion.
+
+    pid_file = tmp_path / "escaped.pid"
+    leader_code = (
+        "import pathlib, subprocess, sys; "
+        "child = subprocess.Popen("
+        "[sys.executable, '-I', '-c', 'import time; time.sleep(60)'], "
+        "start_new_session=True); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.1, drain_timeout_seconds=0.15)
+
+    try:
+        start = time.monotonic()
+        result = runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", leader_code),
+                env={"PATH": "/usr/bin:/bin"},
+                timeout_seconds=0.35,
+            )
+        )
+        elapsed = time.monotonic() - start
+
+        assert result.timed_out is True
+        assert elapsed < 3.0  # noqa: PLR2004  Upper bound proving drain did not hang.
+    finally:
+        if pid_file.is_file():
+            escaped_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(escaped_pid, signal.SIGKILL)
+
+
+def test_subprocess_runner_cleans_up_lingering_descendant_after_normal_exit(
+    tmp_path: Path,
+) -> None:
+    """A descendant that closes stdio and ignores SIGTERM is cleaned up after leader exits."""
+    pid_file = tmp_path / "lingering.pid"
+    descendant_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    leader_code = (
+        "import pathlib, subprocess, sys; "
+        f"child = subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+        "print('leader-done')"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.15)
+
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", leader_code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=5.0,
+        )
+    )
+
+    assert result.timed_out is False
+    assert result.returncode == 0
+    assert result.stdout == "leader-done\n"
+    assert pid_file.is_file()
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(descendant_pid, 0)
+
+
 def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) -> None:
     """In-memory fakes record every call and handle default, scripted, and missing cases."""
     downloader = FakeDownloader({"https://example.invalid/ok": b"abc"})

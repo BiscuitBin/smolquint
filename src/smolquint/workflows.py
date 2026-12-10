@@ -66,7 +66,11 @@ def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
         raise MissingSpecsError(missing)
 
     pin = runtime.pins.quint_for(runtime.platform)
-    cache = ToolCache(cache_dir=runtime.cache_dir, downloader=runtime.downloader)
+    cache = ToolCache(
+        cache_dir=runtime.cache_dir,
+        downloader=runtime.downloader,
+        project_root=config.root,
+    )
     quint_binary = cache.ensure_binary(pin)
 
     results = tuple(

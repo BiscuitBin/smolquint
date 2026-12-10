@@ -12,8 +12,8 @@ Accepted
 
 - Store project configuration in a dedicated `smolquint.toml` file at the project root.
 - Start with `schema_version = 1` (optional when hand-written, defaulting to `1`; written explicitly by `smolquint init`) and a required non-empty `specs = [...]` list of relative paths inside the project directory.
-- Reject unknown top-level keys, unsupported `schema_version` values, empty `specs`, absolute paths, paths escaping the project root, and duplicate spec entries, failing before downloading or launching Quint.
-- `smolquint init` writes `smolquint.toml` and a starter spec (`specs/counter.qnt`) that passes `quint typecheck`, and refuses to overwrite an existing `smolquint.toml` or starter spec.
+- Reject unknown top-level keys, invalid UTF-8, unsupported `schema_version` values, empty `specs`, NUL-containing paths, absolute paths, paths escaping the project root, and duplicate spec entries, converting all of them into `ConfigError` before downloading or launching Quint.
+- `smolquint init` checks project containment on the starter spec path before creating directories or writing files, creates `specs/counter.qnt` and `smolquint.toml` exclusively (`open(..., "x")`) so concurrent files are never truncated, rolls back only files/directories created by the current invocation if a later write fails, and refuses to overwrite an existing `smolquint.toml` or starter spec.
 - Do not include Quint version overrides or checksum overrides in `smolquint.toml` (see [decision 0014](0014-single-shipped-pin-set.md)).
 
 ## Consequences

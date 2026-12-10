@@ -2,6 +2,7 @@
 """Tests for smolquint.toml project initialization, loading, and validation."""
 
 from pathlib import Path
+from typing import IO
 
 import pytest
 
@@ -19,8 +20,8 @@ def test_init_project_writes_config_and_starter_spec(tmp_path: Path) -> None:
     """`init_project` creates a valid `smolquint.toml` and starter spec."""
     result = init_project(tmp_path)
 
-    assert result.config_path == tmp_path / CONFIG_FILENAME
-    assert result.spec_path == tmp_path / STARTER_SPEC_RELPATH
+    assert result.config_path == tmp_path.resolve() / CONFIG_FILENAME
+    assert result.spec_path == tmp_path.resolve() / STARTER_SPEC_RELPATH
     assert result.config_path.is_file()
     assert result.spec_path.is_file()
 
@@ -61,6 +62,99 @@ def test_init_project_refuses_to_overwrite_existing_starter_spec(tmp_path: Path)
     assert not (tmp_path / CONFIG_FILENAME).exists()
 
 
+def test_init_project_refuses_specs_symlink_escaping_project(tmp_path: Path) -> None:
+    """A `specs` symlink pointing outside the project root is refused before writing."""
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (project / "specs").symlink_to(outside)
+
+    with pytest.raises(ConfigError, match="escapes"):
+        init_project(project)
+
+    assert list(outside.iterdir()) == []
+    assert not (project / CONFIG_FILENAME).exists()
+
+
+def test_init_project_refuses_when_specs_path_is_a_file(tmp_path: Path) -> None:
+    """If `specs` is an existing regular file, `init_project` raises ConfigError."""
+    (tmp_path / "specs").write_text("not a directory\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="not a directory"):
+        init_project(tmp_path)
+
+    assert not (tmp_path / CONFIG_FILENAME).exists()
+
+
+def test_init_project_exclusive_create_does_not_truncate_and_rolls_back_own_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent creation of `smolquint.toml` is never truncated and starter spec rolls back."""
+    project = tmp_path / "project"
+    project.mkdir()
+    config_path = (project / CONFIG_FILENAME).resolve()
+    sentinel = 'schema_version = 1\nspecs = ["from_peer.qnt"]\n'
+    real_open = Path.open
+
+    def racing_open(
+        self: Path,
+        mode: str = "r",
+        *,
+        encoding: str | None = None,
+    ) -> IO[str]:
+        if self.resolve() == config_path and "x" in mode:
+            # Simulate another process creating smolquint.toml right before our second write.
+            with real_open(self, "w", encoding="utf-8") as peer:
+                peer.write(sentinel)
+        return real_open(self, mode, encoding=encoding)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "open", racing_open)
+        with pytest.raises(ConfigExistsError, match=r"smolquint\.toml"):
+            init_project(project)
+
+    # Concurrent file was never truncated; files created by this run were rolled back.
+    assert config_path.read_text(encoding="utf-8") == sentinel
+    assert not (project / STARTER_SPEC_RELPATH).exists()
+    assert not (project / "specs").exists()
+
+
+def test_init_project_rollback_preserves_preexisting_specs_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rollback removes only files created by this run and keeps preexisting directories."""
+    project = tmp_path / "project"
+    specs_dir = project / "specs"
+    specs_dir.mkdir(parents=True)
+    other_spec = specs_dir / "existing.qnt"
+    other_spec.write_text("module existing {}\n", encoding="utf-8")
+    config_path = (project / CONFIG_FILENAME).resolve()
+    real_open = Path.open
+
+    def failing_open(
+        self: Path,
+        mode: str = "r",
+        *,
+        encoding: str | None = None,
+    ) -> IO[str]:
+        if self.resolve() == config_path and "x" in mode:
+            msg = "simulated disk error"
+            raise OSError(msg)
+        return real_open(self, mode, encoding=encoding)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "open", failing_open)
+        with pytest.raises(ConfigError, match="simulated disk error"):
+            init_project(project)
+
+    assert not (project / STARTER_SPEC_RELPATH).exists()
+    assert not config_path.exists()
+    assert other_spec.read_text(encoding="utf-8") == "module existing {}\n"
+
+
 def test_init_project_rejects_missing_directory(tmp_path: Path) -> None:
     """`init_project` raises ConfigError when given a non-existent project directory."""
     with pytest.raises(ConfigError, match="does not exist"):
@@ -84,6 +178,33 @@ def test_load_config_fails_when_missing(tmp_path: Path) -> None:
     """Loading from a directory without `smolquint.toml` raises ConfigError."""
     with pytest.raises(ConfigError, match=r"smolquint\.toml"):
         load_config(tmp_path)
+
+
+def test_load_config_rejects_invalid_utf8(tmp_path: Path) -> None:
+    """Invalid UTF-8 bytes in `smolquint.toml` raise ConfigError naming the file."""
+    (tmp_path / CONFIG_FILENAME).write_bytes(b"\xff\xfe\x00invalid-utf8")
+
+    with pytest.raises(ConfigError, match=r"Invalid UTF-8.*smolquint\.toml"):
+        load_config(tmp_path)
+
+
+def test_load_config_rejects_nul_character_in_spec_entry(tmp_path: Path) -> None:
+    """Spec entries containing NUL raise ConfigError naming both config file and entry."""
+    (tmp_path / CONFIG_FILENAME).write_text(
+        'schema_version = 1\nspecs = ["specs/bad\\u0000.qnt"]\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match=r"specs/bad\\x00\.qnt.*smolquint\.toml"):
+        load_config(tmp_path)
+
+
+def test_init_project_refuses_symlink_loop_at_specs(tmp_path: Path) -> None:
+    """A symlink loop at `specs` raises ConfigError without crashing on any Python version."""
+    (tmp_path / "specs").symlink_to(tmp_path / "specs")
+
+    with pytest.raises(ConfigError):
+        init_project(tmp_path)
 
 
 @pytest.mark.parametrize(

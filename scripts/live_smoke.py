@@ -3,9 +3,10 @@
 
 This script downloads the pinned Quint release over HTTPS, verifies its SHA-256
 digest into a per-user cache, confirms warm cache reuse with outbound network
-blocked, and exercises `smolquint init` and `smolquint check` (passing and
-failing specs). Because it requires network access, it runs only via `just live`
-and the non-required `.github/workflows/live.yml` job — never in `just check`.
+blocked (with a negative control on an empty cache), and exercises
+`smolquint init` and `smolquint check` (passing and failing specs). Because it
+requires network access, it runs only via `just live` and the non-required
+`.github/workflows/live.yml` job — never in `just check`.
 """
 
 import argparse
@@ -19,6 +20,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_DIR = REPO_ROOT / "fixtures" / "basic"
+PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+POISON_PROXY = "http://127.0.0.1:1"
 
 
 class _LiveSmokeError(Exception):
@@ -59,6 +62,23 @@ def _base_env(cache_dir: Path, *, extra: dict[str, str] | None = None) -> dict[s
     env["SMOLQUINT_CACHE_DIR"] = str(cache_dir)
     if extra:
         env.update(extra)
+    return env
+
+
+def _offline_env(cache_dir: Path) -> dict[str, str]:
+    """Construct an environment blocking outbound HTTP/HTTPS regardless of inherited proxies."""
+    env = {k: v for k, v in os.environ.items() if k.lower() not in PROXY_ENV_NAMES}
+    env["SMOLQUINT_CACHE_DIR"] = str(cache_dir)
+    proxy_vars = (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    )
+    for var in proxy_vars:
+        env[var] = POISON_PROXY
     return env
 
 
@@ -109,16 +129,31 @@ def _check_init_and_cold_then_warm_cache(
         raise _LiveSmokeError(msg)
     sys.stdout.write(f"live: cold check passed and cached binary at {cached_bins[0]}\n")
 
-    # Block outbound HTTPS via poisoned proxy variables to prove warm cache reuse.
-    offline_env = _base_env(
-        cache_dir,
-        extra={
-            "HTTP_PROXY": "http://127.0.0.1:1",
-            "HTTPS_PROXY": "http://127.0.0.1:1",
-            "NO_PROXY": "",
-        },
+    # Negative control: prove the offline environment fails on a cache miss.
+    empty_offline_cache = work_root / "empty-offline-cache"
+    empty_offline_cache.mkdir()
+    miss_proc = _run_smolquint(
+        smolquint_bin,
+        ["check"],
+        cwd=init_project,
+        env=_offline_env(empty_offline_cache),
     )
-    warm_check = _run_smolquint(smolquint_bin, ["check"], cwd=init_project, env=offline_env)
+    if miss_proc.returncode == 0:
+        msg = "offline negative control unexpectedly succeeded against an empty cache"
+        raise _LiveSmokeError(msg)
+    stray_bins = [p for p in empty_offline_cache.rglob("quint") if p.is_file()]
+    if stray_bins:
+        msg = f"offline negative control left cached binaries behind: {stray_bins}"
+        raise _LiveSmokeError(msg)
+    sys.stdout.write("live: offline negative control failed as expected on empty cache\n")
+
+    # Warm run under the proven-offline environment must reuse the cached binary.
+    warm_check = _run_smolquint(
+        smolquint_bin,
+        ["check"],
+        cwd=init_project,
+        env=_offline_env(cache_dir),
+    )
     if warm_check.returncode != 0 or "PASS specs/counter.qnt" not in warm_check.stdout:
         msg = (
             f"warm offline smolquint check failed (rc={warm_check.returncode}):\n"
@@ -137,14 +172,7 @@ def _check_fixture_project_pass_and_fail(
     fixture_copy = work_root / "fixture-basic"
     shutil.copytree(FIXTURE_DIR, fixture_copy)
 
-    offline_env = _base_env(
-        cache_dir,
-        extra={
-            "HTTP_PROXY": "http://127.0.0.1:1",
-            "HTTPS_PROXY": "http://127.0.0.1:1",
-            "NO_PROXY": "",
-        },
-    )
+    offline_env = _offline_env(cache_dir)
     ok_proc = _run_smolquint(smolquint_bin, ["check"], cwd=fixture_copy, env=offline_env)
     if ok_proc.returncode != 0 or "PASS specs/counter.qnt" not in ok_proc.stdout:
         msg = (
@@ -182,7 +210,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--cache-dir",
         type=Path,
         default=None,
-        help="Optional per-user cache directory (defaults to a fresh temporary directory).",
+        help="Optional parent directory for the fresh cold-run cache subdirectory.",
     )
     return parser.parse_args(list(argv))
 
@@ -194,9 +222,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         smolquint_bin = _smolquint_bin()
         with tempfile.TemporaryDirectory(prefix="smolquint-live-") as tmp:
             work_root = Path(tmp)
-            cache_dir = work_root / "cache" if args.cache_dir is None else args.cache_dir.resolve()
-            _check_init_and_cold_then_warm_cache(smolquint_bin, work_root, cache_dir)
-            _check_fixture_project_pass_and_fail(smolquint_bin, work_root, cache_dir)
+            if args.cache_dir is None:
+                cache_parent = work_root
+            else:
+                cache_parent = args.cache_dir.resolve()
+                cache_parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix="cold-cache-",
+                dir=cache_parent,
+            ) as cold_cache_raw:
+                cold_cache = Path(cold_cache_raw)
+                _check_init_and_cold_then_warm_cache(smolquint_bin, work_root, cold_cache)
+                _check_fixture_project_pass_and_fail(smolquint_bin, work_root, cold_cache)
     except _LiveSmokeError as exc:
         sys.stderr.write(f"live_smoke: {exc}\n")
         return 1

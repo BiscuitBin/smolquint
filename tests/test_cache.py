@@ -1,16 +1,20 @@
 # Copyright 2026 Steven Cutting
-"""Tests for the per-user tool cache, checksum verification, and cache reuse."""
+"""Tests for the per-user tool cache, checksum verification, recovery, and containment."""
 
 import hashlib
 import os
+import stat
 from pathlib import Path
 
 import pytest
 
 from smolquint.cache import CacheState, ToolCache, resolve_cache_dir, sha256_file
-from smolquint.errors import ChecksumMismatchError, DownloadError
+from smolquint.errors import CacheLocationError, ChecksumMismatchError, DownloadError
 from smolquint.fakes import FakeDownloader
 from smolquint.pins import ArtifactPin, Platform
+
+EXPECTED_TWO_DOWNLOADS = 2
+NON_EXEC_FILE_MODE = 0o644
 
 
 def _sample_pin(payload: bytes) -> ArtifactPin:
@@ -63,6 +67,38 @@ def test_resolve_cache_dir_macos_default(tmp_path: Path) -> None:
     home = tmp_path / "mac-home"
     resolved = resolve_cache_dir(env={"HOME": str(home)}, system="Darwin")
     assert resolved == (home / "Library" / "Caches" / "smolquint").resolve()
+
+
+def test_resolve_cache_dir_and_tool_cache_refuse_cache_inside_project(tmp_path: Path) -> None:
+    """A cache directory resolving inside the project root is refused; siblings are allowed."""
+    project = tmp_path / "project"
+    project.mkdir()
+    symlink_into_project = tmp_path / "cache-link"
+    symlink_into_project.symlink_to(project / ".cache")
+
+    for bad_cache in (project, project / ".cache", project / "a" / "b", symlink_into_project):
+        with pytest.raises(CacheLocationError, match="inside project"):
+            resolve_cache_dir(
+                env={"SMOLQUINT_CACHE_DIR": str(bad_cache)},
+                system="Linux",
+                project_root=project,
+            )
+        with pytest.raises(CacheLocationError, match="inside project"):
+            ToolCache(
+                cache_dir=bad_cache,
+                downloader=FakeDownloader(),
+                project_root=project,
+            )
+
+    sibling = tmp_path / "project-cache"
+    resolved = resolve_cache_dir(
+        env={"SMOLQUINT_CACHE_DIR": str(sibling)},
+        system="Linux",
+        project_root=project,
+    )
+    assert resolved == sibling.resolve()
+    cache = ToolCache(cache_dir=sibling, downloader=FakeDownloader(), project_root=project)
+    assert cache.cache_dir == sibling.resolve()
 
 
 def test_ensure_binary_downloads_verifies_and_reuses_cache(tmp_path: Path) -> None:
@@ -145,8 +181,8 @@ def test_download_error_cleans_up_staging_file(tmp_path: Path) -> None:
     assert list(staging_dir.iterdir()) == []
 
 
-def test_corrupted_cached_binary_is_rejected_without_execution(tmp_path: Path) -> None:
-    """If an already-cached file fails SHA-256 verification, ensure_binary refuses to use it."""
+def test_corrupted_cached_binary_recovers_by_removing_and_redownloading(tmp_path: Path) -> None:
+    """A corrupt cached binary is treated as a miss, removed, and re-downloaded with SHA check."""
     payload = b"original-binary"
     pin = _sample_pin(payload)
     downloader = FakeDownloader({pin.url: payload})
@@ -156,20 +192,106 @@ def test_corrupted_cached_binary_is_rejected_without_execution(tmp_path: Path) -
     installed.write_bytes(b"corrupted-after-install")
 
     assert cache.inspect_binary(pin) is CacheState.CORRUPT
-    with pytest.raises(ChecksumMismatchError):
-        cache.ensure_binary(pin)
+
+    recovered = cache.ensure_binary(pin)
+
+    assert recovered == installed
+    assert sha256_file(recovered) == pin.sha256
+    assert os.access(recovered, os.X_OK)
+    assert cache.inspect_binary(pin) is CacheState.VALID
+    assert len(downloader.calls) == EXPECTED_TWO_DOWNLOADS
+
+
+def test_symlink_and_directory_at_cache_target_are_corrupt_and_never_chmodded(
+    tmp_path: Path,
+) -> None:
+    """Symlinks and directories at the managed path are corrupt and replaced without chmodding."""
+    payload = b"#!/bin/sh\necho real\n"
+    pin = _sample_pin(payload)
+    downloader = FakeDownloader({pin.url: payload})
+    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
+    target = cache.binary_path(pin)
+
+    # Symlink pointing to an outside file whose bytes match the expected digest.
+    outside = tmp_path / "outside-target"
+    outside.write_bytes(payload)
+    outside.chmod(NON_EXEC_FILE_MODE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(outside)
+
+    assert cache.inspect_binary(pin) is CacheState.CORRUPT
+    installed = cache.ensure_binary(pin)
+    assert installed == target
+    assert not target.is_symlink()
+    assert target.is_file()
+    assert sha256_file(target) == pin.sha256
+    assert stat.S_IMODE(outside.stat().st_mode) == NON_EXEC_FILE_MODE
     assert len(downloader.calls) == 1
+
+    # Non-empty directory occupying the managed path.
+    target.unlink()
+    target.mkdir()
+    (target / "stray").write_text("junk\n", encoding="utf-8")
+
+    assert cache.inspect_binary(pin) is CacheState.CORRUPT
+    reinstalled = cache.ensure_binary(pin)
+    assert reinstalled == target
+    assert target.is_file()
+    assert not target.is_symlink()
+    assert len(downloader.calls) == EXPECTED_TWO_DOWNLOADS
+
+
+def test_download_failure_returns_concurrently_published_valid_binary(tmp_path: Path) -> None:
+    """If download fails after a peer published a valid binary, reuse that valid binary."""
+    payload = b"#!/bin/sh\necho peer-published\n"
+    pin = _sample_pin(payload)
+    cache_dir = tmp_path / "cache"
+
+    class _ConcurrentPeerDownloader:
+        def __init__(self, target: Path, peer_bytes: bytes) -> None:
+            self._target = target
+            self._peer_bytes = peer_bytes
+            self.calls = 0
+
+        def download(self, url: str, destination: Path) -> None:
+            del url, destination
+            self.calls += 1
+            self._target.parent.mkdir(parents=True, exist_ok=True)
+            self._target.write_bytes(self._peer_bytes)
+            self._target.chmod(0o755)
+            msg = "transient network failure"
+            raise DownloadError(msg)
+
+    probe_cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader())
+    target = probe_cache.binary_path(pin)
+
+    # Peer publishes valid matching binary before download fails -> recovered cleanly.
+    valid_peer = _ConcurrentPeerDownloader(target, payload)
+    cache = ToolCache(cache_dir=cache_dir, downloader=valid_peer)
+    recovered = cache.ensure_binary(pin)
+    assert recovered == target
+    assert valid_peer.calls == 1
+    assert sha256_file(recovered) == pin.sha256
+    assert list((cache_dir / "staging").iterdir()) == []
+
+    # Peer publishes corrupt binary before download fails -> DownloadError still raised.
+    target.unlink()
+    corrupt_peer = _ConcurrentPeerDownloader(target, b"not-the-right-bytes")
+    cache_corrupt = ToolCache(cache_dir=cache_dir, downloader=corrupt_peer)
+    with pytest.raises(DownloadError, match="transient network failure"):
+        cache_corrupt.ensure_binary(pin)
+    assert list((cache_dir / "staging").iterdir()) == []
 
 
 def test_cached_binary_without_exec_bit_reports_corrupt_and_restores_mode(tmp_path: Path) -> None:
-    """A valid-checksum cached binary missing `+x` reports CORRUPT until restored by ensure."""
+    """A valid-checksum regular cached binary missing `+x` reports CORRUPT until restored."""
     payload = b"#!/bin/sh\nexit 0\n"
     pin = _sample_pin(payload)
     downloader = FakeDownloader({pin.url: payload})
     cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
 
     installed = cache.ensure_binary(pin)
-    installed.chmod(0o644)
+    installed.chmod(NON_EXEC_FILE_MODE)
     assert cache.inspect_binary(pin) is CacheState.CORRUPT
 
     restored = cache.ensure_binary(pin)
