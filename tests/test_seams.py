@@ -5,6 +5,7 @@ import io
 import os
 import signal
 import sys
+import time
 import urllib.error
 import urllib.request
 from http.client import HTTPMessage
@@ -59,6 +60,22 @@ class _StubOpener(urllib.request.OpenerDirector):
         if self.failure is not None:
             raise self.failure
         return _StubResponse(self.payload)
+
+
+def _assert_process_gone(pid: int, *, timeout_seconds: float = 5.0) -> None:
+    """Assert `pid` disappears, allowing init/launchd time to reap a killed orphan.
+
+    A descendant killed after re-parenting stays a zombie until init reaps it, and
+    `kill(pid, 0)` still succeeds on a zombie, so poll instead of checking once.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        assert time.monotonic() < deadline, f"process {pid} still exists"  # pragma: no branch
+        time.sleep(0.02)
 
 
 @pytest.mark.parametrize("bad_url", ["http://example.com/a", "file:///etc/passwd", "ftp://x/y"])
@@ -200,8 +217,7 @@ def test_subprocess_runner_terminates_process_group_on_timeout(tmp_path: Path) -
     assert pid_file.is_file()
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
     # Sending signal 0 raises ProcessLookupError once the grandchild is gone.
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    _assert_process_gone(child_pid)
 
 
 def test_subprocess_runner_escalates_to_sigkill_when_sigterm_ignored() -> None:
@@ -259,8 +275,7 @@ def test_subprocess_runner_terminates_group_on_keyboard_interrupt(
         monkeypatch.setattr(_subprocess, "Popen", real_popen)
 
     assert len(observed_pids) == 1
-    with pytest.raises(ProcessLookupError):
-        os.kill(observed_pids[0], 0)
+    _assert_process_gone(observed_pids[0])
 
 
 def test_subprocess_runner_kills_group_when_leader_exits_before_descendant(
@@ -294,8 +309,7 @@ def test_subprocess_runner_kills_group_when_leader_exits_before_descendant(
     assert elapsed < 3.0  # noqa: PLR2004  Upper bound proving we did not block for 60s.
     assert pid_file.is_file()
     descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(descendant_pid, 0)
+    _assert_process_gone(descendant_pid)
 
 
 def test_subprocess_runner_bounds_final_pipe_drain_on_escaped_descendant(
@@ -365,8 +379,7 @@ def test_subprocess_runner_cleans_up_lingering_descendant_after_normal_exit(
     assert result.stdout == "leader-done\n"
     assert pid_file.is_file()
     descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(descendant_pid, 0)
+    _assert_process_gone(descendant_pid)
 
 
 def test_subprocess_runner_inherit_passes_raw_bytes_and_exit_code_unchanged(

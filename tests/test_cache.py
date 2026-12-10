@@ -18,7 +18,7 @@ from smolquint.errors import (
     DownloadError,
 )
 from smolquint.fakes import FakeDownloader
-from smolquint.pins import ArtifactPin, Platform
+from smolquint.pins import ArtifactKind, ArtifactPin, Platform
 
 EXPECTED_TWO_DOWNLOADS = 2
 NON_EXEC_FILE_MODE = 0o644
@@ -300,11 +300,14 @@ def test_cached_binary_without_exec_bit_reports_corrupt_and_restores_mode(tmp_pa
     installed = cache.ensure_binary(pin)
     installed.chmod(NON_EXEC_FILE_MODE)
     assert cache.inspect_binary(pin) is CacheState.CORRUPT
+    assert cache.inspect(pin) is CacheState.CORRUPT
+    assert cache.artifact_path(pin) == cache.binary_path(pin)
 
     restored = cache.ensure_binary(pin)
     assert restored == installed
     assert os.access(restored, os.X_OK)
     assert cache.inspect_binary(pin) is CacheState.VALID
+    assert cache.inspect(pin) is CacheState.VALID
     assert len(downloader.calls) == 1
 
 
@@ -328,7 +331,12 @@ def _evaluator_tar_bytes(binary_bytes: bytes = b"#!/bin/sh\nexit 0\n", mode: int
     return _build_tar_gz([(info, binary_bytes)])
 
 
-def _sample_archive_pin(archive_bytes: bytes, *, version: str = "v0.8.0") -> ArtifactPin:
+def _sample_archive_pin(
+    archive_bytes: bytes,
+    *,
+    version: str = "v0.8.0",
+    required_executables: tuple[Path, ...] = (Path("quint_evaluator"),),
+) -> ArtifactPin:
     return ArtifactPin(
         name="rust-evaluator",
         version=version,
@@ -336,6 +344,8 @@ def _sample_archive_pin(archive_bytes: bytes, *, version: str = "v0.8.0") -> Art
         url=f"https://example.invalid/{version}/quint_evaluator.tar.gz",
         sha256=hashlib.sha256(archive_bytes).hexdigest(),
         filename="quint_evaluator.tar.gz",
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=required_executables,
     )
 
 
@@ -348,7 +358,8 @@ def test_ensure_archive_downloads_verifies_extracts_and_reuses_cache(tmp_path: P
     cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
 
     required = (Path("quint_evaluator"),)
-    assert cache.inspect_archive(pin, required_executables=required) is CacheState.MISSING
+    assert cache.artifact_path(pin) == cache.archive_dir(pin)
+    assert cache.inspect(pin) is CacheState.MISSING
 
     first_dir = cache.ensure_archive(pin, required_executables=required)
 
@@ -359,7 +370,7 @@ def test_ensure_archive_downloads_verifies_extracts_and_reuses_cache(tmp_path: P
     assert os.access(evaluator_bin, os.X_OK)
     assert evaluator_bin.read_bytes() == binary_bytes
     assert len(downloader.calls) == 1
-    assert cache.inspect_archive(pin, required_executables=required) is CacheState.VALID
+    assert cache.inspect(pin) is CacheState.VALID
     assert list((tmp_path / "cache" / "staging").iterdir()) == []
 
     second_dir = cache.ensure_archive(pin, required_executables=required)
@@ -387,7 +398,7 @@ def test_ensure_archive_allows_contained_relative_symlink_and_subdirectories(
     archive_bytes = _build_tar_gz(
         [(dir_info, None), (file_info, b"#!/bin/sh\n"), (link_info, None)]
     )
-    pin = _sample_archive_pin(archive_bytes)
+    pin = _sample_archive_pin(archive_bytes, required_executables=(Path("bin/real_tool"),))
     cache = ToolCache(
         cache_dir=tmp_path / "cache",
         downloader=FakeDownloader({pin.url: archive_bytes}),
@@ -397,6 +408,7 @@ def test_ensure_archive_allows_contained_relative_symlink_and_subdirectories(
     assert (extracted / "bin" / "real_tool").is_file()
     assert (extracted / "tool_link").is_symlink()
     assert (extracted / "tool_link").readlink() == Path("bin/real_tool")
+    assert cache.inspect(pin) is CacheState.VALID
 
 
 def test_ensure_archive_checksum_mismatch_rejects_before_extraction(tmp_path: Path) -> None:
@@ -413,9 +425,7 @@ def test_ensure_archive_checksum_mismatch_rejects_before_extraction(tmp_path: Pa
         cache.ensure_archive(pin, required_executables=(Path("quint_evaluator"),))
 
     assert not cache.archive_dir(pin).exists()
-    assert cache.inspect_archive(pin, required_executables=(Path("quint_evaluator"),)) is (
-        CacheState.MISSING
-    )
+    assert cache.inspect(pin) is CacheState.MISSING
     assert list((tmp_path / "cache" / "staging").iterdir()) == []
 
 
@@ -509,7 +519,7 @@ def test_corrupted_cached_archive_recovers_by_removing_and_redownloading(tmp_pat
 
     installed = cache.ensure_archive(pin, required_executables=required)
     (installed / "quint_evaluator").write_bytes(b"tampered")
-    assert cache.inspect_archive(pin, required_executables=required) is CacheState.CORRUPT
+    assert cache.inspect(pin) is CacheState.CORRUPT
 
     recovered = cache.ensure_archive(pin, required_executables=required)
     assert recovered == installed
@@ -523,7 +533,7 @@ def test_corrupted_cached_archive_recovers_by_removing_and_redownloading(tmp_pat
 
     shutil.rmtree(installed)
     installed.symlink_to(outside_dir)
-    assert cache.inspect_archive(pin, required_executables=required) is CacheState.CORRUPT
+    assert cache.inspect(pin) is CacheState.CORRUPT
 
     recovered_again = cache.ensure_archive(pin, required_executables=required)
     assert not recovered_again.is_symlink()
@@ -609,3 +619,57 @@ def test_ensure_project_quint_home_preinstalls_evaluator_isolated_per_project(
     assert (healed / "rust-evaluator-v0.8.0" / "quint_evaluator").is_file()
     assert not (healed / "rust-evaluator-v0.8.0" / "stale").exists()
     assert len(downloader.calls) == 1
+
+
+def test_fifo_at_cache_target_reports_corrupt_without_blocking_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """A FIFO at the pinned cache path is reported CORRUPT without blocking and recovers."""
+    payload = b"#!/bin/sh\necho real-after-fifo\n"
+    pin = _sample_pin(payload)
+    downloader = FakeDownloader({pin.url: payload})
+    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
+    target = cache.artifact_path(pin)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(target)
+
+    # Must return immediately without blocking on a writer.
+    assert cache.inspect(pin) is CacheState.CORRUPT
+    assert stat.S_ISFIFO(os.lstat(target).st_mode)
+
+    recovered = cache.ensure_binary(pin)
+    assert recovered == target
+    assert stat.S_ISREG(os.lstat(target).st_mode)
+    assert sha256_file(target) == pin.sha256
+    assert cache.inspect(pin) is CacheState.VALID
+    assert len(downloader.calls) == 1
+
+
+def test_open_regular_nofollow_handles_open_error_and_toctou_non_regular(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_open_regular_nofollow` rejects open failures and post-open non-regular descriptors."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Direct check of internal helper.
+
+    payload = b"#!/bin/sh\necho ok\n"
+    pin = _sample_pin(payload)
+    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=FakeDownloader({pin.url: payload}))
+    target = cache.ensure_binary(pin)
+
+    # Simulate OSError during os.open after lstat saw a regular file.
+    def fail_open(*_args: object, **_kwargs: object) -> int:
+        err = "cannot open"
+        raise PermissionError(err)
+
+    monkeypatch.setattr(os, "open", fail_open)
+    assert cache.inspect(pin) is CacheState.CORRUPT
+    monkeypatch.undo()
+
+    # Simulate TOCTOU: lstat reports a regular file, but open+fstat lands on a FIFO/non-regular fd.
+    reg_stat = os.lstat(target)
+    fifo_path = tmp_path / "swapped-fifo"
+    os.mkfifo(fifo_path)
+    monkeypatch.setattr(os, "lstat", lambda _p: reg_stat)
+    opened = cache_module._open_regular_nofollow(fifo_path)  # noqa: SLF001  TOCTOU unit test.
+    assert opened is None

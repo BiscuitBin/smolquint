@@ -6,10 +6,12 @@
 --   The command-line behaviour of `smolquint`: reporting the installed package
 --   version (`--version` / `version`), initializing a project (`init`),
 --   running the pinned Quint binary directly with isolated `QUINT_HOME` and
---   byte-for-byte passthrough (`quint`), and typechecking configured Quint
---   specs followed by running configured `quint test` targets with a pinned,
+--   byte-for-byte passthrough (`quint`), typechecking configured Quint specs
+--   followed by running configured `quint test` targets with a pinned,
 --   checksum-verified Quint binary and Rust evaluator stored in a per-user
---   cache (`check`).
+--   cache (`check`), and diagnosing host platform, virtualization availability,
+--   pinned tool cache status, and runnable features (`doctor` plus the reusable
+--   Studio capability check).
 --
 -- Includes
 --   - `--version` flag and `version` subcommand (`smolquint <version>`, exit 0).
@@ -20,14 +22,16 @@
 --     failure), enforcing project containment on the starter spec path, and
 --     refusing to overwrite an existing config or starter spec.
 --   - `smolquint quint ...`: resolves the project root (nearest ancestor with
---     `smolquint.toml` or cwd), refuses cache directories inside the project
---     root, resolves the shipped Quint and Rust evaluator pins for the host
---     platform (Linux x86_64 or macOS arm64), verifies downloads by SHA-256
---     and extracts the Rust evaluator archive safely into the per-user cache,
---     pre-installs the Rust evaluator into the project's managed `QUINT_HOME`
---     outside the project tree, and executes Quint with a cleared environment
---     (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`) and inherited stdio, passing
---     arguments, stdin/stdout/stderr, and exit code through unchanged.
+--     `smolquint.toml`, or a global cache key when outside any project), refuses
+--     cache directories inside a discovered project root, resolves the shipped
+--     Quint and Rust evaluator pins for the host platform (Linux x86_64 or macOS
+--     arm64), verifies downloads by SHA-256 and extracts the Rust evaluator
+--     archive safely into the per-user cache, pre-installs the Rust evaluator
+--     into the managed `QUINT_HOME` outside the project tree, and executes Quint
+--     with a cleared environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`, plus
+--     allow-listed terminal/locale variables) and inherited stdio, forwarding
+--     arguments, signals (`SIGINT`/`SIGTERM`/`SIGHUP`), stdin/stdout/stderr, and
+--     exit code through unchanged.
 --   - `smolquint check`: validates `smolquint.toml` (including UTF-8, NUL
 --     checks, `specs`, and optional `[[tests]]` targets) and configured spec
 --     paths, refuses cache directories inside the project root, resolves the
@@ -40,10 +44,19 @@
 --     and — once all specs typecheck — runs every configured `quint test`
 --     target via exit code plus `--out <file.json>`, naming each failing test
 --     and reporting every per-spec or per-target tool error.
+--   - `smolquint doctor`: read-only diagnostic command (human-readable or
+--     `--json`) reporting the host platform, hardware virtualization
+--     availability behind a probe seam, each shipped pinned tool's installation
+--     and pin-match status in the per-user cache without downloading or
+--     mutating files, and whether `check`, `verify`, and `studio` can run on
+--     this host.
+--   - Reusable Studio capability check: allows Studio only on macOS arm64 with
+--     hardware virtualization available, and refuses clearly otherwise so later
+--     Studio commands can reuse it directly.
 --
 -- Excludes
---   Help output, usage errors, argument parsing mechanics, `doctor`, Apalache
---   verification, Quint Studio, and VM behaviour.
+--   Help output, usage errors, argument parsing mechanics, Apalache
+--   verification execution, Quint Studio execution, and VM behaviour.
 --
 -- Vocabulary
 --   operator: the person or script running `smolquint`.
@@ -56,13 +69,16 @@
 --     URLs, and SHA-256 digests.
 --   per-user cache: a user-scoped directory outside any project or worktree,
 --     keyed by tool, version, platform, and SHA-256 checksum.
---   project QUINT_HOME: a per-project directory inside the per-user cache
---     (never inside the project or worktree) pre-populated with the pinned
---     Rust evaluator so Quint never downloads it at run time and no user-level
---     Quint state leaks in.
+--   project QUINT_HOME: a per-project (or global outside-project) directory
+--     inside the per-user cache (never inside a project or worktree)
+--     pre-populated with the pinned Rust evaluator so Quint never downloads it
+--     at run time and no user-level Quint state leaks in.
+--   virtualization probe: seam reporting whether host hardware virtualization
+--     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
 --
 -- Black box functions (pure): installed_version, format_version_line,
--- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin, verify_sha256.
+-- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin, verify_sha256,
+-- host_matches_platform, tool_cache_state.
 -- Their contracts are stated where they are used.
 
 ------------------------------------------------------------
@@ -104,6 +120,12 @@ enum QuintOutcome {
     | tool_error
 }
 
+enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
+
+enum OutputFormat { human | json }
+
+enum ToolCacheState { missing | valid | corrupt | error }
+
 ------------------------------------------------------------
 -- Value types
 ------------------------------------------------------------
@@ -122,6 +144,12 @@ value ArtifactPin {
 -- internal here because a standalone module with an empty external entity
 -- draws an upstream warning under the default gate policy.
 entity Operator {}
+
+-- A host environment probed for platform and hardware virtualization.
+entity HostEnvironment {
+    host_platform: HostPlatform
+    virtualization_available: Boolean
+}
 
 -- A project directory managed by `smolquint`.
 entity Project {
@@ -226,6 +254,32 @@ entity QuintInvocation {
     exit_code: ExitCode
 }
 
+-- One `smolquint doctor` invocation and its reported capabilities.
+entity DoctorInvocation {
+    operator: Operator
+    host: HostEnvironment
+    output_format: OutputFormat
+    check_can_run: Boolean
+    verify_can_run: Boolean
+    studio_can_run: Boolean
+    has_cache_error: Boolean
+    exit_code: ExitCode
+}
+
+-- Per-tool cache inspection emitted during a `smolquint doctor` run.
+entity DoctorToolReport {
+    invocation: DoctorInvocation
+    pin: ArtifactPin
+    state: ToolCacheState
+    installed: Boolean
+    matches_pin: Boolean
+}
+
+-- One reusable Studio capability evaluation (used by doctor and future Studio commands).
+entity StudioCapabilityEvaluation {
+    host: HostEnvironment
+    allowed: Boolean
+}
 ------------------------------------------------------------
 -- Rules
 ------------------------------------------------------------
@@ -824,6 +878,124 @@ rule QuintFailsOnToolError {
         -- exits 1.
 }
 
+rule DoctorReportsSupportedHost {
+    when: OperatorRunsDoctor(operator, host, platform, cache, output_format)
+    requires: host.host_platform != unsupported
+    requires: host_matches_platform(host.host_platform, platform)
+    requires: cache.pin = shipped_quint_pin(platform)
+    ensures: inv = DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: true,
+        verify_can_run: true,
+        studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: false,
+        exit_code: ok
+    )
+    ensures: DoctorToolReport.created(
+        invocation: inv,
+        pin: cache.pin,
+        state: tool_cache_state(cache.present, cache.usable, cache.checksum_valid),
+        installed: cache.present,
+        matches_pin: cache.present and cache.usable and cache.checksum_valid
+    )
+
+    @guidance
+        -- Read-only inspection: never downloads binaries or mutates the cache
+        -- or working directory, and inspects cached paths non-blockingly
+        -- (`lstat` regular-file check plus `O_NOFOLLOW | O_NONBLOCK` and
+        -- `fstat`) so FIFOs or symlinks are reported as `corrupt` without
+        -- blocking. Reports platform, virtualization availability via the
+        -- probe seam, each pinned tool's installation and pin-match status
+        -- (`missing`, `valid`, or `corrupt`), and whether `check`, `verify`,
+        -- and `studio` can run on this host. Writes human-readable text by
+        -- default or structured JSON when `--json` is passed, writes nothing
+        -- to stderr, and exits 0.
+}
+
+rule DoctorReportsSupportedHostCacheError {
+    when: OperatorRunsDoctorCacheError(operator, host, platform, output_format)
+    requires: host.host_platform != unsupported
+    requires: host_matches_platform(host.host_platform, platform)
+    ensures: inv = DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: true,
+        verify_can_run: true,
+        studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: true,
+        exit_code: failed
+    )
+    ensures: DoctorToolReport.created(
+        invocation: inv,
+        pin: shipped_quint_pin(platform),
+        state: error,
+        installed: false,
+        matches_pin: false
+    )
+
+    @guidance
+        -- When resolving the cache directory or inspecting a pinned tool fails
+        -- on a supported host (for example `SMOLQUINT_CACHE_DIR=~nonexistent-user`
+        -- or an override pointing at a regular file), doctor still prints the
+        -- full human or JSON report with tool state `error` and its diagnostic
+        -- reason, then exits 1.
+}
+
+rule DoctorReportsUnsupportedHost {
+    when: OperatorRunsDoctorUnsupported(operator, host, output_format)
+    requires: host.host_platform = unsupported
+    ensures: DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: false,
+        verify_can_run: false,
+        studio_can_run: false,
+        has_cache_error: false,
+        exit_code: ok
+    )
+
+    @guidance
+        -- On an unsupported host platform, cache directory resolution is
+        -- best-effort so a broken cache override never prevents doctor from
+        -- printing its report. Reports the platform as unsupported, probes
+        -- virtualization availability, lists no pinned tools for the platform,
+        -- marks `check`, `verify`, and `studio` unavailable with clear
+        -- reasons, writes nothing to stderr, and exits 0.
+}
+
+rule EvaluateStudioCapabilityAllowed {
+    when: CheckStudioCapability(host)
+    requires: host.host_platform = darwin_arm64
+    requires: host.virtualization_available
+    ensures: StudioCapabilityEvaluation.created(
+        host: host,
+        allowed: true
+    )
+
+    @guidance
+        -- Studio is allowed only on macOS arm64 (`darwin-arm64`) when hardware
+        -- virtualization (Apple Hypervisor.framework) is available.
+}
+
+rule EvaluateStudioCapabilityRefused {
+    when: CheckStudioCapability(host)
+    requires: host.host_platform != darwin_arm64 or not host.virtualization_available
+    ensures: StudioCapabilityEvaluation.created(
+        host: host,
+        allowed: false
+    )
+
+    @guidance
+        -- Reusable public capability check for Studio commands: refuses on
+        -- Linux, on unsupported platforms, and on macOS arm64 without hardware
+        -- virtualization, providing a clear refusal reason naming the platform
+        -- or missing virtualization.
+}
+
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
@@ -866,6 +1038,37 @@ invariant InstalledQuintHomeRequiresOutsideProject {
         qh.evaluator_installed implies qh.outside_project
 }
 
+invariant DoctorExitCodeMatchesCacheErrors {
+    for d in DoctorInvocations:
+        (not d.has_cache_error and d.exit_code = ok)
+        or (d.has_cache_error and d.exit_code = failed)
+}
+
+invariant DoctorCheckAndVerifyRequireSupportedPlatform {
+    for d in DoctorInvocations:
+        (d.check_can_run implies d.host.host_platform != unsupported)
+        and (d.verify_can_run implies d.host.host_platform != unsupported)
+}
+
+invariant DoctorStudioRequiresDarwinArm64AndVirtualization {
+    for d in DoctorInvocations:
+        d.studio_can_run implies (
+            d.host.host_platform = darwin_arm64 and d.host.virtualization_available
+        )
+}
+
+invariant DoctorToolMatchRequiresInstalled {
+    for t in DoctorToolReports:
+        t.matches_pin implies t.installed
+}
+
+invariant StudioCapabilityMatchesHostPolicy {
+    for e in StudioCapabilityEvaluations:
+        e.allowed implies (
+            e.host.host_platform = darwin_arm64 and e.host.virtualization_available
+        )
+}
+
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
@@ -893,6 +1096,10 @@ surface CliCommands {
         OperatorQuintChecksumFails(operator, project, cache)
         OperatorQuintArchiveFails(operator, project, eval_cache)
         OperatorQuintLaunchFails(operator, project, cache, eval_cache, quint_home)
+        OperatorRunsDoctor(operator, host, platform, cache, output_format)
+        OperatorRunsDoctorCacheError(operator, host, platform, output_format)
+        OperatorRunsDoctorUnsupported(operator, host, output_format)
+        CheckStudioCapability(host)
 
     @guarantee VersionLineFormat
         -- Both `smolquint --version` and `smolquint version` print
@@ -942,6 +1149,25 @@ surface CliCommands {
         -- `[[tests]]` target via exit code plus `--out <file.json>`, naming
         -- every failing test and reporting every target error without stopping
         -- early.
+
+    @guarantee DoctorReadOnlyReport
+        -- `smolquint doctor` is read-only (never downloads or modifies files,
+        -- and never blocks on a FIFO at a cache path), works outside a
+        -- project, supports human-readable and `--json` machine-readable
+        -- output, always prints a report (best-effort cache resolution on
+        -- unsupported hosts; tool state `error` with reason and exit 1 on
+        -- supported hosts with cache errors), and reports platform,
+        -- virtualization availability, each pinned tool's installation and
+        -- pin-match status, and whether `check`, `verify`, and `studio` can
+        -- run here.
+
+    @guarantee StudioCapabilityPolicy
+        -- The reusable Studio capability check allows Studio only on macOS
+        -- arm64 (`darwin-arm64`) with hardware virtualization available, and
+        -- refuses with a clear diagnostic message on Linux, unsupported
+        -- platforms, or macOS arm64 without virtualization; `check` and
+        -- `verify` still run directly on Linux and macOS arm64 without
+        -- virtualization.
 }
 
 surface VersionOutput {
@@ -1041,4 +1267,39 @@ surface ProjectQuintHomeStatus {
         quint_home.outside_project
         quint_home.evaluator_pin
         quint_home.evaluator_installed
+}
+
+surface DoctorOutput {
+    facing operator: Operator
+    context invocation: DoctorInvocation where operator = operator
+
+    exposes:
+        invocation.host
+        invocation.output_format
+        invocation.check_can_run
+        invocation.verify_can_run
+        invocation.studio_can_run
+        invocation.has_cache_error
+        invocation.exit_code
+}
+
+surface DoctorToolOutput {
+    facing operator: Operator
+    context report: DoctorToolReport where invocation.operator = operator
+
+    exposes:
+        report.invocation
+        report.pin
+        report.state
+        report.installed
+        report.matches_pin
+}
+
+surface StudioCapabilityOutput {
+    facing operator: Operator
+    context evaluation: StudioCapabilityEvaluation
+
+    exposes:
+        evaluation.host
+        evaluation.allowed
 }

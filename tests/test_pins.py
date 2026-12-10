@@ -6,7 +6,13 @@ import re
 import pytest
 
 from smolquint.errors import UnsupportedPlatformError
-from smolquint.pins import SHIPPED_PINS, Platform, detect_platform
+from smolquint.pins import (
+    SHIPPED_PINS,
+    HostPlatform,
+    Platform,
+    detect_host_platform,
+    detect_platform,
+)
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_QUINT_VERSION = "0.35.0"
@@ -69,6 +75,9 @@ def test_shipped_pins_cover_linux_x86_64_and_darwin_arm64() -> None:
     )
     assert darwin_eval.filename == "quint_evaluator-aarch64-apple-darwin.tar.gz"
 
+    assert SHIPPED_PINS.tools_for(Platform.LINUX_X86_64) == (linux_pin, linux_eval)
+    assert SHIPPED_PINS.tools_for(Platform.DARWIN_ARM64) == (darwin_pin, darwin_eval)
+
 
 def test_shipped_pins_mapping_is_immutable() -> None:
     """The shipped pin tables cannot be mutated at runtime."""
@@ -92,6 +101,11 @@ def test_shipped_pins_mapping_is_immutable() -> None:
 def test_detect_platform_supported(system: str, machine: str, expected: Platform) -> None:
     """Supported OS and CPU architecture pairs map to the corresponding Platform enum."""
     assert detect_platform(system=system, machine=machine) is expected
+    host = detect_host_platform(system=system, machine=machine)
+    assert host == HostPlatform(system=system, machine=machine, platform=expected)
+    assert host.supported is True
+    assert host.label == expected.value
+    assert HostPlatform.from_platform(expected) == host
 
 
 @pytest.mark.parametrize(
@@ -107,3 +121,7 @@ def test_detect_platform_rejects_unsupported(system: str, machine: str) -> None:
     """Unsupported OS/architecture combinations raise UnsupportedPlatformError."""
     with pytest.raises(UnsupportedPlatformError, match=f"{system}/{machine}"):
         detect_platform(system=system, machine=machine)
+    host = detect_host_platform(system=system, machine=machine)
+    assert host == HostPlatform(system=system, machine=machine, platform=None)
+    assert host.supported is False
+    assert host.label == f"{system}/{machine}"
