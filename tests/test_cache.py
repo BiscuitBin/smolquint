@@ -293,9 +293,66 @@ def test_cached_binary_without_exec_bit_reports_corrupt_and_restores_mode(tmp_pa
     installed = cache.ensure_binary(pin)
     installed.chmod(NON_EXEC_FILE_MODE)
     assert cache.inspect_binary(pin) is CacheState.CORRUPT
+    assert cache.inspect(pin) is CacheState.CORRUPT
+    assert cache.artifact_path(pin) == cache.binary_path(pin)
 
     restored = cache.ensure_binary(pin)
     assert restored == installed
     assert os.access(restored, os.X_OK)
     assert cache.inspect_binary(pin) is CacheState.VALID
+    assert cache.inspect(pin) is CacheState.VALID
     assert len(downloader.calls) == 1
+
+
+def test_fifo_at_cache_target_reports_corrupt_without_blocking_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """A FIFO at the pinned cache path is reported CORRUPT without blocking and recovers."""
+    payload = b"#!/bin/sh\necho real-after-fifo\n"
+    pin = _sample_pin(payload)
+    downloader = FakeDownloader({pin.url: payload})
+    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=downloader)
+    target = cache.artifact_path(pin)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(target)
+
+    # Must return immediately without blocking on a writer.
+    assert cache.inspect(pin) is CacheState.CORRUPT
+    assert stat.S_ISFIFO(os.lstat(target).st_mode)
+
+    recovered = cache.ensure_binary(pin)
+    assert recovered == target
+    assert stat.S_ISREG(os.lstat(target).st_mode)
+    assert sha256_file(target) == pin.sha256
+    assert cache.inspect(pin) is CacheState.VALID
+    assert len(downloader.calls) == 1
+
+
+def test_open_regular_nofollow_handles_open_error_and_toctou_non_regular(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_open_regular_nofollow` rejects open failures and post-open non-regular descriptors."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Direct check of internal helper.
+
+    payload = b"#!/bin/sh\necho ok\n"
+    pin = _sample_pin(payload)
+    cache = ToolCache(cache_dir=tmp_path / "cache", downloader=FakeDownloader({pin.url: payload}))
+    target = cache.ensure_binary(pin)
+
+    # Simulate OSError during os.open after lstat saw a regular file.
+    def fail_open(*_args: object, **_kwargs: object) -> int:
+        err = "cannot open"
+        raise PermissionError(err)
+
+    monkeypatch.setattr(os, "open", fail_open)
+    assert cache.inspect(pin) is CacheState.CORRUPT
+    monkeypatch.undo()
+
+    # Simulate TOCTOU: lstat reports a regular file, but open+fstat lands on a FIFO/non-regular fd.
+    reg_stat = os.lstat(target)
+    fifo_path = tmp_path / "swapped-fifo"
+    os.mkfifo(fifo_path)
+    monkeypatch.setattr(os, "lstat", lambda _p: reg_stat)
+    opened = cache_module._open_regular_nofollow(fifo_path)  # noqa: SLF001  TOCTOU unit test.
+    assert opened is None

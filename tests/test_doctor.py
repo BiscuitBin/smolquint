@@ -22,7 +22,7 @@ from smolquint.capabilities import (
     check_studio_capability,
     require_studio_capability,
 )
-from smolquint.doctor import DoctorRuntime, run_doctor
+from smolquint.doctor import DoctorRuntime, ToolState, run_doctor
 from smolquint.errors import SmolquintError, StudioUnavailableError, ToolExecutionError
 from smolquint.fakes import FakeDownloader, FakeProcessRunner, FakeVirtualizationProbe
 from smolquint.pins import ArtifactPin, HostPlatform, PinSet, Platform
@@ -321,6 +321,63 @@ def test_assess_capabilities_defaults_to_live_host_detection() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _assert_doctor_json_v1_shape(payload: dict[str, object]) -> None:
+    """Assert the full pinned wire contract of `smolquint doctor --json` schema v1."""
+    assert set(payload) == {
+        "schema_version",
+        "smolquint_version",
+        "platform",
+        "virtualization",
+        "cache_dir",
+        "cache_error",
+        "tools",
+        "features",
+    }
+    assert payload["schema_version"] == 1
+    assert payload["smolquint_version"] == smolquint.__version__
+
+    platform_obj = payload["platform"]
+    assert isinstance(platform_obj, dict)
+    assert set(platform_obj) == {"id", "system", "machine", "supported"}
+
+    virt_obj = payload["virtualization"]
+    assert isinstance(virt_obj, dict)
+    assert set(virt_obj) == {"available", "detail"}
+    assert isinstance(virt_obj["available"], bool)
+    assert isinstance(virt_obj["detail"], str)
+
+    assert payload["cache_dir"] is None or isinstance(payload["cache_dir"], str)
+    assert payload["cache_error"] is None or isinstance(payload["cache_error"], str)
+
+    tools = payload["tools"]
+    assert isinstance(tools, list)
+    for item in tools:
+        assert isinstance(item, dict)
+        assert set(item) == {
+            "name",
+            "pinned_version",
+            "pinned_sha256",
+            "path",
+            "installed",
+            "matches_pin",
+            "state",
+            "error",
+        }
+        assert item["state"] in {"missing", "valid", "corrupt", "error"}
+        assert isinstance(item["installed"], bool)
+        assert isinstance(item["matches_pin"], bool)
+
+    features = payload["features"]
+    assert isinstance(features, dict)
+    assert set(features) == {"check", "verify", "studio"}
+    for key in ("check", "verify", "studio"):
+        entry = features[key]
+        assert isinstance(entry, dict)
+        assert set(entry) == {"available", "reason"}
+        assert isinstance(entry["available"], bool)
+        assert isinstance(entry["reason"], str)
+
+
 def test_cli_help_lists_doctor_and_json_option() -> None:
     """`smolquint --help` documents `doctor` and `smolquint doctor --help` documents `--json`."""
     top_help = _cli_runner().invoke(cli_module.app, ["--help"], prog_name="smolquint")
@@ -348,6 +405,7 @@ def test_doctor_macos_arm64_with_virtualization_and_installed_valid_tool(
         virt_available=True,
         virt_detail="Apple Hypervisor.framework available (kern.hv_support=1)",
     )
+    assert runtime.cache_dir is not None
     installed_path = _install_fake_quint(runtime.cache_dir, runtime.pins, Platform.DARWIN_ARM64)
     monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
 
@@ -370,33 +428,53 @@ def test_doctor_macos_arm64_with_virtualization_and_installed_valid_tool(
     assert machine.exit_code == 0, machine.output
     assert machine.stderr == ""
     payload = json.loads(machine.stdout)
-    assert payload["schema_version"] == 1
-    assert payload["smolquint_version"] == smolquint.__version__
-    assert payload["platform"] == {
-        "id": "darwin-arm64",
-        "system": "Darwin",
-        "machine": "arm64",
-        "supported": True,
+    _assert_doctor_json_v1_shape(payload)
+    assert payload == {
+        "schema_version": 1,
+        "smolquint_version": smolquint.__version__,
+        "platform": {
+            "id": "darwin-arm64",
+            "system": "Darwin",
+            "machine": "arm64",
+            "supported": True,
+        },
+        "virtualization": {
+            "available": True,
+            "detail": "Apple Hypervisor.framework available (kern.hv_support=1)",
+        },
+        "cache_dir": str(runtime.cache_dir.resolve()),
+        "cache_error": None,
+        "tools": [
+            {
+                "name": "quint",
+                "pinned_version": "0.35.0",
+                "pinned_sha256": FAKE_QUINT_SHA256,
+                "path": str(installed_path),
+                "installed": True,
+                "matches_pin": True,
+                "state": "valid",
+                "error": None,
+            }
+        ],
+        "features": {
+            "check": {
+                "available": True,
+                "reason": (
+                    "Supported on darwin-arm64; runs directly on the host without virtualization."
+                ),
+            },
+            "verify": {
+                "available": True,
+                "reason": (
+                    "Supported on darwin-arm64; runs directly on the host without virtualization."
+                ),
+            },
+            "studio": {
+                "available": True,
+                "reason": "Supported on darwin-arm64 with hardware virtualization.",
+            },
+        },
     }
-    assert payload["virtualization"] == {
-        "available": True,
-        "detail": "Apple Hypervisor.framework available (kern.hv_support=1)",
-    }
-    assert payload["cache_dir"] == str(runtime.cache_dir.resolve())
-    assert payload["tools"] == [
-        {
-            "name": "quint",
-            "pinned_version": "0.35.0",
-            "pinned_sha256": FAKE_QUINT_SHA256,
-            "path": str(installed_path),
-            "installed": True,
-            "matches_pin": True,
-            "state": CacheState.VALID.value,
-        }
-    ]
-    assert payload["features"]["check"]["available"] is True
-    assert payload["features"]["verify"]["available"] is True
-    assert payload["features"]["studio"]["available"] is True
     assert probe.calls == ["Darwin", "Darwin"]
     assert list(empty_cwd.iterdir()) == []
 
@@ -417,6 +495,7 @@ def test_doctor_macos_arm64_without_virtualization_and_missing_tool(
         virt_available=False,
         virt_detail="Apple Hypervisor.framework unavailable (kern.hv_support=0)",
     )
+    assert runtime.cache_dir is not None
     monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
 
     human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
@@ -433,11 +512,14 @@ def test_doctor_macos_arm64_without_virtualization_and_missing_tool(
     assert machine.exit_code == 0, machine.output
     assert machine.stderr == ""
     payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
     assert payload["platform"]["id"] == "darwin-arm64"
     assert payload["virtualization"]["available"] is False
+    assert payload["cache_error"] is None
     assert payload["tools"][0]["installed"] is False
     assert payload["tools"][0]["matches_pin"] is False
-    assert payload["tools"][0]["state"] == CacheState.MISSING.value
+    assert payload["tools"][0]["state"] == "missing"
+    assert payload["tools"][0]["error"] is None
     assert payload["features"]["check"]["available"] is True
     assert payload["features"]["verify"]["available"] is True
     assert payload["features"]["studio"]["available"] is False
@@ -458,6 +540,7 @@ def test_doctor_linux_without_virtualization_and_corrupt_cached_tool(
         virt_available=False,
         virt_detail="/dev/kvm not found",
     )
+    assert runtime.cache_dir is not None
     installed_path = _install_fake_quint(runtime.cache_dir, runtime.pins, Platform.LINUX_X86_64)
     # Tamper with the cached binary so it is installed but no longer matches the pin.
     installed_path.write_bytes(b"tampered-binary-bytes")
@@ -475,11 +558,14 @@ def test_doctor_linux_without_virtualization_and_corrupt_cached_tool(
     machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
     assert machine.exit_code == 0, machine.output
     payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
     assert payload["platform"]["id"] == "linux-x86_64"
     assert payload["virtualization"]["available"] is False
+    assert payload["cache_error"] is None
     assert payload["tools"][0]["installed"] is True
     assert payload["tools"][0]["matches_pin"] is False
-    assert payload["tools"][0]["state"] == CacheState.CORRUPT.value
+    assert payload["tools"][0]["state"] == "corrupt"
+    assert payload["tools"][0]["error"] is None
     assert payload["features"]["check"]["available"] is True
     assert payload["features"]["verify"]["available"] is True
     assert payload["features"]["studio"]["available"] is False
@@ -505,6 +591,7 @@ def test_doctor_linux_with_virtualization_still_reports_studio_unavailable(
     machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
     assert machine.exit_code == 0, machine.output
     payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
     assert payload["virtualization"]["available"] is True
     assert payload["features"]["check"]["available"] is True
     assert payload["features"]["verify"]["available"] is True
@@ -536,12 +623,14 @@ def test_doctor_unsupported_platform_reports_no_tools_and_all_features_unavailab
     machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
     assert machine.exit_code == 0, machine.output
     payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
     assert payload["platform"] == {
         "id": None,
         "system": "Linux",
         "machine": "aarch64",
         "supported": False,
     }
+    assert payload["cache_error"] is None
     assert payload["tools"] == []
     assert payload["features"]["check"]["available"] is False
     assert payload["features"]["verify"]["available"] is False
@@ -554,6 +643,7 @@ def test_doctor_non_exec_cached_binary_is_reported_corrupt_without_chmod(
     """A cached binary missing `+x` reports installed=True, matches_pin=False without chmodding."""
     host = HostPlatform.from_platform(Platform.LINUX_X86_64)
     runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
+    assert runtime.cache_dir is not None
     installed_path = _install_fake_quint(runtime.cache_dir, runtime.pins, Platform.LINUX_X86_64)
     installed_path.chmod(NON_EXEC_FILE_MODE)
 
@@ -563,7 +653,7 @@ def test_doctor_non_exec_cached_binary_is_reported_corrupt_without_chmod(
     tool = report.tools[0]
     assert tool.installed is True
     assert tool.matches_pin is False
-    assert tool.state is CacheState.CORRUPT
+    assert tool.state is ToolState.CORRUPT
     assert stat.S_IMODE(installed_path.stat().st_mode) == NON_EXEC_FILE_MODE
 
 
@@ -573,9 +663,10 @@ def test_doctor_symlink_at_cache_path_is_reported_corrupt_without_modifying_targ
     """A symlink at the managed cache path reports corrupt without modifying the target."""
     host = HostPlatform.from_platform(Platform.LINUX_X86_64)
     runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
+    assert runtime.cache_dir is not None
     pin = runtime.pins.quint_for(Platform.LINUX_X86_64)
     cache = ToolCache(cache_dir=runtime.cache_dir, downloader=FakeDownloader())
-    target = cache.binary_path(pin)
+    target = cache.artifact_path(pin)
     outside = tmp_path / "outside-binary"
     outside.write_bytes(FAKE_QUINT_BYTES)
     outside.chmod(NON_EXEC_FILE_MODE)
@@ -587,9 +678,194 @@ def test_doctor_symlink_at_cache_path_is_reported_corrupt_without_modifying_targ
     assert len(report.tools) == 1
     assert report.tools[0].installed is True
     assert report.tools[0].matches_pin is False
-    assert report.tools[0].state is CacheState.CORRUPT
+    assert report.tools[0].state is ToolState.CORRUPT
     assert target.is_symlink()
     assert stat.S_IMODE(outside.stat().st_mode) == NON_EXEC_FILE_MODE
+
+
+def test_doctor_fifo_at_cache_path_reports_corrupt_without_blocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A FIFO at the pinned cache path reports state 'corrupt' immediately without blocking."""
+    host = HostPlatform.from_platform(Platform.LINUX_X86_64)
+    runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
+    assert runtime.cache_dir is not None
+    pin = runtime.pins.quint_for(Platform.LINUX_X86_64)
+    cache = ToolCache(cache_dir=runtime.cache_dir, downloader=FakeDownloader())
+    target = cache.artifact_path(pin)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(target)
+    monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
+
+    machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
+
+    assert machine.exit_code == 0, machine.output
+    assert machine.stderr == ""
+    payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
+    assert payload["tools"][0]["installed"] is True
+    assert payload["tools"][0]["matches_pin"] is False
+    assert payload["tools"][0]["state"] == "corrupt"
+    assert payload["tools"][0]["error"] is None
+    assert stat.S_ISFIFO(os.lstat(target).st_mode)
+
+
+def test_doctor_routes_inspection_through_tool_cache_inspect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`run_doctor` inspects pins exclusively through `ToolCache.inspect(pin)`."""
+    host = HostPlatform.from_platform(Platform.LINUX_X86_64)
+    runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
+    observed: list[str] = []
+
+    def fake_inspect(self: ToolCache, pin: ArtifactPin) -> CacheState:
+        del self
+        observed.append(pin.name)
+        return CacheState.VALID
+
+    monkeypatch.setattr(ToolCache, "inspect", fake_inspect)
+
+    report = run_doctor(runtime)
+
+    assert observed == ["quint"]
+    assert report.tools[0].state is ToolState.VALID
+    assert report.has_errors is False
+
+
+def test_doctor_cli_unresolvable_cache_dir_reports_error_and_exits_nonzero_on_supported_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a supported host, `SMOLQUINT_CACHE_DIR=~nonexistent` prints an error report & exits 1."""
+    monkeypatch.setenv("SMOLQUINT_CACHE_DIR", "~smolquint-no-such-user-999999")
+
+    human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
+    assert human.exit_code == 1
+    assert human.stderr == ""
+    assert "Platform:" in human.stdout
+    assert "Cache: unavailable" in human.stdout
+    assert "quint" in human.stdout
+    assert "error:" in human.stdout
+    assert "Features:" in human.stdout
+
+    machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
+    assert machine.exit_code == 1
+    assert machine.stderr == ""
+    payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
+    assert payload["platform"]["supported"] is True
+    assert payload["cache_dir"] is None
+    assert isinstance(payload["cache_error"], str)
+    assert payload["cache_error"]
+    assert len(payload["tools"]) == 1
+    assert payload["tools"][0]["state"] == "error"
+    assert payload["tools"][0]["installed"] is False
+    assert payload["tools"][0]["matches_pin"] is False
+    assert payload["tools"][0]["path"] is None
+    assert payload["tools"][0]["error"] == payload["cache_error"]
+
+
+def test_doctor_cli_cache_dir_regular_file_reports_error_and_exits_nonzero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `SMOLQUINT_CACHE_DIR` points at a regular file, doctor reports tool error & exits 1."""
+    cache_file = tmp_path / "cache-is-a-file"
+    cache_file.write_text("not a directory\n", encoding="utf-8")
+    monkeypatch.setenv("SMOLQUINT_CACHE_DIR", str(cache_file))
+
+    human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
+    assert human.exit_code == 1
+    assert human.stderr == ""
+    assert "Platform:" in human.stdout
+    assert f"Cache: {cache_file.resolve()}" in human.stdout
+    assert "quint" in human.stdout
+    assert "error:" in human.stdout
+
+    machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
+    assert machine.exit_code == 1
+    assert machine.stderr == ""
+    payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
+    assert payload["cache_dir"] == str(cache_file.resolve())
+    assert payload["cache_error"] is None
+    assert len(payload["tools"]) == 1
+    assert payload["tools"][0]["state"] == "error"
+    assert payload["tools"][0]["installed"] is False
+    assert payload["tools"][0]["matches_pin"] is False
+    assert isinstance(payload["tools"][0]["error"], str)
+    assert "Failed to inspect" in payload["tools"][0]["error"]
+
+
+def test_doctor_cli_unsupported_host_with_unresolvable_cache_dir_prints_report_and_exits_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On an unsupported host, cache resolution is best-effort: doctor prints report & exits 0."""
+    import smolquint.doctor as doctor_module  # noqa: PLC0415  Patch host detection for CLI test.
+
+    monkeypatch.setenv("SMOLQUINT_CACHE_DIR", "~smolquint-no-such-user-999999")
+    monkeypatch.setattr(
+        doctor_module,
+        "detect_host_platform",
+        lambda: HostPlatform(system="Linux", machine="aarch64", platform=None),
+    )
+
+    human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
+    assert human.exit_code == 0, human.output
+    assert human.stderr == ""
+    assert "Linux/aarch64 (unsupported)" in human.stdout
+    assert "Cache: unavailable" in human.stdout
+    assert "none pinned" in human.stdout
+
+    machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
+    assert machine.exit_code == 0, machine.output
+    assert machine.stderr == ""
+    payload = json.loads(machine.stdout)
+    _assert_doctor_json_v1_shape(payload)
+    assert payload["platform"] == {
+        "id": None,
+        "system": "Linux",
+        "machine": "aarch64",
+        "supported": False,
+    }
+    assert payload["cache_dir"] is None
+    assert isinstance(payload["cache_error"], str)
+    assert payload["cache_error"]
+    assert payload["tools"] == []
+    assert payload["features"]["check"]["available"] is False
+    assert payload["features"]["verify"]["available"] is False
+    assert payload["features"]["studio"]["available"] is False
+
+
+def test_run_doctor_handles_cache_init_failure_on_direct_runtime() -> None:
+    """Passing an unexpandable or None `cache_dir` to `run_doctor` reports tool state 'error'."""
+    runtime = DoctorRuntime(
+        host=HostPlatform.from_platform(Platform.LINUX_X86_64),
+        cache_dir=Path("~smolquint-no-such-user-999999"),
+        virtualization_probe=FakeVirtualizationProbe(available=False),
+        pins=_test_pin_set(),
+    )
+
+    report = run_doctor(runtime)
+
+    assert report.has_errors is True
+    assert report.cache_dir is None
+    assert report.cache_error is not None
+    assert len(report.tools) == 1
+    assert report.tools[0].state is ToolState.ERROR
+    assert report.tools[0].error == report.cache_error
+
+    none_runtime = DoctorRuntime(
+        host=HostPlatform.from_platform(Platform.LINUX_X86_64),
+        cache_dir=None,
+        virtualization_probe=FakeVirtualizationProbe(available=False),
+        pins=_test_pin_set(),
+    )
+    none_report = run_doctor(none_runtime)
+    assert none_report.has_errors is True
+    assert none_report.cache_error == "Tool cache directory is unavailable."
+    assert none_report.tools[0].state is ToolState.ERROR
 
 
 def test_doctor_reports_every_tool_in_multi_tool_pin_set(tmp_path: Path) -> None:
@@ -621,8 +897,8 @@ def test_doctor_reports_every_tool_in_multi_tool_pin_set(tmp_path: Path) -> None
     report = run_doctor(runtime)
 
     assert [(t.name, t.installed, t.matches_pin, t.state) for t in report.tools] == [
-        ("quint", True, True, CacheState.VALID),
-        ("apalache", False, False, CacheState.MISSING),
+        ("quint", True, True, ToolState.VALID),
+        ("apalache", False, False, ToolState.MISSING),
     ]
 
 
@@ -637,6 +913,7 @@ def test_default_doctor_runtime_uses_cache_override_and_host_detection(
     runtime = cli_module._build_doctor_runtime()  # noqa: SLF001  Direct check of CLI default factory.
 
     assert runtime.cache_dir == override.resolve()
+    assert runtime.cache_error is None
     assert runtime.host.system
     assert runtime.host.machine
 
@@ -664,9 +941,9 @@ def test_installed_console_script_doctor_json(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     payload = json.loads(result.stdout)
-    assert payload["schema_version"] == 1
+    _assert_doctor_json_v1_shape(payload)
     assert payload["cache_dir"] == str((tmp_path / "cli-cache").resolve())
-    assert set(payload["features"]) == {"check", "verify", "studio"}
+    assert payload["cache_error"] is None
 
 
 def test_decision_record_0018_exists_and_is_indexed() -> None:

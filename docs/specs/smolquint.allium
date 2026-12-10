@@ -87,7 +87,7 @@ enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
 
 enum OutputFormat { human | json }
 
-enum ToolCacheState { missing | valid | corrupt }
+enum ToolCacheState { missing | valid | corrupt | error }
 
 ------------------------------------------------------------
 -- Value types
@@ -180,6 +180,7 @@ entity DoctorInvocation {
     check_can_run: Boolean
     verify_can_run: Boolean
     studio_can_run: Boolean
+    has_cache_error: Boolean
     exit_code: ExitCode
 }
 
@@ -511,6 +512,7 @@ rule DoctorReportsSupportedHost {
         check_can_run: true,
         verify_can_run: true,
         studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: false,
         exit_code: ok
     )
     ensures: DoctorToolReport.created(
@@ -523,12 +525,45 @@ rule DoctorReportsSupportedHost {
 
     @guidance
         -- Read-only inspection: never downloads binaries or mutates the cache
-        -- or working directory. Reports platform, virtualization availability
-        -- via the probe seam, each pinned tool's installation and pin-match
-        -- status (`missing`, `valid`, or `corrupt`), and whether `check`,
-        -- `verify`, and `studio` can run on this host. Writes human-readable
-        -- text by default or structured JSON when `--json` is passed, writes
-        -- nothing to stderr, and exits 0.
+        -- or working directory, and inspects cached paths non-blockingly
+        -- (`lstat` regular-file check plus `O_NOFOLLOW | O_NONBLOCK` and
+        -- `fstat`) so FIFOs or symlinks are reported as `corrupt` without
+        -- blocking. Reports platform, virtualization availability via the
+        -- probe seam, each pinned tool's installation and pin-match status
+        -- (`missing`, `valid`, or `corrupt`), and whether `check`, `verify`,
+        -- and `studio` can run on this host. Writes human-readable text by
+        -- default or structured JSON when `--json` is passed, writes nothing
+        -- to stderr, and exits 0.
+}
+
+rule DoctorReportsSupportedHostCacheError {
+    when: OperatorRunsDoctorCacheError(operator, host, platform, output_format)
+    requires: host.host_platform != unsupported
+    requires: host_matches_platform(host.host_platform, platform)
+    ensures: inv = DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: true,
+        verify_can_run: true,
+        studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: true,
+        exit_code: failed
+    )
+    ensures: DoctorToolReport.created(
+        invocation: inv,
+        pin: shipped_quint_pin(platform),
+        state: error,
+        installed: false,
+        matches_pin: false
+    )
+
+    @guidance
+        -- When resolving the cache directory or inspecting a pinned tool fails
+        -- on a supported host (for example `SMOLQUINT_CACHE_DIR=~nonexistent-user`
+        -- or an override pointing at a regular file), doctor still prints the
+        -- full human or JSON report with tool state `error` and its diagnostic
+        -- reason, then exits 1.
 }
 
 rule DoctorReportsUnsupportedHost {
@@ -541,14 +576,17 @@ rule DoctorReportsUnsupportedHost {
         check_can_run: false,
         verify_can_run: false,
         studio_can_run: false,
+        has_cache_error: false,
         exit_code: ok
     )
 
     @guidance
-        -- On an unsupported host platform, reports the platform as unsupported,
-        -- probes virtualization availability, lists no pinned tools for the
-        -- platform, marks `check`, `verify`, and `studio` unavailable with
-        -- clear reasons, writes nothing to stderr, and exits 0.
+        -- On an unsupported host platform, cache directory resolution is
+        -- best-effort so a broken cache override never prevents doctor from
+        -- printing its report. Reports the platform as unsupported, probes
+        -- virtualization availability, lists no pinned tools for the platform,
+        -- marks `check`, `verify`, and `studio` unavailable with clear
+        -- reasons, writes nothing to stderr, and exits 0.
 }
 
 rule EvaluateStudioCapabilityAllowed {
@@ -606,9 +644,10 @@ invariant UsableCacheRequiresValidChecksum {
         c.usable implies (c.outside_project and c.present and c.checksum_valid)
 }
 
-invariant DoctorExitsOk {
+invariant DoctorExitCodeMatchesCacheErrors {
     for d in DoctorInvocations:
-        d.exit_code = ok
+        (not d.has_cache_error and d.exit_code = ok)
+        or (d.has_cache_error and d.exit_code = failed)
 }
 
 invariant DoctorCheckAndVerifyRequireSupportedPlatform {
@@ -654,6 +693,7 @@ surface CliCommands {
         OperatorCheckDownloadFails(operator, project, cache)
         OperatorCheckChecksumFails(operator, project, cache)
         OperatorRunsDoctor(operator, host, platform, cache, output_format)
+        OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
         CheckStudioCapability(host)
 
@@ -689,11 +729,15 @@ surface CliCommands {
         -- error, timeout, or signal termination) against its spec.
 
     @guarantee DoctorReadOnlyReport
-        -- `smolquint doctor` is read-only (never downloads or modifies files),
-        -- works outside a project, supports human-readable and `--json`
-        -- machine-readable output, and reports platform, virtualization
-        -- availability, each pinned tool's installation and pin-match status,
-        -- and whether `check`, `verify`, and `studio` can run here.
+        -- `smolquint doctor` is read-only (never downloads or modifies files,
+        -- and never blocks on a FIFO at a cache path), works outside a
+        -- project, supports human-readable and `--json` machine-readable
+        -- output, always prints a report (best-effort cache resolution on
+        -- unsupported hosts; tool state `error` with reason and exit 1 on
+        -- supported hosts with cache errors), and reports platform,
+        -- virtualization availability, each pinned tool's installation and
+        -- pin-match status, and whether `check`, `verify`, and `studio` can
+        -- run here.
 
     @guarantee StudioCapabilityPolicy
         -- The reusable Studio capability check allows Studio only on macOS
@@ -767,6 +811,7 @@ surface DoctorOutput {
         invocation.check_can_run
         invocation.verify_can_run
         invocation.studio_can_run
+        invocation.has_cache_error
         invocation.exit_code
 }
 

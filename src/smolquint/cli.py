@@ -138,3 +138,5 @@ def doctor_command(
         typer.echo(format_doctor_json(report))
     else:
         typer.echo(format_doctor_human(report))
+    if report.has_errors:
+        raise typer.Exit(code=1)
