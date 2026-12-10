@@ -17,10 +17,11 @@ DEFAULT_VERIFY_TIMEOUT_SECONDS = 300.0
 
 ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs", "tests", "verify"})
 ALLOWED_TEST_KEYS = frozenset({"spec", "main", "match", "name", "max_samples"})
-ALLOWED_VERIFY_KEYS = frozenset({"instances", "timeout_seconds"})
+ALLOWED_VERIFY_KEYS = frozenset({"instances", "mutants", "timeout_seconds"})
 ALLOWED_VERIFY_INSTANCE_KEYS = frozenset(
     {"name", "spec", "main", "init", "step", "max_steps", "invariants", "timeout_seconds"}
 )
+ALLOWED_VERIFY_MUTANT_KEYS = frozenset({"name", "instance", "patch", "timeout_seconds"})
 
 _INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _QUINT_IDENTIFIER_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -140,10 +141,21 @@ class VerifyInstanceConfig:
 
 
 @dataclass(frozen=True)
+class VerifyMutantConfig:
+    """One explicitly configured mutant check from `[[verify.mutants]]` in `smolquint.toml`."""
+
+    name: str
+    instance: str
+    patch: Path
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
 class VerifyConfig:
     """Validated `[verify]` configuration from `smolquint.toml`."""
 
     instances: tuple[VerifyInstanceConfig, ...] = ()
+    mutants: tuple[VerifyMutantConfig, ...] = ()
     timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
 
 
@@ -455,7 +467,7 @@ def _validate_timeout(raw: object, *, default: float, location: str) -> float:
     return float(raw)
 
 
-def _is_valid_quint_identifier(value: str) -> bool:
+def is_valid_quint_identifier(value: str) -> bool:
     """Return True if `value` is a valid simple or `::`-qualified Quint identifier."""
     segments = value.split("::")
     return all(
@@ -473,7 +485,7 @@ def _validate_quint_symbol(
     location: str,
 ) -> str:
     """Validate a required Quint module, action, or invariant identifier (qualified allowed)."""
-    if not isinstance(raw, str) or not _is_valid_quint_identifier(raw):
+    if not isinstance(raw, str) or not is_valid_quint_identifier(raw):
         msg = (
             f"`{field_name}` in {location} must be a valid Quint identifier "
             f"(qualified `::` names allowed; literals and expressions are not), got {raw!r}."
@@ -564,6 +576,141 @@ def _validate_verify_instance(
     )
 
 
+def _validate_mutant_patch_path(
+    entry: object,
+    *,
+    location: str,
+    project_root: Path,
+) -> tuple[Path, Path]:
+    """Validate one mutant `patch` path string and return `(relative_path, resolved_path)`."""
+    if not isinstance(entry, str) or not entry.strip():
+        msg = f"`patch` in {location} must be a non-empty relative path string."
+        raise ConfigError(msg)
+    if "\x00" in entry:
+        msg = f"Mutant patch path {entry!r} in {location} contains a NUL character."
+        raise ConfigError(msg)
+    rel = Path(entry)
+    if rel.is_absolute():
+        msg = f"Mutant patch path {entry!r} in {location} must be relative to the project root."
+        raise ConfigError(msg)
+    try:
+        resolved = (project_root / rel).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        msg = f"Invalid mutant patch path {entry!r} in {location}: {exc}"
+        raise ConfigError(msg) from exc
+    if not resolved.is_relative_to(project_root):
+        msg = f"Mutant patch path {entry!r} in {location} escapes the project directory."
+        raise ConfigError(msg)
+    return rel, resolved
+
+
+def _validate_verify_mutant(
+    entry: object,
+    *,
+    index: int,
+    instances_by_name: dict[str, VerifyInstanceConfig],
+    project_root: Path,
+    config_path: Path,
+) -> tuple[VerifyMutantConfig, Path]:
+    """Validate one `[[verify.mutants]]` table and return `(config, resolved_patch_path)`."""
+    location = f"`verify.mutants[{index}]` in {config_path}"
+    if not isinstance(entry, dict):
+        msg = f"{location} must be a TOML table."
+        raise ConfigError(msg)
+
+    unknown = sorted(set(entry) - ALLOWED_VERIFY_MUTANT_KEYS)
+    if unknown:
+        joined = ", ".join(unknown)
+        msg = f"Unknown key(s) in {location}: {joined}."
+        raise ConfigError(msg)
+
+    raw_instance = entry.get("instance")
+    if not isinstance(raw_instance, str) or not raw_instance.strip():
+        msg = f"`instance` in {location} must be a non-empty verify instance name."
+        raise ConfigError(msg)
+    target_instance = instances_by_name.get(raw_instance)
+    if target_instance is None:
+        msg = f"{location} references unknown verify instance {raw_instance!r}."
+        raise ConfigError(msg)
+
+    patch_rel, patch_resolved = _validate_mutant_patch_path(
+        entry.get("patch"),
+        location=location,
+        project_root=project_root,
+    )
+
+    raw_name = entry.get("name")
+    if raw_name is None:
+        mutant_name = patch_rel.as_posix()
+    elif isinstance(raw_name, str) and _INSTANCE_NAME_RE.fullmatch(raw_name):
+        mutant_name = raw_name
+    else:
+        msg = f"`name` in {location} must match {_INSTANCE_NAME_RE.pattern!r}, got {raw_name!r}."
+        raise ConfigError(msg)
+
+    timeout = _validate_timeout(
+        entry.get("timeout_seconds"),
+        default=target_instance.timeout_seconds,
+        location=location,
+    )
+    return (
+        VerifyMutantConfig(
+            name=mutant_name,
+            instance=target_instance.name,
+            patch=patch_rel,
+            timeout_seconds=timeout,
+        ),
+        patch_resolved,
+    )
+
+
+def _validate_verify_mutants(
+    raw: object,
+    *,
+    instances_by_name: dict[str, VerifyInstanceConfig],
+    project_root: Path,
+    config_path: Path,
+) -> tuple[VerifyMutantConfig, ...]:
+    """Validate optional `[[verify.mutants]]` tables referencing declared verify instances."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        msg = f"`verify.mutants` in {config_path} must be a list of tables."
+        raise ConfigError(msg)
+
+    parsed: list[VerifyMutantConfig] = []
+    seen_patches: set[tuple[str, Path]] = set()
+    seen_names: set[tuple[str, str]] = set()
+    for idx, entry in enumerate(raw):
+        mutant, patch_resolved = _validate_verify_mutant(
+            entry,
+            index=idx,
+            instances_by_name=instances_by_name,
+            project_root=project_root,
+            config_path=config_path,
+        )
+        patch_key = (mutant.instance, patch_resolved)
+        if patch_key in seen_patches:
+            msg = (
+                f"Duplicate mutant patch {mutant.patch.as_posix()!r} for instance "
+                f"{mutant.instance!r} in {config_path}."
+            )
+            raise ConfigError(msg)
+        seen_patches.add(patch_key)
+
+        name_key = (mutant.instance, mutant.name)
+        if name_key in seen_names:
+            msg = (
+                f"Duplicate mutant name {mutant.name!r} for instance "
+                f"{mutant.instance!r} in {config_path}."
+            )
+            raise ConfigError(msg)
+        seen_names.add(name_key)
+        parsed.append(mutant)
+
+    return tuple(parsed)
+
+
 def _validate_verify(
     raw: object,
     *,
@@ -592,32 +739,41 @@ def _validate_verify(
     )
 
     raw_instances = raw.get("instances")
-    if raw_instances is None:
-        return VerifyConfig(instances=(), timeout_seconds=default_timeout)
-    if not isinstance(raw_instances, list):
-        msg = f"`verify.instances` in {config_path} must be a list of tables."
-        raise ConfigError(msg)
-    if not raw_instances:
-        msg = f"`verify.instances` in {config_path} must not be empty."
-        raise ConfigError(msg)
-
     parsed: list[VerifyInstanceConfig] = []
-    seen_names: set[str] = set()
-    for idx, entry in enumerate(raw_instances):
-        instance = _validate_verify_instance(
-            entry,
-            index=idx,
-            default_timeout=default_timeout,
-            project_root=project_root,
-            config_path=config_path,
-        )
-        if instance.name in seen_names:
-            msg = f"Duplicate verify instance name {instance.name!r} in {config_path}."
+    instances_by_name: dict[str, VerifyInstanceConfig] = {}
+    if raw_instances is not None:
+        if not isinstance(raw_instances, list):
+            msg = f"`verify.instances` in {config_path} must be a list of tables."
             raise ConfigError(msg)
-        seen_names.add(instance.name)
-        parsed.append(instance)
+        if not raw_instances:
+            msg = f"`verify.instances` in {config_path} must not be empty."
+            raise ConfigError(msg)
 
-    return VerifyConfig(instances=tuple(parsed), timeout_seconds=default_timeout)
+        for idx, entry in enumerate(raw_instances):
+            instance = _validate_verify_instance(
+                entry,
+                index=idx,
+                default_timeout=default_timeout,
+                project_root=project_root,
+                config_path=config_path,
+            )
+            if instance.name in instances_by_name:
+                msg = f"Duplicate verify instance name {instance.name!r} in {config_path}."
+                raise ConfigError(msg)
+            instances_by_name[instance.name] = instance
+            parsed.append(instance)
+
+    mutants = _validate_verify_mutants(
+        raw.get("mutants"),
+        instances_by_name=instances_by_name,
+        project_root=project_root,
+        config_path=config_path,
+    )
+    return VerifyConfig(
+        instances=tuple(parsed),
+        mutants=mutants,
+        timeout_seconds=default_timeout,
+    )
 
 
 def load_config(project_dir: Path) -> ProjectConfig:

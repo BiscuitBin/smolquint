@@ -177,3 +177,50 @@ class FakeVirtualizationProbe:
         """Record the probed OS name and return the scripted VirtualizationStatus."""
         self.calls.append(system)
         return VirtualizationStatus(available=self._available, detail=self._detail)
+
+
+@dataclass(frozen=True)
+class PatchCall:
+    """Recorded invocation of `FakePatchApplier.apply`."""
+
+    patch_text: str
+    target_root: Path
+    patch_path: Path
+    allowed_targets: frozenset[Path] | None = None
+
+
+class FakePatchApplier:
+    """In-memory PatchApplier fake that records calls and runs an optional handler or error."""
+
+    def __init__(
+        self,
+        *,
+        handler: Callable[..., None] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        """Configure an optional callback or exception for `apply`."""
+        self._handler = handler
+        self._error = error
+        self.calls: list[PatchCall] = []
+
+    def apply(
+        self,
+        *,
+        patch_text: str,
+        target_root: Path,
+        patch_path: Path,
+        allowed_targets: frozenset[Path] | None = None,
+    ) -> None:
+        """Record the call and raise the configured error or invoke the optional handler."""
+        self.calls.append(
+            PatchCall(
+                patch_text=patch_text,
+                target_root=target_root,
+                patch_path=patch_path,
+                allowed_targets=allowed_targets,
+            )
+        )
+        if self._error is not None:
+            raise self._error
+        if self._handler is not None:
+            self._handler(patch_text=patch_text, target_root=target_root, patch_path=patch_path)

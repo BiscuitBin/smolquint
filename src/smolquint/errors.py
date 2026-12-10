@@ -72,3 +72,21 @@ class ToolExecutionError(SmolquintError):
 
 class StudioUnavailableError(SmolquintError):
     """Raised when Quint Studio cannot run on the current host platform or virtualization setup."""
+
+
+class MissingMutantPatchesError(ConfigError):
+    """Raised when one or more mutant patch files declared in `smolquint.toml` are absent."""
+
+    def __init__(self, missing_patches: tuple[Path, ...]) -> None:
+        """Record the missing relative patch paths and format a clear error message."""
+        self.missing_patches = missing_patches
+        joined = ", ".join(patch.as_posix() for patch in missing_patches)
+        super().__init__(f"Configured mutant patch(es) not found: {joined}")
+
+
+class MutantHeaderError(SmolquintError):
+    """Raised when a mutant patch header does not declare exactly one valid Quint property."""
+
+
+class PatchApplyError(SmolquintError):
+    """Raised when a mutant unified diff fails to apply cleanly to the temporary spec copy."""

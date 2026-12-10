@@ -563,6 +563,96 @@ def _check_verify_fixture(
     _assert_no_leftover_server(cache_dir)
     sys.stdout.write("live: tool-error verify exited 3 distinctly from violation exit 1\n")
 
+    _check_verify_mutants(smolquint_bin, work_root, cache_dir, offline_env)
+
+
+def _check_verify_mutants(
+    smolquint_bin: str,
+    work_root: Path,
+    cache_dir: Path,
+    offline_env: dict[str, str],
+) -> None:
+    """Exercise live `smolquint verify` on a caught mutant (0) and wrong-property survivor (1)."""
+    # 1. Caught mutant: `exceed_bound.patch` breaks `bounded_ok` (while `non_negative` holds).
+    caught_copy = work_root / "fixture-verify-mutant-caught"
+    shutil.copytree(VERIFY_FIXTURE_DIR, caught_copy)
+    spec_path = caught_copy / "specs" / "counter.qnt"
+    original_spec = spec_path.read_text(encoding="utf-8")
+    (caught_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_holds"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["non_negative", "bounded_ok"]\n'
+        "[[verify.mutants]]\n"
+        'name = "exceed_bound"\n'
+        'instance = "counter_holds"\n'
+        'patch = "mutants/exceed_bound.patch"\n',
+        encoding="utf-8",
+    )
+    caught_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=caught_copy, env=offline_env)
+    if (
+        caught_proc.returncode != VERIFY_EXIT_OK
+        or "HELD instance:counter_holds" not in caught_proc.stdout
+        or "HELD mutant:counter_holds:exceed_bound" not in caught_proc.stdout
+    ):
+        msg = (
+            f"caught-mutant verify expected exit {VERIFY_EXIT_OK}, "
+            f"got {caught_proc.returncode}:\n"
+            f"stdout:\n{caught_proc.stdout}\nstderr:\n{caught_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    if spec_path.read_text(encoding="utf-8") != original_spec:
+        msg = "caught-mutant verify modified project spec specs/counter.qnt"
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write(
+        "live: caught mutant (exceed_bound) verified HELD (exit 0), specs untouched\n"
+    )
+
+    # 2. Surviving wrong-property mutant: same mutation violates `bounded_ok`, but header names
+    # `non_negative` (which still holds), so verify must fail with exit 1 as surviving.
+    surv_copy = work_root / "fixture-verify-mutant-surviving"
+    shutil.copytree(VERIFY_FIXTURE_DIR, surv_copy)
+    surv_spec_path = surv_copy / "specs" / "counter.qnt"
+    (surv_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_holds"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["non_negative", "bounded_ok"]\n'
+        "[[verify.mutants]]\n"
+        'name = "surviving_wrong_property"\n'
+        'instance = "counter_holds"\n'
+        'patch = "mutants/surviving_wrong_property.patch"\n',
+        encoding="utf-8",
+    )
+    surv_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=surv_copy, env=offline_env)
+    if (
+        surv_proc.returncode != VERIFY_EXIT_VIOLATION
+        or "HELD instance:counter_holds" not in surv_proc.stdout
+        or "VIOLATED mutant:counter_holds:surviving_wrong_property" not in surv_proc.stderr
+        or "mutant survived: property 'non_negative' was not violated" not in surv_proc.stderr
+    ):
+        msg = (
+            f"surviving-mutant verify expected exit {VERIFY_EXIT_VIOLATION}, "
+            f"got {surv_proc.returncode}:\n"
+            f"stdout:\n{surv_proc.stdout}\nstderr:\n{surv_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    if surv_spec_path.read_text(encoding="utf-8") != original_spec:
+        msg = "surviving-mutant verify modified project spec specs/counter.qnt"
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write(
+        "live: surviving wrong-property mutant (surviving_wrong_property) failed verify "
+        "VIOLATED (exit 1)\n"
+    )
+
 
 def _check_starter_init_verify(
     smolquint_bin: str,
