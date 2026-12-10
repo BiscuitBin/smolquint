@@ -34,6 +34,10 @@ class CacheLocationError(SmolquintError):
     """Raised when the configured tool cache directory resolves inside the project root."""
 
 
+class CacheError(SmolquintError):
+    """Raised when locking, linking, or publishing an entry in the per-user tool cache fails."""
+
+
 class DownloadError(SmolquintError):
     """Raised when downloading a pinned tool artifact fails."""
 

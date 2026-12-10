@@ -194,8 +194,26 @@ def test_cli_quint_passes_all_arguments_verbatim_with_inherited_stdio_and_clean_
     assert list(call.argv[1:]) == forwarded_args
 
     assert call.env is not None
-    assert set(call.env) == {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
+    allowed_keys = {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
+    for key in call.env:
+        assert (
+            key in allowed_keys
+            or key
+            in {
+                "TERM",
+                "COLORTERM",
+                "NO_COLOR",
+                "FORCE_COLOR",
+                "COLUMNS",
+                "LINES",
+                "LANG",
+                "LC_ALL",
+            }
+            or key.startswith("LC_")
+        )
+    assert allowed_keys.issubset(call.env)
     assert "AMBIENT_USER_VAR" not in call.env
+    assert "TERMINAL_WIDTH" not in call.env
     assert call.env["QUINT_HOME"] != "/leaked/user/quint-home"
     quint_home = Path(call.env["QUINT_HOME"])
     assert quint_home.is_relative_to(runtime.cache_dir.resolve())
@@ -205,11 +223,95 @@ def test_cli_quint_passes_all_arguments_verbatim_with_inherited_stdio_and_clean_
     assert os.access(evaluator_bin, os.X_OK)
 
 
+def test_passthrough_env_allowlist_and_controlled_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inherited passthrough forwards terminal/locale vars only; captured mode strips them."""
+    from smolquint.quint import build_quint_env  # noqa: PLC0415  Direct unit verification.
+
+    # `build_quint_env` accepts `extra_env` (for ticket 07 and passthrough) without letting it
+    # override controlled keys.
+    built = build_quint_env(
+        home_dir=tmp_path / "h",
+        tmp_dir=tmp_path / "t",
+        quint_home=tmp_path / "qh",
+        extra_env={
+            "JAVA_HOME": "/opt/jre",
+            "TERM": "xterm-256color",
+            "PATH": "/evil",
+            "HOME": "/evil-home",
+            "TMPDIR": "/evil-tmp",
+            "QUINT_HOME": "/evil-qh",
+        },
+    )
+    assert built["JAVA_HOME"] == "/opt/jre"
+    assert built["TERM"] == "xterm-256color"
+    assert built["PATH"] == "/usr/bin:/bin"
+    assert built["HOME"] == str((tmp_path / "h").resolve())
+    assert built["TMPDIR"] == str((tmp_path / "t").resolve())
+    assert built["QUINT_HOME"] == str((tmp_path / "qh").resolve())
+
+    # Set every allow-listed variable plus sensitive ambient variables.
+    project = tmp_path / "project"
+    specs = project / "specs"
+    specs.mkdir(parents=True)
+    (specs / "counter.qnt").write_text("module counter {}\n", encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text('specs = ["specs/counter.qnt"]\n', encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    allowed_values = {
+        "TERM": "xterm-256color",
+        "COLORTERM": "truecolor",
+        "NO_COLOR": "1",
+        "FORCE_COLOR": "0",
+        "COLUMNS": "120",
+        "LINES": "40",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "LC_CTYPE": "en_US.UTF-8",
+        "LC_MESSAGES": "C",
+    }
+    forbidden_values = {
+        "AMBIENT_SECRET": "top-secret",
+        "NODE_OPTIONS": "--max-old-space-size=999",
+        "JAVA_HOME": "/ambient/java",
+        "QUINT_HOME": "/ambient/quint-home",
+        "TERMINAL_WIDTH": "200",
+    }
+    for key, value in (*allowed_values.items(), *forbidden_values.items()):
+        monkeypatch.setenv(key, value)
+
+    runtime, _, proc_runner = _make_runtime(tmp_path)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res_quint = _cli_runner().invoke(cli_module.app, ["quint", "--version"], prog_name="smolquint")
+    assert res_quint.exit_code == 0
+    passthrough_env = proc_runner.calls[0].env
+    assert passthrough_env is not None
+    for key, value in allowed_values.items():
+        expected = "200" if key == "COLUMNS" else value
+        assert passthrough_env.get(key) == expected
+    for key in ("AMBIENT_SECRET", "NODE_OPTIONS", "JAVA_HOME", "TERMINAL_WIDTH"):
+        assert key not in passthrough_env
+    assert passthrough_env["QUINT_HOME"] != "/ambient/quint-home"
+    assert passthrough_env["PATH"] == "/usr/bin:/bin"
+
+    # Captured `smolquint check` must NOT inherit terminal/locale vars.
+    res_check = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
+    assert res_check.exit_code == 0
+    check_env = proc_runner.calls[1].env
+    assert check_env is not None
+    assert set(check_env) == {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
+
+
 def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`smolquint quint` preserves non-zero exit codes and maps signals to `128 + sig`."""
+    """`smolquint quint` preserves non-zero exit codes, maps signals, and reports timeouts."""
+    from smolquint.quint import QuintToolchain, run_quint_passthrough  # noqa: PLC0415
+
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
@@ -235,6 +337,30 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     assert res_sig.exit_code == EXPECTED_SIGNAL_EXIT
     assert res_sig.stdout == ""
     assert res_sig.stderr == ""
+
+    timeout_runner = FakeProcessRunner(
+        lambda _req: ProcessResult(
+            returncode=-signal.SIGTERM,
+            stdout="",
+            stderr="",
+            timed_out=True,
+        )
+    )
+    timeout_runtime, _, _ = _make_runtime(tmp_path, process_runner=timeout_runner)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: timeout_runtime)
+
+    res_timeout = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
+    assert res_timeout.exit_code == 1
+    assert "timed out" in res_timeout.stderr
+
+    with pytest.raises(ToolExecutionError, match="timed out after 5s"):
+        run_quint_passthrough(
+            toolchain=QuintToolchain(binary=tmp_path / "quint", quint_home=tmp_path / "qh"),
+            cwd=project,
+            args=("run",),
+            runner=timeout_runner,
+            timeout_seconds=5.0,
+        )
 
 
 def test_cli_quint_from_subdirectory_shares_project_quint_home_and_preserves_cwd(
@@ -264,6 +390,41 @@ def test_cli_quint_from_subdirectory_shares_project_quint_home_and_preserves_cwd
     assert proc_runner.calls[0].env["QUINT_HOME"] == proc_runner.calls[1].env["QUINT_HOME"]
 
 
+def test_cli_quint_outside_project_uses_global_quint_home_even_from_cache_ancestor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outside any project (e.g. $HOME or /), `smolquint quint` uses a global QUINT_HOME key."""
+    fake_home = tmp_path / "fake-home"
+    cache_dir = fake_home / ".cache" / "smolquint"
+    fake_home.mkdir()
+    monkeypatch.chdir(fake_home)
+
+    pins = _test_pin_set()
+    quint_pin = pins.quint_for(Platform.LINUX_X86_64)
+    eval_pin = pins.evaluator_for(Platform.LINUX_X86_64)
+    proc_runner = FakeProcessRunner()
+    runtime = Runtime(
+        platform=Platform.LINUX_X86_64,
+        cache_dir=cache_dir,
+        downloader=FakeDownloader(
+            {quint_pin.url: FAKE_QUINT_BYTES, eval_pin.url: FAKE_EVALUATOR_TAR}
+        ),
+        process_runner=proc_runner,
+        pins=pins,
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res = _cli_runner().invoke(cli_module.app, ["quint", "--version"], prog_name="smolquint")
+    assert res.exit_code == 0, res.stderr
+    assert len(proc_runner.calls) == 1
+    env = proc_runner.calls[0].env
+    assert env is not None
+    expected_global_qh = (cache_dir / "global" / "quint-home").resolve()
+    assert Path(env["QUINT_HOME"]) == expected_global_qh
+    assert (expected_global_qh / "rust-evaluator-v0.8.0" / "quint_evaluator").is_file()
+
+
 def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -271,6 +432,7 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
     """Platform, cache-location, download, archive, and launch errors fail cleanly with exit 1."""
     project = tmp_path / "project"
     project.mkdir()
+    (project / CONFIG_FILENAME).write_text('specs = ["specs/counter.qnt"]\n', encoding="utf-8")
     monkeypatch.chdir(project)
 
     def raise_platform() -> Runtime:
@@ -282,7 +444,7 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
     assert plat_res.exit_code == 1
     assert "Unsupported platform" in plat_res.stderr
 
-    # Cache inside project.
+    # Cache inside project (when smolquint.toml actually defines a project root).
     pins = _test_pin_set()
     bad_cache_runtime = Runtime(
         platform=Platform.LINUX_X86_64,
@@ -588,6 +750,10 @@ def _contract_error_response(request: ProcessRequest) -> ProcessResult:
             1,
         ),
         "wrong_stage": ({"stage": "typechecking", "message": "typechecking failed"}, 1),
+        "rc2_with_failed": (
+            {"stage": "testing", "passed": [], "failed": ["flakyTest"], "ignored": []},
+            2,
+        ),
         "bad_schema_ok": ({"stage": "testing", "passed": [123], "failed": []}, 0),
     }
     if match_name in json_cases:
@@ -615,7 +781,7 @@ def test_cli_check_reports_test_tool_and_out_json_contract_errors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Missing/bad `--out`, no-match, wrong stage, timeout, signal, and launch fail cleanly."""
+    """Missing/bad `--out`, no-match, wrong stage, rc!=1, timeout, signal, and launch fail."""
     project = tmp_path / "project"
     specs = project / "specs"
     specs.mkdir(parents=True)
@@ -623,6 +789,7 @@ def test_cli_check_reports_test_tool_and_out_json_contract_errors(
     cases = [
         "no_match",
         "wrong_stage",
+        "rc2_with_failed",
         "missing_out_fail",
         "missing_out_ok",
         "bad_json",
@@ -658,6 +825,8 @@ def test_cli_check_reports_test_tool_and_out_json_contract_errors(
         assert f"FAIL test {name}" in result.stderr
     assert "no tests matched" in result.stderr
     assert "typechecking failed" in result.stderr
+    assert "tool error (testing): quint test exited 2" in result.stderr
+    assert "FAIL flakyTest" not in result.stderr
     assert "crash before --out" in result.stderr
     assert "valid --out JSON" in result.stderr
     assert "timed out" in result.stderr

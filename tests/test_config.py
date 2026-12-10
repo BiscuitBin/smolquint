@@ -333,10 +333,10 @@ def test_load_config_rejects_invalid_test_targets(
         load_config(tmp_path)
 
 
-def test_find_project_root_walks_up_to_smolquint_toml_or_falls_back_to_cwd(
+def test_find_project_root_walks_up_to_smolquint_toml_or_returns_none(
     tmp_path: Path,
 ) -> None:
-    """`find_project_root` locates nearest ancestor `smolquint.toml`, or returns start dir."""
+    """`find_project_root` locates nearest ancestor `smolquint.toml`, or returns None."""
     project = tmp_path / "proj"
     nested = project / "specs" / "sub"
     nested.mkdir(parents=True)
@@ -347,4 +347,4 @@ def test_find_project_root_walks_up_to_smolquint_toml_or_falls_back_to_cwd(
 
     standalone = tmp_path / "no-project"
     standalone.mkdir()
-    assert find_project_root(standalone) == standalone.resolve()
+    assert find_project_root(standalone) is None

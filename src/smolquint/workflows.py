@@ -76,8 +76,8 @@ class CheckReport:
         return sum(1 for item in self.tests if not item.passed)
 
 
-def _prepare_quint_toolchain(project_root: Path, runtime: Runtime) -> QuintToolchain:
-    """Ensure the pinned Quint binary and project `QUINT_HOME` with Rust evaluator are ready."""
+def _prepare_quint_toolchain(project_root: Path | None, runtime: Runtime) -> QuintToolchain:
+    """Ensure the pinned Quint binary and managed `QUINT_HOME` with Rust evaluator are ready."""
     cache = ToolCache(
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,

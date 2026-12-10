@@ -451,8 +451,7 @@ def test_subprocess_runner_inherit_terminates_process_group_on_timeout(tmp_path:
     assert result.stderr == ""
     assert pid_file.is_file()
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    _assert_process_gone(child_pid)
 
 
 def test_subprocess_runner_inherit_terminates_group_on_keyboard_interrupt(
@@ -486,8 +485,7 @@ def test_subprocess_runner_inherit_terminates_group_on_keyboard_interrupt(
         monkeypatch.setattr(_subprocess, "Popen", real_popen)
 
     assert len(observed_pids) == 1
-    with pytest.raises(ProcessLookupError):
-        os.kill(observed_pids[0], 0)
+    _assert_process_gone(observed_pids[0])
 
 
 def test_subprocess_runner_inherit_cleans_up_lingering_descendant_after_exit(
@@ -519,8 +517,146 @@ def test_subprocess_runner_inherit_cleans_up_lingering_descendant_after_exit(
     assert result.returncode == 0
     assert pid_file.is_file()
     descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(descendant_pid, 0)
+    _assert_process_gone(descendant_pid)
+
+
+def test_subprocess_runner_inherit_forwards_sigint_to_trapping_child_and_restores_handlers(
+    tmp_path: Path,
+) -> None:
+    """In `StdioMode.INHERIT`, SIGINT reaches a trapping child and previous handlers restore."""
+    import subprocess as _subprocess  # noqa: PLC0415  Outer harness to send real OS signals.
+
+    ready_file = tmp_path / "trap-ready"
+    trapped_exit = 42
+    child_code = "\n".join(
+        [
+            "import pathlib, signal, sys, time",
+            "got = []",
+            "signal.signal(signal.SIGINT, lambda s, _f: got.append(s))",
+            f"pathlib.Path({str(ready_file)!r}).write_text('ready', encoding='utf-8')",
+            "deadline = time.monotonic() + 10.0",
+            "while not got and time.monotonic() < deadline:",
+            "    time.sleep(0.02)",
+            "sys.stdout.write(f'trapped:{got[0]}\\n' if got else 'missed\\n')",
+            "sys.stdout.flush()",
+            f"sys.exit({trapped_exit} if got else 99)",
+        ]
+    )
+    driver_code = "\n".join(
+        [
+            "import os, signal, sys",
+            "from smolquint.process import ProcessRequest, StdioMode, SubprocessRunner",
+            "sentinel = lambda _s, _f: None",
+            "signal.signal(signal.SIGTERM, sentinel)",
+            "runner = SubprocessRunner()",
+            "res = runner.run(ProcessRequest(",
+            f"    argv=(sys.executable, '-I', '-c', {child_code!r}),",
+            "    env={'PATH': os.environ.get('PATH', '/usr/bin:/bin')},",
+            "    stdio=StdioMode.INHERIT,",
+            "))",
+            "assert signal.getsignal(signal.SIGTERM) is sentinel",
+            "sys.exit(res.returncode)",
+        ]
+    )
+
+    with _subprocess.Popen(
+        [sys.executable, "-c", driver_code],
+        stdout=_subprocess.PIPE,
+        stderr=_subprocess.PIPE,
+    ) as driver:
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready_file.is_file(), "child did not become ready in time"
+            os.kill(driver.pid, signal.SIGINT)
+            stdout, stderr = driver.communicate(timeout=10.0)
+        finally:
+            if driver.poll() is None:
+                driver.kill()
+                driver.wait()
+
+        assert driver.returncode == trapped_exit, stderr
+    assert stdout == f"trapped:{int(signal.SIGINT)}\n".encode()
+    assert stderr == b""
+
+
+def test_subprocess_runner_inherit_works_from_worker_thread() -> None:
+    """`StdioMode.INHERIT` from a worker thread succeeds without touching signal handlers."""
+    import threading  # noqa: PLC0415  Local import for single-test worker thread.
+
+    results: list[ProcessResult] = []
+    runner = SubprocessRunner()
+
+    def _worker() -> None:
+        results.append(
+            runner.run(
+                ProcessRequest(
+                    argv=(sys.executable, "-I", "-c", "import sys; sys.exit(0)"),
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                    stdio=StdioMode.INHERIT,
+                )
+            )
+        )
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert len(results) == 1
+    assert results[0].returncode == 0
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_subprocess_runner_inherit_forwards_signal_to_untrapped_group_without_orphans(
+    tmp_path: Path,
+    sig: signal.Signals,
+) -> None:
+    """SIGINT/SIGTERM/SIGHUP forwarded to an untrapped child kills its group and returns -sig."""
+    import subprocess as _subprocess  # noqa: PLC0415  Outer harness to send real OS signals.
+
+    pid_file = tmp_path / f"grandchild-{sig.name}.pid"
+    child_code = (
+        "import pathlib, signal, subprocess, sys, time; "
+        "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL); "
+        "signal.signal(signal.SIGHUP, signal.SIG_DFL); "
+        "grand = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(grand.pid), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    driver_code = (
+        "import os, sys; "
+        "from smolquint.process import ProcessRequest, StdioMode, SubprocessRunner; "
+        "res = SubprocessRunner().run(ProcessRequest("
+        f"argv=(sys.executable, '-I', '-c', {child_code!r}), "
+        "env={'PATH': os.environ.get('PATH', '/usr/bin:/bin')}, "
+        "stdio=StdioMode.INHERIT, "
+        ")); "
+        "sys.exit(128 + (-res.returncode) if res.returncode < 0 else res.returncode)"
+    )
+
+    with _subprocess.Popen(
+        [sys.executable, "-c", driver_code],
+        stdout=_subprocess.PIPE,
+        stderr=_subprocess.PIPE,
+    ) as driver:
+        try:
+            deadline = time.monotonic() + 5.0
+            while not pid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert pid_file.is_file(), "grandchild pid file was not written"
+            os.kill(driver.pid, sig)
+            _stdout, stderr = driver.communicate(timeout=10.0)
+        finally:
+            if driver.poll() is None:
+                driver.kill()
+                driver.wait()
+
+        expected_exit = 128 + int(sig)
+        assert driver.returncode == expected_exit, stderr
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    _assert_process_gone(grandchild_pid)
 
 
 def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) -> None:

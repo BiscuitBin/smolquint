@@ -6,11 +6,13 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from types import FrameType
 from typing import Protocol
 
 from smolquint.errors import ToolExecutionError
@@ -19,6 +21,12 @@ DEFAULT_TERMINATE_GRACE_SECONDS = 2.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 2.0
 _POLL_INTERVAL_SECONDS = 0.02
 _KILL_WAIT_FLOOR_SECONDS = 1.0
+_FORWARDED_SIGNALS: tuple[signal.Signals, ...] = (
+    signal.SIGINT,
+    signal.SIGTERM,
+    signal.SIGHUP,
+)
+_SignalHandler = Callable[[int, FrameType | None], object] | int | None
 
 
 class StdioMode(StrEnum):
@@ -113,6 +121,25 @@ def _drain_pipes_bounded(proc: subprocess.Popen[str], drain_timeout: float) -> t
         return "", ""
 
 
+@contextlib.contextmanager
+def _forward_signals_to_group(pgid: int) -> Iterator[None]:
+    """Forward SIGINT/SIGTERM/SIGHUP to `pgid` while waiting on an inherited-stdio child."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _forward(signum: int, _frame: FrameType | None) -> None:
+        _signal_process_group(pgid, signum)
+
+    previous: list[tuple[signal.Signals, _SignalHandler]] = []
+    try:
+        previous.extend((sig, signal.signal(sig, _forward)) for sig in _FORWARDED_SIGNALS)
+        yield
+    finally:
+        for sig, handler in reversed(previous):
+            signal.signal(sig, handler)
+
+
 class SubprocessRunner:
     """Production process runner using `subprocess.Popen` in a dedicated session."""
 
@@ -199,7 +226,8 @@ class SubprocessRunner:
 
         with proc:
             try:
-                returncode = proc.wait(timeout=request.timeout_seconds)
+                with _forward_signals_to_group(proc.pid):
+                    returncode = proc.wait(timeout=request.timeout_seconds)
             except subprocess.TimeoutExpired:
                 _terminate_process_group(proc, self._terminate_grace_seconds)
                 return ProcessResult(

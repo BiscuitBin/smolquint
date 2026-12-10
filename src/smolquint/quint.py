@@ -5,7 +5,7 @@ import json
 import os
 import signal
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +17,18 @@ DEFAULT_TYPECHECK_TIMEOUT_SECONDS = 120.0
 DEFAULT_TEST_TIMEOUT_SECONDS = 120.0
 MINIMAL_POSIX_PATH = ("/usr/bin", "/bin")
 SIGNAL_EXIT_OFFSET = 128
+PASSTHROUGH_ENV_EXACT = frozenset(
+    {
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "COLUMNS",
+        "LINES",
+        "LANG",
+        "LC_ALL",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -52,21 +64,36 @@ def normalize_path(path: Path) -> str:
     return os.path.normpath(str(path.resolve()))
 
 
+def collect_passthrough_env(source_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return allow-listed terminal/locale variables from `source_env` (default `os.environ`)."""
+    active_env = os.environ if source_env is None else source_env
+    return {
+        key: value
+        for key, value in active_env.items()
+        if key in PASSTHROUGH_ENV_EXACT or key.startswith("LC_")
+    }
+
+
 def build_quint_env(
     *,
     home_dir: Path,
     tmp_dir: Path,
     quint_home: Path,
     extra_path_entries: Sequence[Path] = (),
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build a cleared child environment for Quint with normalized paths only."""
+    """Build a cleared child environment for Quint with normalized controlled paths."""
     path_parts = [*(normalize_path(entry) for entry in extra_path_entries), *MINIMAL_POSIX_PATH]
-    return {
-        "PATH": os.pathsep.join(path_parts),
-        "HOME": normalize_path(home_dir),
-        "TMPDIR": normalize_path(tmp_dir),
-        "QUINT_HOME": normalize_path(quint_home),
-    }
+    env = {} if extra_env is None else dict(extra_env)
+    env.update(
+        {
+            "PATH": os.pathsep.join(path_parts),
+            "HOME": normalize_path(home_dir),
+            "TMPDIR": normalize_path(tmp_dir),
+            "QUINT_HOME": normalize_path(quint_home),
+        }
+    )
+    return env
 
 
 def _describe_signal(signum: int) -> str:
@@ -152,7 +179,7 @@ def _interpret_test_report(
             tool_error=True,
         )
 
-    if stage == "testing" and failed_names:
+    if result.returncode == 1 and stage == "testing" and failed_names:
         return SpecTestResult(
             target=target,
             passed=False,
@@ -166,7 +193,7 @@ def _interpret_test_report(
         )
 
     stage_label = stage if isinstance(stage, str) and stage else "unknown"
-    detail = message_text or f"quint test failed in stage {stage_label!r}"
+    detail = message_text or f"quint test exited {result.returncode} in stage {stage_label!r}"
     return SpecTestResult(
         target=target,
         passed=False,
@@ -368,6 +395,7 @@ def run_quint_passthrough(
             home_dir=home_dir,
             tmp_dir=tmp_dir,
             quint_home=toolchain.quint_home,
+            extra_env=collect_passthrough_env(),
         )
         request = ProcessRequest(
             argv=(normalize_path(toolchain.binary), *args),
@@ -378,6 +406,13 @@ def run_quint_passthrough(
         )
         result = runner.run(request)
 
+    if result.timed_out:
+        detail = (
+            f"quint timed out after {timeout_seconds:g}s"
+            if timeout_seconds is not None
+            else "quint timed out"
+        )
+        raise ToolExecutionError(detail)
     if result.returncode < 0:
         return SIGNAL_EXIT_OFFSET + (-result.returncode)
     return result.returncode

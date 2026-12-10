@@ -86,13 +86,13 @@ class InitResult:
     spec_path: Path
 
 
-def find_project_root(start_dir: Path) -> Path:
-    """Walk upward from `start_dir` for `smolquint.toml`, or return `start_dir.resolve()`."""
+def find_project_root(start_dir: Path) -> Path | None:
+    """Walk upward from `start_dir` for `smolquint.toml`, returning None when none is found."""
     resolved = start_dir.resolve()
     for candidate in (resolved, *resolved.parents):
         if (candidate / CONFIG_FILENAME).is_file():
             return candidate
-    return resolved
+    return None
 
 
 def _path_occupied(path: Path) -> bool:

@@ -511,9 +511,11 @@ rule RecoverCorruptCachedEvaluator {
 
     @guidance
         -- When the managed extracted Rust evaluator entry is a symlink, a
-        -- non-directory, missing `quint_evaluator`, or fails manifest
-        -- verification, remove it without following symlinks and treat it as
-        -- a cache miss so a fresh verified download can recover.
+        -- non-directory, missing or extra directory/file/symlink, tampered or
+        -- escaping symlink, missing `quint_evaluator`, or fails manifest
+        -- verification, remove it under the per-artifact lock without
+        -- following symlinks and treat it as a cache miss so a fresh verified
+        -- download can recover.
 }
 
 rule DownloadPinnedEvaluatorSucceeds {
@@ -529,13 +531,16 @@ rule DownloadPinnedEvaluatorSucceeds {
     ensures: eval_cache.download_count = eval_cache.download_count + 1
 
     @guidance
-        -- Downloads the pinned Rust evaluator archive into private staging,
-        -- verifies its SHA-256 before extraction, extracts it under the single
-        -- archive safety policy (rejecting absolute paths, `..`, escaping
-        -- symlinks, hard links, and device/FIFO members while keeping
-        -- executable bits), verifies `quint_evaluator` is present and
-        -- executable, records its manifest, and atomically moves the directory
-        -- into the per-user cache. Nothing is written into the project tree.
+        -- Serializes per-artifact cache mutations under an exclusive
+        -- `fcntl.flock` lock, downloads the pinned Rust evaluator archive into
+        -- private staging, verifies its SHA-256 before extraction, extracts it
+        -- under the single archive safety policy (rejecting absolute paths,
+        -- `..`, escaping symlinks via `os.path.realpath` containment, hard
+        -- links, and device/FIFO members while keeping executable bits),
+        -- verifies `quint_evaluator` is present and executable, records its
+        -- complete manifest (directories, file digests, and symlinks), and
+        -- atomically moves the directory into the per-user cache. Nothing is
+        -- written into the project tree.
 }
 
 rule DownloadPinnedEvaluatorChecksumMismatch {
@@ -568,9 +573,9 @@ rule DownloadPinnedEvaluatorArchiveInvalid {
 
     @guidance
         -- Rejects unsafe or malformed archives (path traversal, escaping
-        -- symlinks, hard links, device/FIFO members, or missing
-        -- `quint_evaluator`), removes staging files, and leaves nothing usable
-        -- in the cache.
+        -- symlinks including chained realpath escapes, hard links, device/FIFO
+        -- members, or missing `quint_evaluator`), removes staging files, and
+        -- leaves nothing usable in the cache.
 }
 
 rule PrepareProjectQuintHome {
@@ -582,9 +587,10 @@ rule PrepareProjectQuintHome {
 
     @guidance
         -- Links `$QUINT_HOME/rust-evaluator-<evaluator_version>` inside the
-        -- project's managed `QUINT_HOME` directory (stored inside the per-user
-        -- cache, keyed per canonical project root) to the verified cached
-        -- Rust evaluator directory before any Quint process starts.
+        -- managed `QUINT_HOME` directory (stored inside the per-user cache,
+        -- keyed per canonical project root when `smolquint.toml` is found or
+        -- a fixed global key outside any project) to the verified cached Rust
+        -- evaluator directory before any Quint process starts.
 }
 
 rule CheckFailsOnDownloadError {
@@ -604,9 +610,9 @@ rule CheckFailsOnDownloadError {
     )
 
     @guidance
-        -- If a download fails after another process concurrently published a
-        -- valid tool at the target path, reuse that valid tool instead of
-        -- failing; otherwise fail without leaving a partial file.
+        -- Re-checks cache validity under the per-artifact lock so concurrent
+        -- callers reuse a valid entry published by a peer instead of deleting
+        -- or re-downloading it; otherwise fails without leaving a partial file.
 }
 
 rule CheckFailsOnChecksumMismatch {
@@ -752,12 +758,14 @@ rule CheckFailsAndReportsEveryTestResult {
 
     @guidance
         -- After all specs typecheck, runs every configured `[[tests]]` target
-        -- without aborting on the first failure. Decides pass/fail from the
-        -- exit code paired with `--out <file.json>` (never console prose
-        -- regexes): names every failing test from `failed` on test failure,
-        -- and reports missing/malformed `--out`, non-testing stage, zero
-        -- matched tests, launch errors, timeouts, or signal exits as tool
-        -- errors against that target, exiting 1.
+        -- without aborting on the first failure. Decides pass/fail strictly
+        -- from exit code plus `--out <file.json>` (never console prose
+        -- regexes): counts a run as spec test failure only when `returncode =
+        -- 1`, `stage = "testing"`, and `failed` is non-empty, naming every
+        -- failing test from `failed`; every other non-zero exit, missing or
+        -- malformed `--out`, non-testing stage, zero matched tests, launch
+        -- error, timeout, or signal exit is reported as a tool error against
+        -- that target, exiting 1.
 }
 
 rule RunQuintPassthroughSucceeds {
@@ -780,9 +788,10 @@ rule RunQuintPassthroughSucceeds {
         -- Executes the pinned Quint binary through the process seam in
         -- inherited-stdio mode (passing stdin, stdout, stderr byte for byte
         -- with no decoding and no wrapper banners), forwarding all arguments
-        -- verbatim (including `--help`, `--version`, and `--`) inside a
-        -- cleared environment (`PATH`, `HOME`, `TMPDIR`, and the project's
-        -- pre-populated `QUINT_HOME`), and returning exit code 0.
+        -- verbatim (including `--help`, `--version`, and `--`) and forwarding
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group inside a
+        -- controlled environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`, plus
+        -- allow-listed terminal/locale variables), and returning exit code 0.
 }
 
 rule RunQuintPassthroughNonZero {
@@ -874,8 +883,8 @@ rule QuintFailsOnToolError {
     )
 
     @guidance
-        -- When Quint cannot be launched, writes a clear error to stderr and
-        -- exits 1.
+        -- When Quint cannot be launched or times out, writes a clear error to
+        -- stderr and exits 1.
 }
 
 rule DoctorReportsSupportedHost {
@@ -907,11 +916,11 @@ rule DoctorReportsSupportedHost {
         -- (`lstat` regular-file check plus `O_NOFOLLOW | O_NONBLOCK` and
         -- `fstat`) so FIFOs or symlinks are reported as `corrupt` without
         -- blocking. Reports platform, virtualization availability via the
-        -- probe seam, each pinned tool's installation and pin-match status
-        -- (`missing`, `valid`, or `corrupt`), and whether `check`, `verify`,
-        -- and `studio` can run on this host. Writes human-readable text by
-        -- default or structured JSON when `--json` is passed, writes nothing
-        -- to stderr, and exits 0.
+        -- probe seam, each pinned tool's installation, pin-match status
+        -- (`missing`, `valid`, or `corrupt`), and diagnostic `reason` when
+        -- corrupt, and whether `check`, `verify`, and `studio` can run on this
+        -- host. Writes human-readable text by default or structured JSON when
+        -- `--json` is passed, writes nothing to stderr, and exits 0.
 }
 
 rule DoctorReportsSupportedHostCacheError {

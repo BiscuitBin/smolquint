@@ -385,7 +385,12 @@ def test_cli_check_fails_on_checksum_mismatch_and_leaves_no_usable_file(
     assert result.exit_code == 1
     assert "Checksum mismatch" in result.stderr
     assert proc_runner.calls == []
-    assert not any(p.is_file() for p in runtime.cache_dir.rglob("*") if runtime.cache_dir.exists())
+    cached_non_lock_files = [
+        p
+        for p in runtime.cache_dir.rglob("*")
+        if p.is_file() and p.relative_to(runtime.cache_dir).parts[0] != "locks"
+    ]
+    assert cached_non_lock_files == []
 
 
 def test_cli_check_reports_download_platform_and_tool_errors(

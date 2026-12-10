@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 import smolquint
 import smolquint.cli as cli_module
-from smolquint.cache import CacheState, ToolCache
+from smolquint.cache import CacheInspection, CacheState, ToolCache
 from smolquint.capabilities import (
     Feature,
     SystemVirtualizationProbe,
@@ -384,11 +384,13 @@ def _assert_doctor_json_v1_shape(payload: dict[str, object]) -> None:
             "installed",
             "matches_pin",
             "state",
+            "reason",
             "error",
         }
         assert item["state"] in {"missing", "valid", "corrupt", "error"}
         assert isinstance(item["installed"], bool)
         assert isinstance(item["matches_pin"], bool)
+        assert item["reason"] is None or isinstance(item["reason"], str)
 
     features = payload["features"]
     assert isinstance(features, dict)
@@ -476,6 +478,7 @@ def test_doctor_macos_arm64_with_virtualization_and_installed_valid_tool(
                 "installed": True,
                 "matches_pin": True,
                 "state": "valid",
+                "reason": None,
                 "error": None,
             },
             {
@@ -491,6 +494,7 @@ def test_doctor_macos_arm64_with_virtualization_and_installed_valid_tool(
                 "installed": False,
                 "matches_pin": False,
                 "state": "missing",
+                "reason": None,
                 "error": None,
             },
         ],
@@ -591,7 +595,8 @@ def test_doctor_linux_without_virtualization_and_corrupt_cached_tool(
     assert "Virtualization: unavailable" in human.stdout
     assert "installed: yes" in human.stdout
     assert "matches pin: no" in human.stdout
-    assert "corrupt" in human.stdout
+    assert "corrupt:" in human.stdout
+    assert "checksum" in human.stdout.lower()
 
     machine = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
     assert machine.exit_code == 0, machine.output
@@ -603,6 +608,8 @@ def test_doctor_linux_without_virtualization_and_corrupt_cached_tool(
     assert payload["tools"][0]["installed"] is True
     assert payload["tools"][0]["matches_pin"] is False
     assert payload["tools"][0]["state"] == "corrupt"
+    assert isinstance(payload["tools"][0]["reason"], str)
+    assert "checksum" in payload["tools"][0]["reason"].lower()
     assert payload["tools"][0]["error"] is None
     assert payload["features"]["check"]["available"] is True
     assert payload["features"]["verify"]["available"] is True
@@ -758,10 +765,15 @@ def test_doctor_routes_inspection_through_tool_cache_inspect(
     runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
     observed: list[str] = []
 
-    def fake_inspect(self: ToolCache, pin: ArtifactPin) -> CacheState:
+    def fake_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
         del self
         observed.append(pin.name)
-        return CacheState.VALID
+        if pin.name == "rust-evaluator":
+            return CacheInspection(
+                state=CacheState.CORRUPT,
+                reason="unexpected file in archive: stray.txt",
+            )
+        return CacheInspection(state=CacheState.VALID)
 
     monkeypatch.setattr(ToolCache, "inspect", fake_inspect)
 
@@ -769,7 +781,9 @@ def test_doctor_routes_inspection_through_tool_cache_inspect(
 
     assert observed == ["quint", "rust-evaluator"]
     assert report.tools[0].state is ToolState.VALID
-    assert report.tools[1].state is ToolState.VALID
+    assert report.tools[0].reason is None
+    assert report.tools[1].state is ToolState.CORRUPT
+    assert report.tools[1].reason == "unexpected file in archive: stray.txt"
     assert report.has_errors is False
 
 
