@@ -49,11 +49,14 @@ def test_justfile_has_live_recipe_excluded_from_check() -> None:
 
 
 def test_live_fixture_project_has_valid_config_and_existing_specs() -> None:
-    """The committed fixture project loads cleanly and all declared specs exist on disk."""
+    """The committed fixture project loads cleanly and all declared specs and tests exist."""
     cfg = load_config(LIVE_FIXTURE_DIR)
     assert cfg.specs
+    assert cfg.tests
     for spec in cfg.specs:
         assert (cfg.root / spec).is_file(), f"missing fixture spec: {spec}"
+    for target in cfg.tests:
+        assert (cfg.root / target.spec).is_file(), f"missing fixture test spec: {target.spec}"
 
 
 def test_live_workflow_is_non_required_read_only_and_covers_both_platforms() -> None:
@@ -92,14 +95,15 @@ def test_live_workflow_is_non_required_read_only_and_covers_both_platforms() -> 
     assert third_party_uses
 
 
-def test_ticket_03_decision_records_exist_and_are_indexed() -> None:
-    """Decision records 0012-0015 exist and appear in docs/decisions/README.md."""
+def test_ticket_03_and_04_decision_records_exist_and_are_indexed() -> None:
+    """Decision records 0012-0016 exist and appear in docs/decisions/README.md."""
     index = (DECISIONS_DIR / "README.md").read_text(encoding="utf-8")
     expected_records = (
         "0012-smolquint-toml-config.md",
         "0013-per-user-tool-cache.md",
         "0014-single-shipped-pin-set.md",
         "0015-process-and-download-seams.md",
+        "0016-quint-passthrough-evaluator-and-spec-tests.md",
     )
     for filename in expected_records:
         assert (DECISIONS_DIR / filename).is_file(), f"missing decision record {filename}"
@@ -147,3 +151,5 @@ def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
     script_text = script_path.read_text(encoding="utf-8")
     assert "cold-cache-" in script_text
     assert "empty-offline-cache" in script_text
+    assert "quint_evaluator" in script_text
+    assert "brokenTest" in script_text

@@ -102,7 +102,7 @@ audit *args:
 
 # ------------------------------------------------------------------- live ---
 
-# Download the pinned Quint binary and run real typechecks on a fixture project.
+# Download pinned Quint + Rust evaluator and run live passthrough, typecheck, and spec tests.
 # Requires network access, so it is intentionally excluded from `just check`.
 live *args:
     uv run --frozen python scripts/live_smoke.py ${1+"$@"}

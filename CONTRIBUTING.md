@@ -67,7 +67,7 @@ Run `just audit` to check locked dependencies in `uv.lock` against OSV (`uv audi
 
 ### Live Quint smoke checks
 
-Run `just live` to download the pinned Quint binary over HTTPS into a temporary cache and run real `smolquint init` and `smolquint check` checks against the fixture project (`fixtures/basic/`). Because it requires network access, `just live` is excluded from the offline `just check` gate. [.github/workflows/live.yml](.github/workflows/live.yml) runs `just live` on Linux x86_64 and macOS arm64 as a non-required workflow. See [decision 0015](docs/decisions/0015-process-and-download-seams.md).
+Run `just live` to download the pinned Quint binary and Rust evaluator over HTTPS into a temporary cache and run real `smolquint init`, `smolquint quint`, and `smolquint check` checks (including passing and failing typechecks and spec tests) against the fixture project (`fixtures/basic/`). Because it requires network access, `just live` is excluded from the offline `just check` gate. [.github/workflows/live.yml](.github/workflows/live.yml) runs `just live` on Linux x86_64 and macOS arm64 as a non-required workflow. See [decision 0015](docs/decisions/0015-process-and-download-seams.md) and [decision 0016](docs/decisions/0016-quint-passthrough-evaluator-and-spec-tests.md).
 
 ## Secondary worktrees
 

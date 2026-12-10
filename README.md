@@ -4,7 +4,7 @@
 
 ## Status
 
-Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec), `smolquint check` (installing the release-pinned Quint binary into a per-user cache with SHA-256 verification and typechecking every configured spec), and `--version` / `version` (`smolquint.__version__`). Spec tests, Apalache verification, Quint Studio, and VM features are not built yet.
+Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec with a passing test), `smolquint quint …` (passing any command through to the pinned Quint binary with an isolated project `QUINT_HOME` and pre-installed Rust evaluator), `smolquint check` (installing the release-pinned Quint binary and Rust evaluator into a per-user cache with SHA-256 verification, typechecking every configured spec, and running configured `[[tests]]` targets), and `--version` / `version` (`smolquint.__version__`). Apalache verification, `doctor`, Quint Studio, and VM features are not built yet.
 
 ## Usage
 
@@ -13,10 +13,12 @@ In any project directory (Python or not):
 ```sh
 smolquint init
 smolquint check
+smolquint quint --version
 ```
 
-- `smolquint init` writes `smolquint.toml` and `specs/counter.qnt`, and refuses to overwrite an existing config or starter spec.
-- `smolquint check` downloads the single release-pinned Quint binary for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies its SHA-256 digest before use, reuses the cache on later runs, and typechecks every spec listed in `smolquint.toml`.
+- `smolquint init` writes `smolquint.toml` (with a starter `[[tests]]` target) and `specs/counter.qnt`, and refuses to overwrite an existing config or starter spec.
+- `smolquint quint …` runs the release-pinned Quint binary directly with arguments, stdin/stdout/stderr, and exit code passed through unchanged inside a clean environment and an isolated per-project `QUINT_HOME` pre-populated with the pinned Rust evaluator.
+- `smolquint check` downloads the single release-pinned Quint binary and Rust evaluator for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies SHA-256 digests before use, reuses the cache on later runs, typechecks every spec listed in `smolquint.toml`, and runs every configured `[[tests]]` target via `quint test`.
 
 ## Run from source
 
@@ -40,7 +42,7 @@ Run the offline check suite after `just initialize`:
 just check
 ```
 
-To run the online live smoke check (downloading the real pinned Quint binary and typechecking the fixture project outside the worktree):
+To run the online live smoke check (downloading the real pinned Quint binary and Rust evaluator and running passthrough, typecheck, and passing/failing spec tests against the fixture project outside the worktree):
 
 ```sh
 just live
