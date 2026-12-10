@@ -9,6 +9,8 @@ init = "init"
 step = "step"
 max_steps = 5
 invariants = ["bounded_ok"]
+canary = "canary_reaches_one"
+witnesses = ["reached_cap"]
 
 [[verify.instances]]
 name = "counter_violated"
@@ -18,3 +20,4 @@ init = "init"
 step = "step"
 max_steps = 5
 invariants = ["too_small"]
+canary = "canary_reaches_one"

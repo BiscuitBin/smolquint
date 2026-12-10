@@ -21,6 +21,7 @@ from smolquint.quint import SpecTestResult, TypecheckSpecResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
+    VerifyCheckKind,
     VerifyCheckResult,
     VerifyOutcome,
     VerifyReport,
@@ -73,7 +74,11 @@ def _format_verify_details(result: VerifyCheckResult) -> str:
     parts: list[str] = []
     if result.detail:
         parts.append(result.detail)
-    if result.invariants and result.outcome is VerifyOutcome.VIOLATED:
+    if (
+        result.kind is VerifyCheckKind.INSTANCE
+        and result.invariants
+        and result.outcome is VerifyOutcome.VIOLATED
+    ):
         parts.append(f"invariants: {', '.join(result.invariants)}")
     if result.stderr.strip():
         parts.append(result.stderr.strip())

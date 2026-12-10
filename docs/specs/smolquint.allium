@@ -24,12 +24,13 @@
 --     files into non-Python projects.
 --   - `--version` flag and `version` subcommand (`smolquint <version>`, exit 0).
 --   - `smolquint init`: writes `smolquint.toml` (with a starter `[[tests]]`
---     target and a starter `[[verify.instances]]` entry) and a starter spec
---     (`specs/counter.qnt`) that typechecks, passes its starter spec test, and
---     holds under `smolquint verify`, using exclusive creation (never
---     truncating concurrent files, rolling back only files created by the
---     current run on failure), enforcing project containment on the starter
---     spec path, and refusing to overwrite an existing config or starter spec.
+--     target and a starter `[[verify.instances]]` entry including its canary
+--     and witness) and a starter spec (`specs/counter.qnt`) that typechecks,
+--     passes its starter spec test, and holds under `smolquint verify`, using
+--     exclusive creation (never truncating concurrent files, rolling back only
+--     files created by the current run on failure), enforcing project
+--     containment on the starter spec path, and refusing to overwrite an
+--     existing config or starter spec.
 --   - `smolquint quint ...`: resolves the project root (nearest ancestor with
 --     `smolquint.toml`, or a global cache key when outside any project), refuses
 --     cache directories inside a discovered project root, resolves the shipped
@@ -55,23 +56,30 @@
 --     and reporting every per-spec or per-target tool error.
 --   - `smolquint verify`: validates explicit `[[verify.instances]]` config in
 --     `smolquint.toml` (name, spec, main module, init, step, max_steps,
---     invariants as Quint identifiers with qualified names allowed and literals
---     or expressions rejected, and optional timeout), checks every instance
---     spec exists on disk, installs and verifies the pinned Quint binary,
---     Eclipse Temurin 21 JRE archive, and Apalache archive through the shared
---     locked `ToolCache.ensure_archive` implementation and links Apalache into
---     the managed `QUINT_HOME` (`apalache-dist-<version>`) via the generic
+--     invariants, required `canary` distinct from `invariants`, optional
+--     `witnesses`, all as Quint identifiers with qualified names allowed and
+--     literals or expressions rejected, and optional timeout), checks every
+--     instance spec exists on disk, installs and verifies the pinned Quint
+--     binary, Rust evaluator archive, Eclipse Temurin 21 JRE archive, and
+--     Apalache archive through the shared locked `ToolCache.ensure_archive`
+--     implementation and links both `rust-evaluator-<version>` and
+--     `apalache-dist-<version>` into the managed `QUINT_HOME` via the generic
 --     `link_into_quint_home` helper, starts the pinned Apalache server directly
---     (`apalache-mc server --port=<port>`) in its own process group, waits
---     until that process owns the TCP listener, retries fresh ports on bind
---     conflicts under one shared monotonic per-instance deadline (keeping
+--     (`apalache-mc server --port=<port>`) in its own process group per check,
+--     waits until that process owns the TCP listener, retries fresh ports on
+--     bind conflicts under one shared monotonic per-check deadline (keeping
 --     teardown separately bounded), runs `quint verify` against that server in
---     an isolated temporary directory, converts port-allocation or
---     temp-workspace setup errors into per-instance tool errors while
---     continuing remaining instances, tears down Quint and Apalache process
---     groups with deferred whole-command `SIGINT`/`SIGTERM` cancellation so
---     registration and `SIGKILL` escalation cannot be interrupted, requires a
---     non-empty trace for counterexamples, and distinguishes violations
+--     an isolated temporary directory for the instance invariants, its canary
+--     (single `--invariant=<canary>`, passing only on a verified violation with
+--     a non-empty trace — never on a deadlock, missing trace, or tool error),
+--     and each configured witness (`--no-invariant --observation=<witness>`,
+--     passing only when `status == "observed"` and its own name is in `reached`),
+--     converts port-allocation or temp-workspace setup errors into per-check
+--     tool errors while continuing remaining checks, tears down Quint and
+--     Apalache process groups with deferred whole-command `SIGINT`/`SIGTERM`
+--     cancellation so registration and `SIGKILL` escalation cannot be
+--     interrupted, requires a non-empty trace for counterexamples, reports which
+--     instance, canary, or witness failed and why, and distinguishes violations
 --     (exit 1) from tool/config/install errors (exit 3).
 --   - `smolquint doctor`: read-only diagnostic command (human-readable or
 --     `--json`) reporting the host platform, hardware virtualization
@@ -85,7 +93,7 @@
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
---   canary/witness/mutant verification checks, split CI verification receipts,
+--   mutant verification checks, split CI verification receipts,
 --   Quint Studio execution, and VM behaviour.
 --
 -- Vocabulary
@@ -110,15 +118,23 @@
 --     no user-level Quint state leaks in.
 --   verify instance: an explicitly declared model-checking target in
 --     `smolquint.toml` naming its spec, main module, init, step, max steps,
---     and invariants.
+--     invariants, required canary invariant, and optional witness observations.
+--   canary: an explicitly declared Quint invariant on a verify instance that
+--     must fail with a verified counterexample and non-empty trace to prove the
+--     instance is not vacuous.
+--   witness: an explicitly declared Quint observation on a verify instance
+--     that must be observed (with its own name in `reached`) to prove expected
+--     states are reachable.
 --   virtualization probe: seam reporting whether host hardware virtualization
 --     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
 --
 -- Black box functions (pure): installed_version, format_version_line,
 -- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin,
 -- shipped_jre_pin, shipped_apalache_pin, verify_sha256, host_matches_platform,
--- tool_cache_state, instance_check_id, allocate_free_port,
--- classify_instance_outcome.
+-- tool_cache_state, instance_check_id, canary_check_id, witness_check_id,
+-- allocate_free_port, allocate_canary_port, allocate_witness_port,
+-- classify_instance_outcome, classify_canary_outcome,
+-- classify_witness_outcome.
 -- Their contracts are stated where they are used.
 
 ------------------------------------------------------------
@@ -153,7 +169,7 @@ enum CheckOutcome {
     | archive_error
 }
 
-enum VerifyCheckKind { instance }
+enum VerifyCheckKind { instance | canary | witness }
 
 enum VerifyRawStatus {
     ok
@@ -264,7 +280,18 @@ entity VerifyInstance {
     step_action: String
     max_steps: Integer
     invariants: Set<String>
+    canary: String
     expected_raw_status: VerifyRawStatus
+    expected_canary_raw_status: VerifyRawStatus
+    canary_has_trace: Boolean
+    witnesses: Set<VerifyWitness>
+}
+
+-- An explicitly configured witness observation on a verify instance.
+entity VerifyWitness {
+    name: String
+    expected_raw_status: VerifyRawStatus
+    observed_in_reached: Boolean
 }
 
 -- A per-user cached Quint binary keyed by version, platform, and SHA-256.
@@ -463,6 +490,11 @@ rule InitProject {
         expected_outcome: passed,
         failed_test_names: {}
     )
+    ensures: starter_witness = VerifyWitness.created(
+        name: "reached_three",
+        expected_raw_status: observed,
+        observed_in_reached: true
+    )
     ensures: starter_verify = VerifyInstance.created(
         project: project,
         name: "counter_non_negative",
@@ -472,7 +504,11 @@ rule InitProject {
         step_action: "step",
         max_steps: 5,
         invariants: {"non_negative"},
-        expected_raw_status: ok
+        canary: "canary_counter_moves",
+        expected_raw_status: ok,
+        expected_canary_raw_status: violation,
+        canary_has_trace: true,
+        witnesses: {starter_witness}
     )
     ensures: project.specs = {starter}
     ensures: project.test_targets = {starter_test}
@@ -486,15 +522,17 @@ rule InitProject {
     )
 
     @guidance
-        -- Writes `specs/counter.qnt` (containing a passing starter test and
-        -- holding invariant `non_negative`) and `smolquint.toml` (declaring
-        -- `specs`, a starter `[[tests]]` entry, and a starter
-        -- `[[verify.instances]]` entry `counter_non_negative`) using exclusive
-        -- creation (open mode "x") so concurrent files are never truncated,
-        -- rolling back only files created by this invocation if the second
-        -- write fails. Works identically in Python and non-Python projects
-        -- without creating a Python manifest or virtual environment. Prints
-        -- created paths to stdout, writes nothing to stderr, and exits 0.
+        -- Writes `specs/counter.qnt` (containing a passing starter test,
+        -- holding invariant `non_negative`, failing canary
+        -- `canary_counter_moves`, and reachable witness `reached_three`) and
+        -- `smolquint.toml` (declaring `specs`, a starter `[[tests]]` entry,
+        -- and a starter `[[verify.instances]]` entry `counter_non_negative`
+        -- with its canary and witness) using exclusive creation (open mode
+        -- "x") so concurrent files are never truncated, rolling back only
+        -- files created by this invocation if the second write fails. Works
+        -- identically in Python and non-Python projects without creating a
+        -- Python manifest or virtual environment. Prints created paths to
+        -- stdout, writes nothing to stderr, and exits 0.
 }
 
 rule RefuseInitWhenStarterEscapesProject {
@@ -1255,9 +1293,11 @@ rule VerifyFailsOnInvalidOrEmptyConfig {
         -- Fails with exit code 3 before downloading or running any tool when
         -- `smolquint.toml` is missing/invalid, `[verify]` contains invalid or
         -- unknown fields, an instance lacks `name`, `spec`, `main`, `init`,
-        -- `step`, `max_steps`, or non-empty `invariants`, any Quint symbol is
-        -- a literal/keyword/expression rather than a Quint identifier (or
-        -- `::`-qualified identifier), or no verify instances are configured.
+        -- `step`, `max_steps`, non-empty `invariants`, or `canary`, `canary`
+        -- overlaps `invariants`, `witnesses` contains duplicates or invalid
+        -- entries, any Quint symbol is a literal/keyword/expression rather
+        -- than a Quint identifier (or `::`-qualified identifier), or no verify
+        -- instances are configured.
 }
 
 rule VerifyFailsOnMissingSpec {
@@ -1376,7 +1416,10 @@ rule VerifyPassesWhenAllInstancesHold {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
-    requires: for inst in project.verify_instances: classify_instance_outcome(inst.expected_raw_status) = held
+    requires: for inst in project.verify_instances:
+        classify_instance_outcome(inst.expected_raw_status) = held
+        and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = held
+        and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = held)
     ensures: inv = VerifyInvocation.created(
         operator: operator,
         project: project,
@@ -1395,25 +1438,51 @@ rule VerifyPassesWhenAllInstancesHold {
                 port: allocate_free_port(inst),
                 server_stopped: true
             )
+    ensures:
+        for inst in project.verify_instances:
+            VerifyCheckResult.created(
+                invocation: inv,
+                check_id: canary_check_id(inst.name, inst.canary),
+                kind: canary,
+                instance: inst,
+                outcome: held,
+                raw_status: inst.expected_canary_raw_status,
+                port: allocate_canary_port(inst),
+                server_stopped: true
+            )
+    ensures:
+        for inst in project.verify_instances:
+            for w in inst.witnesses:
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: witness_check_id(inst.name, w.name),
+                    kind: witness,
+                    instance: inst,
+                    outcome: held,
+                    raw_status: w.expected_raw_status,
+                    port: allocate_witness_port(w),
+                    server_stopped: true
+                )
 
     @guidance
-        -- For each configured instance, computes one shared monotonic deadline
-        -- (`timeout_seconds`), allocates a fresh loopback port, starts the
-        -- pinned `apalache-mc server --port=<port>` directly (JRE first on
-        -- `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`, and the project's
-        -- managed `QUINT_HOME` in the per-user cache with
+        -- For each configured instance, runs three check kinds independently
+        -- (the instance invariants, its required canary with exactly one
+        -- `--invariant=<canary>`, and each configured witness with
+        -- `--no-invariant --observation=<witness>`). Each check computes one
+        -- shared monotonic deadline (`timeout_seconds`), allocates a fresh
+        -- loopback port, starts the pinned `apalache-mc server --port=<port>`
+        -- directly (JRE first on `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`,
+        -- and the project's managed `QUINT_HOME` in the per-user cache with
         -- `apalache-dist-<version>` linked via `link_into_quint_home`), waits
-        -- until that server process group owns the TCP listener (probing Linux
-        -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
-        -- instance budget, surfacing probe launch failures directly as tool
-        -- errors), retries bounded fresh ports on bind conflict while the
-        -- shared deadline has time remaining, runs
-        -- `quint verify --server-endpoint=127.0.0.1:<port>` while supervising
-        -- the owned Apalache server (if the server exits or loses ownership of
-        -- the port during Quint's run, stops Quint immediately and classifies
-        -- the attempt as `tool_error`), stops both Quint and Apalache process
-        -- groups under separately bounded teardown, and exits 0 when every
-        -- instance reports `stage == "verifying"` and `status == "ok"`.
+        -- until that server process group owns the TCP listener, retries
+        -- bounded fresh ports on bind conflict while the shared deadline has
+        -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
+        -- while supervising the owned Apalache server, stops both Quint and
+        -- Apalache process groups under separately bounded teardown, and exits
+        -- 0 only when every instance reports `status == "ok"`, every canary
+        -- reports a verified counterexample violation (`status == "violation"`,
+        -- `"found a counterexample"`, non-empty `trace`), and every witness
+        -- reports `status == "observed"` with its own name in `reached`.
 }
 
 rule VerifyReportsViolationWithDistinctExitCode {
@@ -1425,8 +1494,15 @@ rule VerifyReportsViolationWithDistinctExitCode {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
-    requires: for inst in project.verify_instances: classify_instance_outcome(inst.expected_raw_status) != tool_error
-    requires: exists inst in project.verify_instances with classify_instance_outcome(inst.expected_raw_status) = violated
+    requires: for inst in project.verify_instances:
+        classify_instance_outcome(inst.expected_raw_status) != tool_error
+        and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) != tool_error
+        and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) != tool_error)
+    requires: exists inst in project.verify_instances with (
+        classify_instance_outcome(inst.expected_raw_status) = violated
+        or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = violated
+        or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = violated)
+    )
     ensures: inv = VerifyInvocation.created(
         operator: operator,
         project: project,
@@ -1445,14 +1521,39 @@ rule VerifyReportsViolationWithDistinctExitCode {
                 port: allocate_free_port(inst),
                 server_stopped: true
             )
+    ensures:
+        for inst in project.verify_instances:
+            VerifyCheckResult.created(
+                invocation: inv,
+                check_id: canary_check_id(inst.name, inst.canary),
+                kind: canary,
+                instance: inst,
+                outcome: classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace),
+                raw_status: inst.expected_canary_raw_status,
+                port: allocate_canary_port(inst),
+                server_stopped: true
+            )
+    ensures:
+        for inst in project.verify_instances:
+            for w in inst.witnesses:
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: witness_check_id(inst.name, w.name),
+                    kind: witness,
+                    instance: inst,
+                    outcome: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached),
+                    raw_status: w.expected_raw_status,
+                    port: allocate_witness_port(w),
+                    server_stopped: true
+                )
 
     @guidance
-        -- Runs every configured instance without aborting early, requires a
-        -- non-empty `trace` for counterexample violations, reports each
-        -- holding and violated instance (distinguishing counterexamples from
-        -- deadlocks in `raw_status` and diagnostics), stops each Apalache
-        -- server process group, and exits 1 (distinct from exit 3 for tool
-        -- errors).
+        -- Runs every configured instance, canary, and witness check without
+        -- aborting early. Fails with exit 1 (distinct from exit 3 for tool
+        -- errors) when any instance invariant is violated or deadlocked, when
+        -- any canary holds (vacuous instance) or deadlocks instead of finding
+        -- a counterexample, or when any witness is not observed or deadlocks,
+        -- naming the exact failing instance, canary, or witness and why.
 }
 
 rule VerifyReportsToolErrorWithDistinctExitCode {
@@ -1464,7 +1565,11 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
-    requires: exists inst in project.verify_instances with classify_instance_outcome(inst.expected_raw_status) = tool_error
+    requires: exists inst in project.verify_instances with (
+        classify_instance_outcome(inst.expected_raw_status) = tool_error
+        or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = tool_error
+        or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = tool_error)
+    )
     ensures: inv = VerifyInvocation.created(
         operator: operator,
         project: project,
@@ -1483,17 +1588,44 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                 port: allocate_free_port(inst),
                 server_stopped: true
             )
+    ensures:
+        for inst in project.verify_instances:
+            VerifyCheckResult.created(
+                invocation: inv,
+                check_id: canary_check_id(inst.name, inst.canary),
+                kind: canary,
+                instance: inst,
+                outcome: classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace),
+                raw_status: inst.expected_canary_raw_status,
+                port: allocate_canary_port(inst),
+                server_stopped: true
+            )
+    ensures:
+        for inst in project.verify_instances:
+            for w in inst.witnesses:
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: witness_check_id(inst.name, w.name),
+                    kind: witness,
+                    instance: inst,
+                    outcome: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached),
+                    raw_status: w.expected_raw_status,
+                    port: allocate_witness_port(w),
+                    server_stopped: true
+                )
 
     @guidance
-        -- Runs every configured instance without aborting early, reports each
-        -- instance's held, violated, or tool-error result distinctly (covering
-        -- per-instance port-allocation or temp-workspace setup errors, spec
-        -- load/parse/typecheck errors, Apalache backend or server startup
-        -- failures, counterexample reports lacking a non-empty trace,
-        -- unexpected `--out` statuses such as `observed`, missing/malformed
-        -- `--out`, shared-deadline timeouts, signal exits, launch errors, and
-        -- exhausted port retries), stops every Apalache server process group,
-        -- and exits 3 so tool errors are never masked as clean violations.
+        -- Runs every configured instance, canary, and witness check without
+        -- aborting early, never counting a tool error in a canary or witness
+        -- run as the expected result. Reports each check's held, violated, or
+        -- tool-error result distinctly (covering setup errors, type/argument
+        -- errors such as missing canary/witness symbols, Apalache failures,
+        -- counterexamples lacking a non-empty trace, `status == "observed"`
+        -- missing the witness's own name from `reached`, unexpected statuses,
+        -- missing/malformed `--out`, timeouts, signal exits, launch errors,
+        -- and exhausted port retries), stops every Apalache server process
+        -- group, and exits 3 so tool errors are never masked as clean
+        -- violations or passing canaries/witnesses.
 }
 
 ------------------------------------------------------------
@@ -1557,7 +1689,7 @@ invariant VerifyResultsAlwaysStopServer {
 
 invariant VerifyInstancesExplicitlyConfigured {
     for inst in VerifyInstances:
-        inst.max_steps >= 0 and inst.invariants.count > 0
+        inst.max_steps >= 0 and inst.invariants.count > 0 and not (inst.canary in inst.invariants)
 }
 
 invariant SupportedInstallRoutes {
@@ -1659,9 +1791,9 @@ surface CliCommands {
         -- path, creates files exclusively without truncating concurrent files,
         -- rolls back only its own files on partial failure, never overwrites
         -- an existing `smolquint.toml` or starter spec, and creates a starter
-        -- spec and config (`specs`, `[[tests]]`, and `[[verify.instances]]`)
-        -- that pass `quint typecheck`, the starter spec test, and
-        -- `smolquint verify`.
+        -- spec and config (`specs`, `[[tests]]`, and `[[verify.instances]]`
+        -- with its canary and witness) that pass `quint typecheck`, the
+        -- starter spec test, and `smolquint verify`.
 
     @guarantee PinnedCacheIsolation
         -- `smolquint check`, `smolquint quint`, and `smolquint verify` refuse
@@ -1705,33 +1837,41 @@ surface CliCommands {
     @guarantee VerifyExplicitConfig
         -- `smolquint verify` reads verification instances exclusively from
         -- explicit `[[verify.instances]]` entries in `smolquint.toml` (each
-        -- naming its `name`, `spec`, `main`, `init`, `step`, `max_steps`, and
-        -- `invariants` as valid Quint identifiers or qualified names, rejecting
-        -- literals and expressions) without relying on naming conventions.
+        -- naming its `name`, `spec`, `main`, `init`, `step`, `max_steps`,
+        -- `invariants`, required `canary` distinct from `invariants`, and
+        -- optional `witnesses` as valid Quint identifiers or qualified names,
+        -- rejecting literals and expressions) without relying on naming
+        -- conventions.
 
     @guarantee VerifyPerRunPortAndTeardown
-        -- Each verify instance uses one shared monotonic deadline, opens child
-        -- capture files inside its guarded startup block, starts the pinned
-        -- `apalache-mc server --port=<port>` directly in its own process
-        -- group, verifies that process owns the TCP listener (using Linux
-        -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
-        -- budget, reporting probe launch errors directly), supervises the
-        -- owned server while `quint verify` runs (stopping Quint and
-        -- classifying as `tool_error` if the server exits or loses port
-        -- ownership), retries bounded fresh ports on bind conflict while
-        -- deadline remains, turns setup failures into per-instance tool
-        -- errors, and stops both Quint and Apalache process groups under
-        -- separately bounded teardown with whole-command deferred
+        -- Each verify check (instance, canary, or witness) uses one shared
+        -- monotonic deadline, opens child capture files inside its guarded
+        -- startup block, starts the pinned `apalache-mc server --port=<port>`
+        -- directly in its own process group, verifies that process owns the
+        -- TCP listener (using Linux `/proc` or `/usr/sbin/lsof` by absolute
+        -- path capped at the remaining budget, reporting probe launch errors
+        -- directly), supervises the owned server while `quint verify` runs
+        -- (stopping Quint and classifying as `tool_error` if the server exits
+        -- or loses port ownership), retries bounded fresh ports on bind
+        -- conflict while deadline remains, turns setup failures into
+        -- per-check tool errors, and stops both Quint and Apalache process
+        -- groups under separately bounded teardown with whole-command deferred
         -- `SIGINT`/`SIGTERM`/`SIGHUP` cancellation so registration and
         -- `SIGKILL` escalation cannot be interrupted.
 
     @guarantee VerifyDistinctViolationAndToolError
-        -- `smolquint verify` classifies results from Quint's exit code paired
-        -- with `--out` JSON (requiring a non-empty trace for counterexamples),
-        -- reports every check through a uniform check-kind result model, and
-        -- exits 0 when all checks hold, 1 when violations occur with no tool
-        -- errors, and 3 on any tool, config, install, setup, or interruption
-        -- error (reserving 2 for CLI usage errors).
+        -- `smolquint verify` runs each canary with a single
+        -- `--invariant=<canary>` (passing only on a verified violation with
+        -- `"found a counterexample"` and non-empty `trace`; never on a
+        -- deadlock, missing trace, or tool error) and each witness with
+        -- `--no-invariant --observation=<witness>` (passing only when
+        -- `status == "observed"` and its own name is in `reached`), classifies
+        -- results from Quint's exit code paired with `--out` JSON, reports
+        -- every check through a uniform check-kind result model naming which
+        -- instance, canary, or witness failed and why, and exits 0 when all
+        -- checks hold, 1 when violations occur with no tool errors, and 3 on
+        -- any tool, config, install, setup, or interruption error (reserving 2
+        -- for CLI usage errors).
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,
@@ -1865,6 +2005,8 @@ surface VerifyInstanceView {
         instance.step_action
         instance.max_steps
         instance.invariants
+        instance.canary
+        instance.witnesses
 }
 
 surface CacheStatus {

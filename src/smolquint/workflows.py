@@ -25,7 +25,7 @@ from smolquint.quint import (
     run_spec_test,
     typecheck_spec,
 )
-from smolquint.verify import VerifyReport, VerifyToolchain, verify_instance
+from smolquint.verify import VerifyReport, VerifyToolchain, verify_instance_checks
 
 
 @dataclass(frozen=True)
@@ -179,6 +179,7 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
             project_root=config.root,
         )
         quint_pin = runtime.pins.quint_for(runtime.platform)
+        evaluator_pin = runtime.pins.evaluator_for(runtime.platform)
         jre_pin = runtime.pins.jre_for(runtime.platform)
         apalache_pin = runtime.pins.apalache
 
@@ -193,6 +194,7 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
             raise ArchiveError(msg)
 
         quint_binary = cache.ensure_binary(quint_pin)
+        cache.ensure_project_quint_home(config.root, evaluator_pin=evaluator_pin)
         jre_dir = cache.ensure_archive(jre_pin, required_executables=jre_pin.required_executables)
         apalache_dir = cache.ensure_archive(
             apalache_pin,
@@ -215,13 +217,14 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
         )
 
         results = tuple(
-            verify_instance(
+            result
+            for inst in config.verify.instances
+            for result in verify_instance_checks(
                 toolchain=toolchain,
                 project_root=config.root,
                 instance=inst,
                 runner=runtime.process_runner,
                 port_allocator=runtime.port_allocator,
             )
-            for inst in config.verify.instances
         )
         return VerifyReport(checks=results)

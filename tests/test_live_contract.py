@@ -159,7 +159,7 @@ def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
 
 
 def test_live_verify_fixture_has_holding_and_violated_instances() -> None:
-    """The verify fixture loads cleanly with both a holding and a violated instance."""
+    """The verify fixture loads cleanly with holding/violated instances, canary, and witness."""
     cfg = load_config(LIVE_VERIFY_FIXTURE_DIR)
     assert cfg.specs
     for spec in cfg.specs:
@@ -170,14 +170,21 @@ def test_live_verify_fixture_has_holding_and_violated_instances() -> None:
     for inst in cfg.verify.instances:
         assert (cfg.root / inst.spec).is_file(), f"missing instance spec: {inst.spec}"
         assert inst.invariants
+        assert inst.canary
+    assert cfg.verify.instances[0].witnesses
+
+    live_text = (REPO_ROOT / "scripts" / "live_smoke.py").read_text(encoding="utf-8")
+    assert "stutter_step" in live_text
+    assert "unreachable_ten" in live_text
 
 
-def test_ticket_07_decision_records_exist_and_are_indexed() -> None:
-    """Decision records 0019 and 0020 exist and appear in docs/decisions/README.md."""
+def test_ticket_07_and_08_decision_records_exist_and_are_indexed() -> None:
+    """Decision records 0019, 0020, and 0021 exist and appear in docs/decisions/README.md."""
     index = (DECISIONS_DIR / "README.md").read_text(encoding="utf-8")
     expected_records = (
         "0019-explicit-verify-config.md",
         "0020-verify-lifecycle-and-exit-codes.md",
+        "0021-canary-and-witness-checks.md",
     )
     for filename in expected_records:
         assert (DECISIONS_DIR / filename).is_file(), f"missing decision record {filename}"

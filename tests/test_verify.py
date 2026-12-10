@@ -52,7 +52,7 @@ FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
 NON_EMPTY_TRACE: list[dict[str, object]] = [{"id": 0, "kind": "app", "opcode": "Rec", "args": []}]
 EXPECTED_TWO_CHECKS = 2
-EXPECTED_THREE_DOWNLOADS = 3
+EXPECTED_FOUR_DOWNLOADS = 4
 EXPECTED_THREE_ATTEMPTS = 3
 
 
@@ -79,6 +79,10 @@ def _build_archive(files: dict[str, tuple[bytes, int]]) -> bytes:
     return buf.getvalue()
 
 
+def _fake_evaluator_archive() -> bytes:
+    return _build_archive({"quint_evaluator": (b"#!/bin/sh\nexit 0\n", 0o755)})
+
+
 def _fake_jre_archive(platform: Platform) -> bytes:
     if platform is Platform.DARWIN_ARM64:
         entry = "jdk-21.0.13.1+2-jre/Contents/Home/bin/java"
@@ -103,6 +107,7 @@ def _test_verify_pin_set(
     darwin_jre_bytes: bytes | None = None,
     apalache_bytes: bytes | None = None,
 ) -> tuple[PinSet, dict[str, bytes]]:
+    eval_bytes = _fake_evaluator_archive()
     ljre = _fake_jre_archive(Platform.LINUX_X86_64) if linux_jre_bytes is None else linux_jre_bytes
     djre = (
         _fake_jre_archive(Platform.DARWIN_ARM64) if darwin_jre_bytes is None else darwin_jre_bytes
@@ -110,6 +115,7 @@ def _test_verify_pin_set(
     apal = _fake_apalache_archive() if apalache_bytes is None else apalache_bytes
 
     quint_sha = hashlib.sha256(quint_bytes).hexdigest()
+    eval_sha = hashlib.sha256(eval_bytes).hexdigest()
     pins = PinSet.create(
         quint_version="0.35.0",
         quint={
@@ -128,6 +134,28 @@ def _test_verify_pin_set(
                 url="https://example.invalid/quint-macos-arm64",
                 sha256=quint_sha,
                 filename="quint-macos-arm64",
+            ),
+        },
+        evaluator={
+            Platform.LINUX_X86_64: ArtifactPin(
+                name="rust-evaluator",
+                version="v0.8.0",
+                platform=Platform.LINUX_X86_64,
+                url="https://example.invalid/evaluator-linux.tar.gz",
+                sha256=eval_sha,
+                filename="evaluator-linux.tar.gz",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("quint_evaluator"),),
+            ),
+            Platform.DARWIN_ARM64: ArtifactPin(
+                name="rust-evaluator",
+                version="v0.8.0",
+                platform=Platform.DARWIN_ARM64,
+                url="https://example.invalid/evaluator-darwin.tar.gz",
+                sha256=eval_sha,
+                filename="evaluator-darwin.tar.gz",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("quint_evaluator"),),
             ),
         },
         jre={
@@ -166,6 +194,8 @@ def _test_verify_pin_set(
     payloads = {
         pins.quint_for(Platform.LINUX_X86_64).url: quint_bytes,
         pins.quint_for(Platform.DARWIN_ARM64).url: quint_bytes,
+        pins.evaluator_for(Platform.LINUX_X86_64).url: eval_bytes,
+        pins.evaluator_for(Platform.DARWIN_ARM64).url: eval_bytes,
         pins.jre_for(Platform.LINUX_X86_64).url: ljre,
         pins.jre_for(Platform.DARWIN_ARM64).url: djre,
         pins.apalache.url: apal,
@@ -506,6 +536,7 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
             'step = "my_step"\n'
             "max_steps = 5\n"
             'invariants = ["inv_a", "inv_b"]\n'
+            'canary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "safe_two"\n'
@@ -515,6 +546,7 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
             'step = "step"\n'
             "max_steps = 3\n"
             'invariants = ["inv_a"]\n'
+            'canary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
@@ -532,9 +564,24 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
         assert request.env is not None
         qh = Path(request.env["QUINT_HOME"])
         observed_quint_homes.append(qh)
+        eval_link = qh / "rust-evaluator-v0.8.0"
+        assert eval_link.is_symlink()
+        assert (eval_link / "quint_evaluator").is_file()
         dist_link = qh / "apalache-dist-0.62.4"
         assert dist_link.is_symlink()
         assert (dist_link / "apalache" / "bin" / "apalache-mc").is_file()
+        inv = _extract_flag(request.argv, "--invariant=")
+        if inv == "canary_bad":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return ProcessResult(returncode=0, stdout="", stderr="")
 
@@ -547,23 +594,26 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
 
     first = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
+    expected_four_checks = 4
     assert first.exit_code == VERIFY_EXIT_OK, first.output
     assert "HELD instance:safe_one" in first.stdout
+    assert "HELD canary:safe_one:canary_bad" in first.stdout
     assert "HELD instance:safe_two" in first.stdout
-    assert "2 held, 0 violated, 0 tool error(s)" in first.stdout
+    assert "HELD canary:safe_two:canary_bad" in first.stdout
+    assert "4 held, 0 violated, 0 tool error(s)" in first.stdout
     assert first.stderr == ""
-    assert len(downloader.calls) == EXPECTED_THREE_DOWNLOADS
-    assert len(proc_runner.server_calls) == EXPECTED_TWO_CHECKS
-    assert len(proc_runner.quint_calls) == EXPECTED_TWO_CHECKS
-    assert len(observed_quint_homes) == EXPECTED_TWO_CHECKS
-    assert observed_quint_homes[0] == observed_quint_homes[1]
+    assert len(downloader.calls) == EXPECTED_FOUR_DOWNLOADS
+    assert len(proc_runner.server_calls) == expected_four_checks
+    assert len(proc_runner.quint_calls) == expected_four_checks
+    assert len(observed_quint_homes) == expected_four_checks
+    assert len(set(observed_quint_homes)) == 1
     assert observed_quint_homes[0].is_relative_to(runtime.cache_dir.resolve())
     assert not observed_quint_homes[0].is_relative_to(project.resolve())
     assert all(h.terminated for h in started_handles)
     assert sorted(p.relative_to(project) for p in project.rglob("*")) == before_entries
 
-    assert len(ports.allocated) == EXPECTED_TWO_CHECKS
-    assert len(set(ports.allocated)) == EXPECTED_TWO_CHECKS
+    assert len(ports.allocated) == expected_four_checks
+    assert len(set(ports.allocated)) == expected_four_checks
     _assert_owned_server_and_quint_invocation(
         project=project,
         srv_call=proc_runner.server_calls[0],
@@ -571,10 +621,10 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
         port=ports.allocated[0],
     )
 
-    # Second run reuses all three cached tools with zero downloads.
+    # Second run reuses all four cached tools with zero downloads.
     second = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
     assert second.exit_code == VERIFY_EXIT_OK, second.output
-    assert len(downloader.calls) == EXPECTED_THREE_DOWNLOADS
+    assert len(downloader.calls) == EXPECTED_FOUR_DOWNLOADS
 
 
 def test_cli_verify_darwin_arm64_uses_macos_jre_bundle_path(
@@ -593,11 +643,23 @@ def test_cli_verify_darwin_arm64_uses_macos_jre_bundle_path(
             'step = "step"\n'
             "max_steps = 2\n"
             'invariants = ["ok"]\n'
+            'canary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
 
     def handle(request: ProcessRequest) -> ProcessResult:
+        if _extract_flag(request.argv, "--invariant=") == "canary_bad":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return ProcessResult(returncode=0, stdout="", stderr="")
 
@@ -635,6 +697,7 @@ def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
             'step = "step"\n'
             "max_steps = 5\n"
             'invariants = ["inv_ok"]\n'
+            'canary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "breaks"\n'
@@ -644,6 +707,7 @@ def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
             'step = "step"\n'
             "max_steps = 5\n"
             'invariants = ["inv_bad"]\n'
+            'canary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "stalls"\n'
@@ -653,6 +717,7 @@ def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
             'step = "step"\n'
             "max_steps = 5\n"
             'invariants = ["inv_ok"]\n'
+            'canary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
@@ -660,6 +725,17 @@ def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
     def handle(request: ProcessRequest) -> ProcessResult:
         inv = _extract_flag(request.argv, "--invariant=")
         main = _extract_flag(request.argv, "--main=")
+        if inv == "canary_bad":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
         if main == "deadlock":
             _write_json_out(
                 request,
@@ -699,7 +775,7 @@ def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
     assert "found a counterexample" in res.stderr
     assert "VIOLATED instance:stalls" in res.stderr
     assert "reached a deadlock" in res.stderr
-    assert "1 held, 2 violated, 0 tool error(s)" in res.stderr
+    assert "4 held, 2 violated, 0 tool error(s)" in res.stderr
 
 
 def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
@@ -713,48 +789,78 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
             "[[verify.instances]]\n"
             'name = "viol"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_viol"\ninit = "init"\nstep = "step"\nmax_steps = 2\ninvariants = ["ok"]\n'
+            'main = "m_viol"\ninit = "init"\nstep = "step"\nmax_steps = 2\n'
+            'invariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "no_trace"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "m_notrace"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 2\ninvariants = ["ok"]\n'
+            'max_steps = 2\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "backend_err"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "m_backend"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 2\ninvariants = ["ok"]\n'
+            'max_steps = 2\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "wrong_status"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "m_observed"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 2\ninvariants = ["ok"]\n'
+            'max_steps = 2\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "timed_out"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "m_timeout"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 2\ninvariants = ["ok"]\n'
+            'max_steps = 2\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "signaled"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_signal"\ninit = "init"\nstep = "step"\nmax_steps = 2\ninvariants = ["ok"]\n'
+            'main = "m_signal"\ninit = "init"\nstep = "step"\nmax_steps = 2\n'
+            'invariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "launch_err"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_launch"\ninit = "init"\nstep = "step"\nmax_steps = 2\ninvariants = ["ok"]\n'
+            'main = "m_launch"\ninit = "init"\nstep = "step"\nmax_steps = 2\n'
+            'invariants = ["ok"]\ncanary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
 
+    json_reports: dict[str, tuple[int, dict[str, object]]] = {
+        "m_viol": (
+            1,
+            {
+                "stage": "verifying",
+                "status": "violation",
+                "message": "found a counterexample",
+                "trace": NON_EMPTY_TRACE,
+            },
+        ),
+        "m_notrace": (
+            1,
+            {
+                "stage": "verifying",
+                "status": "violation",
+                "message": "found a counterexample",
+            },
+        ),
+        "m_backend": (
+            1,
+            {"stage": "verifying", "status": "failure", "message": "unsupported InfSet"},
+        ),
+        "m_observed": (
+            0,
+            {"stage": "verifying", "status": "observed", "reached": ["w"]},
+        ),
+    }
+
     def handle(request: ProcessRequest) -> ProcessResult:
-        main = _extract_flag(request.argv, "--main=")
-        if main == "m_viol":
+        if _extract_flag(request.argv, "--invariant=") == "canary_bad":
             _write_json_out(
                 request,
                 {
@@ -765,28 +871,11 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
                 },
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
-        if main == "m_notrace":
-            _write_json_out(
-                request,
-                {
-                    "stage": "verifying",
-                    "status": "violation",
-                    "message": "found a counterexample",
-                },
-            )
-            return ProcessResult(returncode=1, stdout="", stderr="")
-        if main == "m_backend":
-            _write_json_out(
-                request,
-                {"stage": "verifying", "status": "failure", "message": "unsupported InfSet"},
-            )
-            return ProcessResult(returncode=1, stdout="", stderr="")
-        if main == "m_observed":
-            _write_json_out(
-                request,
-                {"stage": "verifying", "status": "observed", "reached": ["w"]},
-            )
-            return ProcessResult(returncode=0, stdout="", stderr="")
+        main = _extract_flag(request.argv, "--main=")
+        if main in json_reports:
+            rc, payload = json_reports[main]
+            _write_json_out(request, payload)
+            return ProcessResult(returncode=rc, stdout="", stderr="")
         if main == "m_timeout":
             return ProcessResult(returncode=-15, stdout="", stderr="", timed_out=True)
         if main == "m_signal":
@@ -802,9 +891,9 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
 
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
-    expected_seven_checks = 7
+    expected_fourteen_checks = 14
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert len(proc_runner.quint_calls) == expected_seven_checks
+    assert len(proc_runner.quint_calls) == expected_fourteen_checks
     assert "VIOLATED instance:viol" in res.stderr
     assert "TOOL_ERROR instance:no_trace" in res.stderr
     assert "trace" in res.stderr
@@ -818,7 +907,7 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
     assert "SIGKILL" in res.stderr
     assert "TOOL_ERROR instance:launch_err" in res.stderr
     assert "exec format error" in res.stderr
-    assert "0 held, 1 violated, 6 tool error(s)" in res.stderr
+    assert "7 held, 1 violated, 6 tool error(s)" in res.stderr
 
 
 def test_verify_competing_listener_triggers_port_retry_and_real_server_ownership(
@@ -875,6 +964,7 @@ def test_verify_competing_listener_triggers_port_retry_and_real_server_ownership
         step="step",
         max_steps=3,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=15.0,
     )
     toolchain = VerifyToolchain(
@@ -945,6 +1035,7 @@ def test_verify_non_bind_apalache_server_crash_fails_immediately_without_retry(
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
 
@@ -994,6 +1085,7 @@ def test_verify_single_monotonic_deadline_shared_across_port_retries(
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
     toolchain = VerifyToolchain(
@@ -1092,6 +1184,7 @@ def test_verify_hung_server_is_terminated_when_deadline_expires(
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
     now = [300.0]
@@ -1185,6 +1278,7 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
     runner = SubprocessRunner(terminate_grace_seconds=0.15)
@@ -1266,7 +1360,7 @@ def test_cli_verify_cancellation_during_tool_preparation_exits_3(
             'name = "ok_inst"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "counter"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 1\ninvariants = ["ok"]\n'
+            'max_steps = 1\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
@@ -1305,17 +1399,20 @@ def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_e
             "[[verify.instances]]\n"
             'name = "port_err"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\ninvariants = ["ok"]\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\n'
+            'invariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "tempdir_err"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\ninvariants = ["ok"]\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\n'
+            'invariants = ["ok"]\ncanary = "canary_bad"\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "still_runs_ok"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\ninvariants = ["ok"]\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\n'
+            'invariants = ["ok"]\ncanary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
@@ -1343,7 +1440,7 @@ def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_e
     ) -> _tempfile.TemporaryDirectory[str]:
         if prefix is not None and prefix.startswith("smolquint-verify-"):
             tempdir_calls[0] += 1
-            if tempdir_calls[0] == 1:
+            if tempdir_calls[0] == EXPECTED_TWO_CHECKS:
                 msg = "no space left on device"
                 raise OSError(msg)
         return real_tempdir(
@@ -1356,6 +1453,17 @@ def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_e
     monkeypatch.setattr(_tempfile, "TemporaryDirectory", flaky_tempdir)
 
     def ok_quint(request: ProcessRequest) -> ProcessResult:
+        if _extract_flag(request.argv, "--invariant=") == "canary_bad":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return ProcessResult(returncode=0, stdout="", stderr="")
 
@@ -1380,7 +1488,7 @@ def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_e
     assert "temporary workspace" in res.stderr
     assert "no space left on device" in res.stderr
     assert "HELD instance:still_runs_ok" in res.stdout
-    assert "1 held, 0 violated, 2 tool error(s)" in res.stderr
+    assert "4 held, 0 violated, 2 tool error(s)" in res.stderr
 
 
 def test_cli_verify_preflight_and_interruption_errors_exit_3(
@@ -1406,7 +1514,8 @@ def test_cli_verify_preflight_and_interruption_errors_exit_3(
         "[[verify.instances]]\n"
         'name = "missing_spec_inst"\n'
         'spec = "specs/absent.qnt"\n'
-        'main = "m"\ninit = "i"\nstep = "s"\nmax_steps = 1\ninvariants = ["ok"]\n',
+        'main = "m"\ninit = "i"\nstep = "s"\nmax_steps = 1\n'
+        'invariants = ["ok"]\ncanary = "canary_bad"\n',
         encoding="utf-8",
     )
     missing_res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
@@ -1421,7 +1530,8 @@ def test_cli_verify_preflight_and_interruption_errors_exit_3(
         "[[verify.instances]]\n"
         'name = "ok_inst"\n'
         'spec = "specs/counter.qnt"\n'
-        'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\ninvariants = ["ok"]\n',
+        'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\n'
+        'invariants = ["ok"]\ncanary = "canary_bad"\n',
         encoding="utf-8",
     )
     bad_cache_rt, bad_dl, _, _ = _make_runtime(tmp_path, cache_dir=project / ".cache")
@@ -1492,6 +1602,7 @@ def test_verify_result_model_supports_receipt_serialization(tmp_path: Path) -> N
         step="step",
         max_steps=4,
         invariants=("non_negative",),
+        canary="canary_bad",
         timeout_seconds=30.0,
     )
 
@@ -1571,7 +1682,7 @@ def test_verify_edge_cases_thread_json_diagnostics_and_missing_required_executab
             'name = "noisy_err"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "counter"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 1\ninvariants = ["ok"]\n'
+            'max_steps = 1\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
@@ -1664,7 +1775,7 @@ def test_verify_sighup_stops_both_apalache_and_quint_process_groups_and_exits_3(
             'name = "hup_inst"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "counter"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 2\ninvariants = ["ok"]\n'
+            'max_steps = 2\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
         ),
     )
     jre_bin = tmp_path / "jre-bin"
@@ -1712,6 +1823,7 @@ def test_verify_sighup_stops_both_apalache_and_quint_process_groups_and_exits_3(
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=15.0,
     )
     runner = SubprocessRunner(terminate_grace_seconds=0.15)
@@ -1818,6 +1930,7 @@ def test_verify_stops_quint_and_classifies_tool_error_when_owned_server_exits(
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=15.0,
     )
     runner = SubprocessRunner(terminate_grace_seconds=0.15)
@@ -1919,6 +2032,7 @@ def test_verify_rejects_ok_result_after_server_dies_and_foreign_listener_takes_p
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
     runner = SubprocessRunner(terminate_grace_seconds=0.15)
@@ -1957,7 +2071,7 @@ def test_cli_verify_cache_permission_error_exits_3_not_1(
             'name = "ok_inst"\n'
             'spec = "specs/counter.qnt"\n'
             'main = "counter"\ninit = "init"\nstep = "step"\n'
-            'max_steps = 1\ninvariants = ["ok"]\n'
+            'max_steps = 1\ninvariants = ["ok"]\ncanary = "canary_bad"\n'
         ),
     )
     monkeypatch.chdir(project)
@@ -2056,6 +2170,7 @@ def test_cli_verify_emfile_on_capture_file_is_per_instance_tool_error_and_contin
         step="step",
         max_steps=1,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
     inst2 = VerifyInstanceConfig(
@@ -2066,6 +2181,7 @@ def test_cli_verify_emfile_on_capture_file_is_per_instance_tool_error_and_contin
         step="step",
         max_steps=1,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
 
@@ -2127,6 +2243,7 @@ def test_verify_lsof_launch_failure_reports_tool_error_immediately(
         step="step",
         max_steps=1,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=30.0,
     )
     started_at = time.monotonic()
@@ -2165,6 +2282,24 @@ def test_cli_init_then_verify_works_out_of_the_box(
     assert init_res.exit_code == 0, init_res.output
 
     def handle(request: ProcessRequest) -> ProcessResult:
+        if any(a.startswith("--observation=") for a in request.argv):
+            obs = _extract_flag(request.argv, "--observation=")
+            _write_json_out(
+                request,
+                {"stage": "verifying", "status": "observed", "reached": [obs]},
+            )
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        if _extract_flag(request.argv, "--invariant=") == "canary_counter_moves":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return ProcessResult(returncode=0, stdout="", stderr="")
 
@@ -2177,7 +2312,9 @@ def test_cli_init_then_verify_works_out_of_the_box(
     verify_res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
     assert verify_res.exit_code == VERIFY_EXIT_OK, verify_res.output
     assert "HELD instance:counter_non_negative" in verify_res.stdout
-    assert "1 held, 0 violated, 0 tool error(s)" in verify_res.stdout
+    assert "HELD canary:counter_non_negative:canary_counter_moves" in verify_res.stdout
+    assert "HELD witness:counter_non_negative:reached_three" in verify_res.stdout
+    assert "3 held, 0 violated, 0 tool error(s)" in verify_res.stdout
 
 
 def test_verify_stops_quint_when_live_server_loses_port_ownership_mid_run(
@@ -2199,6 +2336,7 @@ def test_verify_stops_quint_when_live_server_loses_port_ownership_mid_run(
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
 
@@ -2270,6 +2408,7 @@ def test_verify_supervised_quint_stops_and_times_out_when_deadline_expires(
         step="step",
         max_steps=2,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=5.0,
     )
 
@@ -2331,6 +2470,7 @@ def test_verify_workspace_subdir_oserror_becomes_per_instance_tool_error(
         step="step",
         max_steps=1,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=10.0,
     )
 
@@ -2387,6 +2527,7 @@ def test_verify_readiness_deadline_edge_cases(
         step="step",
         max_steps=1,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=5.0,
     )
     toolchain = VerifyToolchain(
@@ -2457,6 +2598,7 @@ def _make_edge_toolchain(tmp_path: Path) -> tuple[Path, VerifyToolchain, VerifyI
         step="step",
         max_steps=1,
         invariants=("ok",),
+        canary="canary_bad",
         timeout_seconds=5.0,
     )
     toolchain = VerifyToolchain(
