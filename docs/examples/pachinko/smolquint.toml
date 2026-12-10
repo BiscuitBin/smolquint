@@ -1,0 +1,166 @@
+# Example smolquint.toml reproducing BiscuitBin/pachinko's `quint-spec` verify run
+# (branch `quint-spec`, commit fe3f5d378c5200324b102e98a1e2d71d56858283).
+#
+# Covers every instance, invariant, canary, witness, and mutant declared by
+# `quint/pachinko.qnt`, `quint/verify.txt`, and `quint/mutants/*.patch`.
+#
+# See `docs/examples/pachinko/README.md` for the comparison table, timings,
+# and follow-up tickets for the gaps observed when running `smolquint verify`.
+
+schema_version = 1
+specs = ["quint/pachinko.qnt"]
+
+[verify]
+# Raised from smolquint's 300s default because the unsharded 36-invariant
+# `pachinko_walk` pass at `max_steps = 5` exceeds 5 minutes (and exceeds 7200s
+# on a 2-CPU Linux x86_64 host; see ticket 17 for pass sharding).
+timeout_seconds = 7200
+
+[[verify.instances]]
+name = "pachinko_walk"
+spec = "quint/pachinko.qnt"
+main = "pachinko_walk"
+init = "init"
+step = "step"
+max_steps = 5
+invariants = [
+  "LeasedHasOneActiveLease",
+  "UnleasedHasNoActiveLease",
+  "HeldVersionNotNewer",
+  "HeldCopiesAgree",
+  "PullBatchPositive",
+  "OnePocketPerKey",
+  "OneRecordPerKeyPerPocket",
+  "OneActiveLeasePerPocket",
+  "OneActiveLeasePerConsumer",
+  "OutstandingOnlyWhileLeased",
+  "UniquePocketPosition",
+  "UniqueRecordPosition",
+  "PocketPositionsBelowNext",
+  "RecordPositionsBelowNext",
+  "effect_PublishIntoNewPocket",
+  "effect_PublishNewKey",
+  "effect_Supersede",
+  "effect_DropStalePublish",
+  "effect_PullWithinLease",
+  "effect_PullClaimsFrontPocket",
+  "effect_HoldRecord",
+  "effect_PullFindsNoPocket",
+  "effect_ReleaseRequeuesPocket",
+  "effect_RequeueUnsettledRecord",
+  "FiredMatchesGuards",
+  "UnansweredStepChangesNothing",
+  "ActionsNameTheirLease_release",
+  "LeaseHolderPullsWithinLease",
+  "PublishAnsweredByOneRule",
+  "QueuedRecordKeepsPosition",
+  "ShedVersionIsQueued",
+  "ConsumerIdAcceptedOnFirstUse",
+  "ExclusivePocket",
+  "OldestFirst",
+  "OneVisitPerKeyPerLease",
+  "HeldSetStableUntilLeaseEnds",
+]
+canary = "Canary"
+witnesses = [
+  "witness_PublishIntoNewPocket",
+  "witness_PublishNewKey",
+  "witness_Supersede",
+  "witness_DropStalePublish",
+  "witness_PullWithinLease",
+  "witness_PullClaimsFrontPocket",
+  "witness_HoldRecord",
+  "witness_PullFindsNoPocket",
+  "witness_ReleaseRequeuesPocket",
+  "witness_RequeueUnsettledRecord",
+]
+
+[[verify.mutants]]
+name = "qm03-claim-ignores-held-lease"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm03-claim-ignores-held-lease.patch"
+
+[[verify.mutants]]
+name = "qm03-claim-leaves-pocket-queued"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm03-claim-leaves-pocket-queued.patch"
+
+[[verify.mutants]]
+name = "qm04-equal-rank-publish-replaces-payload"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm04-equal-rank-publish-replaces-payload.patch"
+
+[[verify.mutants]]
+name = "qm04-higher-rank-on-leased-pocket-shed-as-stale"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm04-higher-rank-on-leased-pocket-shed-as-stale.patch"
+
+[[verify.mutants]]
+name = "qm04-identical-stale-publish-lost"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm04-identical-stale-publish-lost.patch"
+
+[[verify.mutants]]
+name = "qm04-new-key-reuses-position"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm04-new-key-reuses-position.patch"
+
+[[verify.mutants]]
+name = "qm04-new-pocket-counter-short"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm04-new-pocket-counter-short.patch"
+
+[[verify.mutants]]
+name = "qm04-stale-publish-dropped-silently"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm04-stale-publish-dropped-silently.patch"
+
+[[verify.mutants]]
+name = "qm04-supersede-moves-position"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm04-supersede-moves-position.patch"
+
+[[verify.mutants]]
+name = "qm05-batch-exceeds-cap"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-batch-exceeds-cap.patch"
+
+[[verify.mutants]]
+name = "qm05-batch-skips-oldest"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-batch-skips-oldest.patch"
+
+[[verify.mutants]]
+name = "qm05-empty-batch-not-answered"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-empty-batch-not-answered.patch"
+
+[[verify.mutants]]
+name = "qm05-held-key-handed-again"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-held-key-handed-again.patch"
+
+[[verify.mutants]]
+name = "qm05-lease-holder-told-no-pocket"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-lease-holder-told-no-pocket.patch"
+
+[[verify.mutants]]
+name = "qm05-release-leaves-record-held"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-release-leaves-record-held.patch"
+
+[[verify.mutants]]
+name = "qm05-second-consumer-handed-leased-pocket"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-second-consumer-handed-leased-pocket.patch"
+
+[[verify.mutants]]
+name = "qm05-stale-publish-requeues-held-record"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-stale-publish-requeues-held-record.patch"
+
+[[verify.mutants]]
+name = "qm05-zero-pull-batch"
+instance = "pachinko_walk"
+patch = "quint/mutants/qm05-zero-pull-batch.patch"
