@@ -10,6 +10,7 @@ requires network access, it runs only via `just live` and the non-required
 """
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_DIR = REPO_ROOT / "fixtures" / "basic"
@@ -24,7 +27,14 @@ NON_PYTHON_FIXTURE_DIR = REPO_ROOT / "fixtures" / "non-python"
 PYTHON_DEV_FIXTURE_DIR = REPO_ROOT / "fixtures" / "python-dev"
 PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 STRIPPED_SUBPROJECT_ENV_VARS = frozenset(
-    {"VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
+    {
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "UV_PROJECT",
+        "UV_PROJECT_ENVIRONMENT",
+    }
 )
 POISON_PROXY = "http://127.0.0.1:1"
 TYPE_ERR_SPEC = 'module type_err {\n  val bad: int = "not an int"\n}\n'
@@ -257,7 +267,7 @@ def _check_fixture_project_pass_and_fail(
     sys.stdout.write("live: failing spec reported accurately against specs/type_err.qnt\n")
 
 
-def _build_local_wheel(work_root: Path, cache_dir: Path) -> tuple[Path, Path]:
+def _build_local_wheel(work_root: Path, cache_dir: Path) -> Path:
     """Build a fresh local wheel of smolquint outside the repository worktree."""
     dist_dir = work_root / "dist"
     dist_dir.mkdir()
@@ -283,8 +293,61 @@ def _build_local_wheel(work_root: Path, cache_dir: Path) -> tuple[Path, Path]:
     if len(wheels) != 1:
         msg = f"expected one built wheel in {dist_dir}, found: {wheels}"
         raise _LiveSmokeError(msg)
-    sys.stdout.write(f"live: built local wheel {wheels[0].name}\n")
-    return dist_dir, wheels[0]
+    wheel = wheels[0].resolve()
+    sys.stdout.write(f"live: built local wheel {wheel.name}\n")
+    return wheel
+
+
+def _pin_local_wheel_source(project: Path, wheel_path: Path) -> None:
+    """Pin `[tool.uv.sources]` in a temporary fixture copy to the exact local wheel."""
+    wheel_str = json.dumps(str(wheel_path.resolve()))
+    with (project / "pyproject.toml").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[tool.uv.sources]\nsmolquint = {{ path = {wheel_str} }}\n")
+
+
+def _verify_installed_direct_url(project_venv: Path, expected_wheel: Path) -> None:
+    """Confirm the installed `smolquint` distribution's `direct_url.json` points at the wheel."""
+    venv_python = project_venv / "bin" / "python"
+    probe = _run_cmd(
+        [
+            str(venv_python),
+            "-I",
+            "-c",
+            (
+                "import importlib.metadata; "
+                "print(importlib.metadata.distribution('smolquint').read_text('direct_url.json'))"
+            ),
+        ],
+        cwd=project_venv.parent,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    if probe.returncode != 0:
+        msg = f"failed to read direct_url.json from {project_venv}: {probe.stdout}{probe.stderr}"
+        raise _LiveSmokeError(msg)
+    raw_text = probe.stdout.strip()
+    if not raw_text or raw_text == "None":
+        msg = f"installed smolquint in {project_venv} has no direct_url.json"
+        raise _LiveSmokeError(msg)
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        msg = f"invalid direct_url.json in {project_venv}: {raw_text!r}"
+        raise _LiveSmokeError(msg) from exc
+    url = payload.get("url")
+    if not isinstance(url, str):
+        msg = f"direct_url.json missing url string: {payload!r}"
+        raise _LiveSmokeError(msg)
+    parsed = urlparse(url)
+    if parsed.scheme != "file":
+        msg = f"direct_url.json url is not a file URI: {url!r}"
+        raise _LiveSmokeError(msg)
+    installed_path = Path(url2pathname(parsed.path)).resolve()
+    expected_resolved = expected_wheel.resolve()
+    if installed_path != expected_resolved:
+        msg = (
+            f"direct_url.json points to {installed_path}, expected built wheel {expected_resolved}"
+        )
+        raise _LiveSmokeError(msg)
 
 
 def _check_non_python_uvx_route(wheel_path: Path, work_root: Path, cache_dir: Path) -> None:
@@ -357,10 +420,17 @@ def _check_non_python_uvx_route(wheel_path: Path, work_root: Path, cache_dir: Pa
     )
 
 
-def _check_python_dev_route(dist_dir: Path, work_root: Path, cache_dir: Path) -> None:
+def _check_python_dev_route(wheel_path: Path, work_root: Path, cache_dir: Path) -> None:
     """Run real `init` and `check` on `fixtures/python-dev` with smolquint as a dev dependency."""
     project = work_root / "fixture-python-dev"
     shutil.copytree(PYTHON_DEV_FIXTURE_DIR, project)
+    _pin_local_wheel_source(project, wheel_path)
+
+    project_venv = project / ".venv"
+    project_env_extra = {
+        "UV_PROJECT": str(project),
+        "UV_PROJECT_ENVIRONMENT": str(project_venv),
+    }
 
     uv_bin = _tool_bin("uv")
     sync_proc = _run_cmd(
@@ -368,20 +438,31 @@ def _check_python_dev_route(dist_dir: Path, work_root: Path, cache_dir: Path) ->
             uv_bin,
             "sync",
             "--no-python-downloads",
+            "--project",
+            str(project),
             "--python",
             _base_python(),
-            "--find-links",
-            str(dist_dir),
         ],
         cwd=project,
-        env=_clean_subproject_env(cache_dir),
+        env=_clean_subproject_env(cache_dir, extra=project_env_extra),
     )
     if sync_proc.returncode != 0:
         msg = f"fixtures/python-dev uv sync failed: {sync_proc.stdout}{sync_proc.stderr}"
         raise _LiveSmokeError(msg)
 
-    offline_env = _clean_subproject_env(cache_dir, offline=True)
-    uv_run_base = [uv_bin, "run", "--offline", "--no-python-downloads", "--no-sync", "smolquint"]
+    _verify_installed_direct_url(project_venv, wheel_path)
+
+    offline_env = _clean_subproject_env(cache_dir, offline=True, extra=project_env_extra)
+    uv_run_base = [
+        uv_bin,
+        "run",
+        "--offline",
+        "--no-python-downloads",
+        "--no-sync",
+        "--project",
+        str(project),
+        "smolquint",
+    ]
 
     init_proc = _run_cmd([*uv_run_base, "init"], cwd=project, env=offline_env)
     if init_proc.returncode != 0 or not (project / "smolquint.toml").is_file():
@@ -464,9 +545,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cold_cache = Path(cold_cache_raw)
                 _check_init_and_cold_then_warm_cache(smolquint_bin, work_root, cold_cache)
                 _check_fixture_project_pass_and_fail(smolquint_bin, work_root, cold_cache)
-                dist_dir, wheel_path = _build_local_wheel(work_root, cold_cache)
+                wheel_path = _build_local_wheel(work_root, cold_cache)
                 _check_non_python_uvx_route(wheel_path, work_root, cold_cache)
-                _check_python_dev_route(dist_dir, work_root, cold_cache)
+                _check_python_dev_route(wheel_path, work_root, cold_cache)
     except _LiveSmokeError as exc:
         sys.stderr.write(f"live_smoke: {exc}\n")
         return 1

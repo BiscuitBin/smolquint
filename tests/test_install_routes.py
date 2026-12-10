@@ -12,8 +12,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import pytest
+
+from smolquint.pins import Platform
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = REPO_ROOT / "fixtures"
@@ -33,6 +37,8 @@ STRIPPED_ENV_VARS = frozenset(
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHONSTARTUP",
+        "UV_PROJECT",
+        "UV_PROJECT_ENVIRONMENT",
         "COVERAGE_FILE",
         "COVERAGE_PROCESS_START",
         "COVERAGE_PROCESS_CONFIG",
@@ -54,47 +60,58 @@ import sys
 from pathlib import Path
 
 
+def _fail_harness(exc: BaseException) -> None:
+    sys.stderr.write(f"smolquint fake harness setup failed: {type(exc).__name__}: {exc}\\n")
+    sys.stderr.flush()
+    os._exit(2)
+
+
 def _install_fake_runtime_hook() -> None:
     config_raw = os.environ.get("SMOLQUINT_FAKE_HARNESS_CONFIG")
     if not config_raw:
         return
+
     try:
         import smolquint
         import smolquint.cli as cli_module
         from smolquint.cache import resolve_cache_dir
         from smolquint.fakes import FakeDownloader, FakeProcessRunner
-        from smolquint.pins import ArtifactPin, PinSet, Platform, detect_platform
+        from smolquint.pins import ArtifactPin, PinSet, Platform
         from smolquint.process import ProcessRequest, ProcessResult
         from smolquint.workflows import Runtime
-    except ImportError:
-        return
 
-    config = json.loads(Path(config_raw).read_text(encoding="utf-8"))
-    trace_path = Path(config["trace_path"])
-    payload = bytes.fromhex(config["fake_quint_hex"])
-    expected_sha = config["fake_quint_sha256"]
-    fail_specs = set(config.get("fail_specs", []))
+        config = json.loads(Path(config_raw).read_text(encoding="utf-8"))
+        trace_path = Path(config["trace_path"])
+        payload = bytes.fromhex(config["fake_quint_hex"])
+        expected_sha = config["fake_quint_sha256"]
+        fake_platform = Platform(config["platform"])
+        fail_specs = set(config.get("fail_specs", []))
 
-    linux_pin = ArtifactPin(
-        name="quint",
-        version="0.35.0",
-        platform=Platform.LINUX_X86_64,
-        url="https://example.invalid/v0.35.0/quint-linux-amd64",
-        sha256=expected_sha,
-        filename="quint-linux-amd64",
-    )
-    darwin_pin = ArtifactPin(
-        name="quint",
-        version="0.35.0",
-        platform=Platform.DARWIN_ARM64,
-        url="https://example.invalid/v0.35.0/quint-macos-arm64",
-        sha256=expected_sha,
-        filename="quint-macos-arm64",
-    )
-    pins = PinSet.create(
-        quint_version="0.35.0",
-        quint={Platform.LINUX_X86_64: linux_pin, Platform.DARWIN_ARM64: darwin_pin},
-    )
+        linux_pin = ArtifactPin(
+            name="quint",
+            version="0.35.0",
+            platform=Platform.LINUX_X86_64,
+            url="https://example.invalid/v0.35.0/quint-linux-amd64",
+            sha256=expected_sha,
+            filename="quint-linux-amd64",
+        )
+        darwin_pin = ArtifactPin(
+            name="quint",
+            version="0.35.0",
+            platform=Platform.DARWIN_ARM64,
+            url="https://example.invalid/v0.35.0/quint-macos-arm64",
+            sha256=expected_sha,
+            filename="quint-macos-arm64",
+        )
+        pins = PinSet.create(
+            quint_version="0.35.0",
+            quint={Platform.LINUX_X86_64: linux_pin, Platform.DARWIN_ARM64: darwin_pin},
+        )
+        if not hasattr(cli_module, "_build_runtime"):
+            msg = "smolquint.cli._build_runtime seam not found"
+            raise AttributeError(msg)
+    except Exception as exc:
+        _fail_harness(exc)
 
     state: dict[str, object] = {
         "downloader": None,
@@ -112,14 +129,13 @@ def _install_fake_runtime_hook() -> None:
         return ProcessResult(returncode=0, stdout="", stderr="")
 
     def fake_build_runtime() -> Runtime:
-        platform = detect_platform()
-        pin = pins.quint_for(platform)
+        pin = pins.quint_for(fake_platform)
         downloader = FakeDownloader(payloads={pin.url: payload})
         runner = FakeProcessRunner(fake_handler)
         state["downloader"] = downloader
         state["runner"] = runner
         return Runtime(
-            platform=platform,
+            platform=fake_platform,
             cache_dir=resolve_cache_dir(),
             downloader=downloader,
             process_runner=runner,
@@ -173,15 +189,17 @@ class _FakeHarness:
     trace_path: Path
     cache_dir: Path
 
-    def env(self) -> dict[str, str]:
+    def env(self, *, project: Path | None = None) -> dict[str, str]:
         """Build the offline subprocess environment wired to this harness and cache."""
-        return _offline_env(
-            extra={
-                "SMOLQUINT_CACHE_DIR": str(self.cache_dir),
-                "PYTHONPATH": str(self.harness_dir),
-                "SMOLQUINT_FAKE_HARNESS_CONFIG": str(self.config_path),
-            }
-        )
+        extra: dict[str, str] = {
+            "SMOLQUINT_CACHE_DIR": str(self.cache_dir),
+            "PYTHONPATH": str(self.harness_dir),
+            "SMOLQUINT_FAKE_HARNESS_CONFIG": str(self.config_path),
+        }
+        if project is not None:
+            extra["UV_PROJECT"] = str(project)
+            extra["UV_PROJECT_ENVIRONMENT"] = str(project / ".venv")
+        return _offline_env(extra=extra)
 
     def read_traces(self) -> list[dict[str, Any]]:
         """Read all recorded JSONL invocation traces emitted so far."""
@@ -242,6 +260,7 @@ def _write_fake_harness(
     base_dir: Path,
     *,
     cache_dir: Path,
+    platform: Platform = Platform.LINUX_X86_64,
     fail_specs: Sequence[str] = ("type_err.qnt",),
 ) -> _FakeHarness:
     """Write a temporary `sitecustomize.py` fake-seam harness outside the repository."""
@@ -257,6 +276,7 @@ def _write_fake_harness(
                 "trace_path": str(trace_path),
                 "fake_quint_hex": FAKE_QUINT_BYTES.hex(),
                 "fake_quint_sha256": FAKE_QUINT_SHA256,
+                "platform": platform.value,
                 "fail_specs": list(fail_specs),
             }
         ),
@@ -305,17 +325,82 @@ def _uvx_cmd(wheel_path: Path, *smolquint_args: str) -> list[str]:
     ]
 
 
-def _uv_run_cmd(*smolquint_args: str) -> list[str]:
-    """Construct an offline `uv run` invocation inside a synced Python fixture project."""
+def _uv_run_cmd(project: Path, *smolquint_args: str) -> list[str]:
+    """Construct an offline `uv run` invocation pinned to a synced Python fixture project."""
     return [
         _tool_bin("uv"),
         "run",
         "--offline",
         "--no-python-downloads",
         "--no-sync",
+        "--project",
+        str(project),
         "smolquint",
         *smolquint_args,
     ]
+
+
+def _pin_local_wheel_source(project: Path, wheel_path: Path) -> None:
+    """Pin `[tool.uv.sources]` in a temporary fixture copy to the exact local wheel."""
+    wheel_str = json.dumps(str(wheel_path.resolve()))
+    with (project / "pyproject.toml").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[tool.uv.sources]\nsmolquint = {{ path = {wheel_str} }}\n")
+
+
+def _assert_direct_url_points_at_wheel(project_venv: Path, expected_wheel: Path) -> None:
+    """Assert the installed `smolquint` `direct_url.json` points at `expected_wheel`."""
+    probe = _run_cmd(
+        [
+            str(project_venv / "bin" / "python"),
+            "-I",
+            "-c",
+            (
+                "import importlib.metadata; "
+                "print(importlib.metadata.distribution('smolquint').read_text('direct_url.json'))"
+            ),
+        ],
+        cwd=project_venv.parent,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+    raw_text = probe.stdout.strip()
+    assert raw_text
+    assert raw_text != "None", "installed smolquint distribution is missing direct_url.json"
+    payload = json.loads(raw_text)
+    url = payload["url"]
+    parsed = urlparse(url)
+    assert parsed.scheme == "file", f"expected file:// direct_url, got {url!r}"
+    assert Path(url2pathname(parsed.path)).resolve() == expected_wheel.resolve()
+
+
+def _sync_python_dev_fixture(project: Path, wheel_path: Path) -> Path:
+    """Pin `[tool.uv.sources]` to `wheel_path`, sync offline, and verify `direct_url.json`."""
+    _pin_local_wheel_source(project, wheel_path)
+    project_venv = project / ".venv"
+    sync_proc = _run_cmd(
+        [
+            _tool_bin("uv"),
+            "sync",
+            "--offline",
+            "--no-python-downloads",
+            "--project",
+            str(project),
+            "--python",
+            _base_python(),
+        ],
+        cwd=project,
+        env=_offline_env(
+            extra={
+                "UV_PROJECT": str(project),
+                "UV_PROJECT_ENVIRONMENT": str(project_venv),
+            }
+        ),
+    )
+    assert sync_proc.returncode == 0, sync_proc.stdout + sync_proc.stderr
+    resolved_venv = project_venv.resolve()
+    assert resolved_venv.is_dir()
+    _assert_direct_url_points_at_wheel(resolved_venv, wheel_path)
+    return resolved_venv
 
 
 @pytest.fixture(scope="module")
@@ -341,7 +426,7 @@ def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     wheels = sorted(dist_dir.glob("*.whl"))
     assert len(wheels) == 1, wheels
-    return dist_dir, wheels[0]
+    return dist_dir, wheels[0].resolve()
 
 
 def test_non_python_fixture_has_no_python_manifest_or_smolquint_config() -> None:
@@ -387,7 +472,7 @@ def _exercise_init_and_check_route(
     ignore_venv: bool = False,
 ) -> list[dict[str, Any]]:
     """Run init, overwrite refusal, cold/warm check, and failing-spec check; return traces."""
-    env = harness.env()
+    env = harness.env(project=project if ignore_venv else None)
     init_proc = _run_cmd([*invoke, "init"], cwd=project, env=env)
     assert init_proc.returncode == 0, init_proc.stdout + init_proc.stderr
     assert "Created smolquint.toml" in init_proc.stdout
@@ -471,31 +556,15 @@ def test_python_dev_fixture_runs_init_and_check_offline_against_fakes(
     tmp_path: Path,
 ) -> None:
     """Python fixture with `smolquint` dev dependency runs `init` and `check` offline via fakes."""
-    dist_dir, _wheel_path = built_wheel
+    _dist_dir, wheel_path = built_wheel
     project = tmp_path / "python-dev"
     shutil.copytree(PYTHON_DEV_FIXTURE, project)
     harness = _write_fake_harness(tmp_path, cache_dir=tmp_path / "user-cache")
 
-    sync_proc = _run_cmd(
-        [
-            _tool_bin("uv"),
-            "sync",
-            "--offline",
-            "--no-python-downloads",
-            "--python",
-            _base_python(),
-            "--find-links",
-            str(dist_dir),
-        ],
-        cwd=project,
-        env=_offline_env(),
-    )
-    assert sync_proc.returncode == 0, sync_proc.stdout + sync_proc.stderr
-    project_venv = (project / ".venv").resolve()
-    assert project_venv.is_dir()
+    project_venv = _sync_python_dev_fixture(project, wheel_path)
 
     traces = _exercise_init_and_check_route(
-        invoke=_uv_run_cmd(),
+        invoke=_uv_run_cmd(project),
         project=project,
         harness=harness,
         ignore_venv=True,
@@ -511,37 +580,24 @@ def test_both_install_routes_share_per_user_cache(
     tmp_path: Path,
 ) -> None:
     """A Quint binary cached by `uvx` is reused with zero downloads by a dev-dep project."""
-    dist_dir, wheel_path = built_wheel
+    _dist_dir, wheel_path = built_wheel
     non_python = tmp_path / "non-python"
     python_dev = tmp_path / "python-dev"
     shutil.copytree(NON_PYTHON_FIXTURE, non_python)
     shutil.copytree(PYTHON_DEV_FIXTURE, python_dev)
 
     harness = _write_fake_harness(tmp_path, cache_dir=tmp_path / "shared-user-cache")
-    env = harness.env()
+    uvx_env = harness.env()
 
-    assert _run_cmd(_uvx_cmd(wheel_path, "init"), cwd=non_python, env=env).returncode == 0
-    uvx_check = _run_cmd(_uvx_cmd(wheel_path, "check"), cwd=non_python, env=env)
+    assert _run_cmd(_uvx_cmd(wheel_path, "init"), cwd=non_python, env=uvx_env).returncode == 0
+    uvx_check = _run_cmd(_uvx_cmd(wheel_path, "check"), cwd=non_python, env=uvx_env)
     assert uvx_check.returncode == 0, uvx_check.stdout + uvx_check.stderr
 
-    sync_proc = _run_cmd(
-        [
-            _tool_bin("uv"),
-            "sync",
-            "--offline",
-            "--no-python-downloads",
-            "--python",
-            _base_python(),
-            "--find-links",
-            str(dist_dir),
-        ],
-        cwd=python_dev,
-        env=_offline_env(),
-    )
-    assert sync_proc.returncode == 0, sync_proc.stdout + sync_proc.stderr
+    _sync_python_dev_fixture(python_dev, wheel_path)
+    dev_env = harness.env(project=python_dev)
 
-    assert _run_cmd(_uv_run_cmd("init"), cwd=python_dev, env=env).returncode == 0
-    dev_check = _run_cmd(_uv_run_cmd("check"), cwd=python_dev, env=env)
+    assert _run_cmd(_uv_run_cmd(python_dev, "init"), cwd=python_dev, env=dev_env).returncode == 0
+    dev_check = _run_cmd(_uv_run_cmd(python_dev, "check"), cwd=python_dev, env=dev_env)
     assert dev_check.returncode == 0, dev_check.stdout + dev_check.stderr
 
     traces = harness.read_traces()
@@ -577,10 +633,116 @@ def test_decision_0017_exists_and_is_indexed() -> None:
 
 
 def test_live_smoke_covers_both_install_route_fixtures() -> None:
-    """`scripts/live_smoke.py` exercises both `fixtures/non-python` (`uvx`) and `python-dev`."""
+    """`scripts/live_smoke.py` pins the wheel via `[tool.uv.sources]` and checks direct_url."""
     script_text = LIVE_SMOKE_SCRIPT.read_text(encoding="utf-8")
     assert "non-python" in script_text
     assert "python-dev" in script_text
     assert "uvx" in script_text
     assert "--from" in script_text
-    assert "--find-links" in script_text
+    assert "[tool.uv.sources]" in script_text
+    assert "direct_url.json" in script_text
+    assert "UV_PROJECT_ENVIRONMENT" in script_text
+    assert "--find-links" not in script_text
+
+
+def test_initialize_sh_resolves_python_via_uv_run_and_isolates_fixture_env() -> None:
+    """`scripts/initialize.sh` resolves Python via `uv run`, pins wheel source, and clears env."""
+    script_text = (REPO_ROOT / "scripts" / "initialize.sh").read_text(encoding="utf-8")
+    assert ".venv/bin/python" not in script_text
+    assert "uv run --frozen --no-sync python" in script_text
+    assert "[tool.uv.sources]" in script_text
+    assert "UV_PROJECT_ENVIRONMENT" in script_text
+    assert "unset UV_PROJECT UV_PROJECT_ENVIRONMENT" in script_text
+    assert "--find-links" not in script_text
+
+
+def test_fake_harness_uses_explicit_platform_without_host_detection(
+    built_wheel: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    """Harness uses its configured fake platform instead of calling host platform detection."""
+    _dist_dir, wheel_path = built_wheel
+    assert "detect_platform" not in _SITECUSTOMIZE_SOURCE
+
+    project = tmp_path / "non-python-darwin-fake"
+    shutil.copytree(NON_PYTHON_FIXTURE, project)
+    harness = _write_fake_harness(tmp_path, cache_dir=tmp_path / "user-cache")
+    config = json.loads(harness.config_path.read_text(encoding="utf-8"))
+    config["platform"] = "darwin-arm64"
+    harness.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    env = harness.env()
+    assert _run_cmd(_uvx_cmd(wheel_path, "init"), cwd=project, env=env).returncode == 0
+    check_proc = _run_cmd(_uvx_cmd(wheel_path, "check"), cwd=project, env=env)
+    assert check_proc.returncode == 0, check_proc.stdout + check_proc.stderr
+
+    traces = harness.read_traces()
+    quint_argv0 = traces[1]["process_calls"][0]["argv"][0]
+    assert "/darwin-arm64/" in quint_argv0
+
+
+def test_fake_harness_exits_with_diagnostic_on_setup_failure(
+    built_wheel: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    """When harness config is set, any setup/import error exits before the CLI runs."""
+    _dist_dir, wheel_path = built_wheel
+    harness = _write_fake_harness(tmp_path, cache_dir=tmp_path / "user-cache")
+
+    # 1) Missing smolquint package in child interpreter: must exit non-zero before script runs.
+    missing_pkg_env = _offline_env(
+        extra={
+            "PYTHONPATH": str(harness.harness_dir),
+            "SMOLQUINT_FAKE_HARNESS_CONFIG": str(harness.config_path),
+        }
+    )
+    import_err_proc = _run_cmd(
+        [_base_python(), "-c", 'print("CLI_SHOULD_NOT_RUN")'],
+        cwd=tmp_path,
+        env=missing_pkg_env,
+    )
+    assert import_err_proc.returncode != 0
+    assert "CLI_SHOULD_NOT_RUN" not in import_err_proc.stdout
+    assert "smolquint fake harness setup failed" in import_err_proc.stderr
+    assert "ModuleNotFoundError" in import_err_proc.stderr
+
+    # 2) Missing config file: must exit non-zero before smolquint CLI runs.
+    missing_cfg_env = _offline_env(
+        extra={
+            "PYTHONPATH": str(harness.harness_dir),
+            "SMOLQUINT_FAKE_HARNESS_CONFIG": str(tmp_path / "does-not-exist.json"),
+        }
+    )
+    cfg_err_proc = _run_cmd(
+        _uvx_cmd(wheel_path, "--version"),
+        cwd=tmp_path,
+        env=missing_cfg_env,
+    )
+    assert cfg_err_proc.returncode != 0
+    assert cfg_err_proc.stdout == ""
+    assert "smolquint fake harness setup failed" in cfg_err_proc.stderr
+
+
+def test_fixture_sync_and_run_ignore_ambient_uv_project_env(
+    built_wheel: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambient `UV_PROJECT` and `UV_PROJECT_ENVIRONMENT` cannot leak into fixture runs."""
+    decoy_project = tmp_path / "decoy-project"
+    decoy_venv = tmp_path / "decoy-venv"
+    decoy_project.mkdir()
+    monkeypatch.setenv("UV_PROJECT", str(decoy_project))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(decoy_venv))
+
+    env = _offline_env()
+    assert "UV_PROJECT" not in env
+    assert "UV_PROJECT_ENVIRONMENT" not in env
+
+    # Verify the python-dev fixture runs cleanly and never touches decoy paths.
+    test_python_dev_fixture_runs_init_and_check_offline_against_fakes(
+        built_wheel,
+        tmp_path / "run",
+    )
+    assert not decoy_venv.exists()
+    assert list(decoy_project.iterdir()) == []

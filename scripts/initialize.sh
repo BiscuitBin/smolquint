@@ -26,7 +26,7 @@ UV_PROJECT_ENVIRONMENT="$warm_dir/venv" \
         uv sync --locked --no-default-groups --no-install-project >/dev/null
 
 base_python=$(
-    .venv/bin/python -c '
+    uv run --frozen --no-sync python -c '
 import sys
 from pathlib import Path
 
@@ -56,19 +56,39 @@ for candidate in "$warm_dir"/dist/*.whl; do
 done
 
 if [ -n "$wheel_path" ]; then
-    uvx --quiet --offline --no-python-downloads --isolated --no-config \
-        --python "$base_python" --from "$wheel_path" smolquint --version >/dev/null 2>&1 \
-        || uvx --quiet --no-python-downloads --isolated --no-config \
-            --python "$base_python" --from "$wheel_path" smolquint --version >/dev/null
+    (
+        unset UV_PROJECT UV_PROJECT_ENVIRONMENT VIRTUAL_ENV
+        uvx --quiet --offline --no-python-downloads --isolated --no-config \
+            --python "$base_python" --from "$wheel_path" smolquint --version >/dev/null 2>&1 \
+            || uvx --quiet --no-python-downloads --isolated --no-config \
+                --python "$base_python" --from "$wheel_path" smolquint --version >/dev/null
+    )
 
     if [ -d "$project_root/fixtures/python-dev" ]; then
         cp -R "$project_root/fixtures/python-dev" "$warm_dir/python-dev"
+        uv run --frozen --no-sync python -c '
+import json
+import sys
+from pathlib import Path
+
+pyproject = Path(sys.argv[1])
+wheel = str(Path(sys.argv[2]).resolve())
+with pyproject.open("a", encoding="utf-8") as fh:
+    fh.write(f"\n[tool.uv.sources]\nsmolquint = {{ path = {json.dumps(wheel)} }}\n")
+' "$warm_dir/python-dev/pyproject.toml" "$wheel_path"
         (
+            unset UV_PROJECT UV_PROJECT_ENVIRONMENT VIRTUAL_ENV
             cd "$warm_dir/python-dev"
-            uv sync --quiet --offline --no-python-downloads --python "$base_python" \
-                --find-links "$warm_dir/dist" >/dev/null 2>&1 \
-                || uv sync --quiet --no-python-downloads --python "$base_python" \
-                    --find-links "$warm_dir/dist" >/dev/null
+            UV_PROJECT="$warm_dir/python-dev" \
+            UV_PROJECT_ENVIRONMENT="$warm_dir/python-dev/.venv" \
+                uv sync --quiet --offline --no-python-downloads \
+                    --project "$warm_dir/python-dev" \
+                    --python "$base_python" >/dev/null 2>&1 \
+                || UV_PROJECT="$warm_dir/python-dev" \
+                    UV_PROJECT_ENVIRONMENT="$warm_dir/python-dev/.venv" \
+                    uv sync --quiet --no-python-downloads \
+                        --project "$warm_dir/python-dev" \
+                        --python "$base_python" >/dev/null
         )
     fi
 fi
