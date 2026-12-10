@@ -772,31 +772,58 @@ def test_subprocess_runner_start_verifies_tcp_port_ownership_and_terminates() ->
             os.kill(pid, 0)
 
 
-def test_lsof_port_ownership_fallback_matches_pgid(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The macOS `lsof` ownership fallback matches only PIDs in the target process group."""
+def test_lsof_port_ownership_fallback_uses_abs_path_capped_timeout_and_reports_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MacOS `lsof` fallback uses `/usr/sbin/lsof`, caps timeout, and raises on launch failure."""
     import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess monkeypatch.
 
     my_pid = os.getpid()
     my_pgid = os.getpgid(my_pid)
+    recorded_calls: list[tuple[object, object]] = []
 
-    def fake_lsof_match(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+    def fake_lsof_match(
+        argv: object,
+        **_kwargs: object,
+    ) -> _subprocess.CompletedProcess[str]:
+        recorded_calls.append((argv, _kwargs.get("timeout")))
         return _subprocess.CompletedProcess(
-            args=["lsof"],
+            args=["/usr/sbin/lsof"],
             returncode=0,
             stdout=f"p{my_pid}\nn127.0.0.1:8822\n",
             stderr="",
         )
 
     monkeypatch.setattr(_subprocess, "run", fake_lsof_match)
-    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822) is True
-    assert _lsof_pgid_owns_tcp_port(my_pgid + 999_999, 8822) is False
+    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=0.35) is True
+    assert _lsof_pgid_owns_tcp_port(my_pgid + 999_999, 8822, timeout_seconds=50.0) is False
+    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=0.0) is False
+
+    expected_two_calls = 2
+    assert len(recorded_calls) == expected_two_calls
+    assert recorded_calls[0][0] == [
+        "/usr/sbin/lsof",
+        "-nP",
+        "-iTCP:8822",
+        "-sTCP:LISTEN",
+        "-Fp",
+    ]
+    assert recorded_calls[0][1] == pytest.approx(0.35)
+    assert recorded_calls[1][1] == pytest.approx(2.0)
+
+    def fake_lsof_timeout(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+        raise _subprocess.TimeoutExpired(cmd=["/usr/sbin/lsof"], timeout=0.35)
+
+    monkeypatch.setattr(_subprocess, "run", fake_lsof_timeout)
+    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=0.35) is False
 
     def fake_lsof_fail(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
-        msg = "lsof missing"
-        raise OSError(msg)
+        msg = "No such file or directory"
+        raise FileNotFoundError(msg)
 
     monkeypatch.setattr(_subprocess, "run", fake_lsof_fail)
-    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822) is False
+    with pytest.raises(ToolExecutionError, match="/usr/sbin/lsof"):
+        _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=1.0)
 
 
 def test_sigterm_during_teardown_grace_period_still_escalates_to_sigkill(tmp_path: Path) -> None:
@@ -861,6 +888,21 @@ def test_sigterm_during_managed_process_terminate_grace_period_still_sigkills(
         os.kill(child_pid, 0)
 
 
+def test_sighup_is_deferred_during_defer_cancellation_and_raises_cancellation_error() -> None:
+    """SIGHUP is handled by `cancellation_scope` and deferred during `defer_cancellation`."""
+    reached_after_sighup = False
+
+    def _trigger() -> None:
+        nonlocal reached_after_sighup
+        with defer_cancellation():
+            os.kill(os.getpid(), signal.SIGHUP)
+            reached_after_sighup = True
+
+    with cancellation_scope(), pytest.raises(CancellationError, match="SIGHUP"):
+        _trigger()
+    assert reached_after_sighup is True
+
+
 def test_sigterm_deferred_during_defer_cancellation_block_raises_on_exit() -> None:
     """Nested `defer_cancellation` blocks delay raising CancellationError until outermost exit."""
     import threading  # noqa: PLC0415  Local import for worker-thread no-op check.
@@ -903,6 +945,44 @@ def test_subprocess_runner_start_rejects_empty_argv_and_missing_executable() -> 
         runner.start(ProcessRequest(argv=("/nonexistent/smolquint-missing-server",)))
 
 
+def test_subprocess_runner_start_wraps_emfile_on_capture_files_and_closes_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EMFILE when opening stdout/stderr capture files closes open handles & raises ToolError."""
+    import errno  # noqa: PLC0415  Local import for EMFILE errno simulation.
+    import tempfile as _tempfile  # noqa: PLC0415  Local alias for TemporaryFile monkeypatch.
+
+    runner = SubprocessRunner()
+    req = ProcessRequest(argv=(sys.executable, "-I", "-c", "pass"))
+    real_temp_file = _tempfile.TemporaryFile
+
+    # Case 1: first TemporaryFile fails with EMFILE.
+    def fail_first(*_args: object, **_kwargs: object) -> object:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(_tempfile, "TemporaryFile", fail_first)
+    with pytest.raises(ToolExecutionError, match="Too many open files"):
+        runner.start(req)
+
+    # Case 2: first TemporaryFile succeeds, second fails with EMFILE -> first MUST be closed.
+    opened_files: list[object] = []
+
+    def fail_second(*, mode: str = "w+b") -> object:
+        if not opened_files:
+            fh = real_temp_file(mode=mode)
+            opened_files.append(fh)
+            return fh
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(_tempfile, "TemporaryFile", fail_second)
+    with pytest.raises(ToolExecutionError, match="Too many open files"):
+        runner.start(req)
+
+    assert len(opened_files) == 1
+    first_fh = opened_files[0]
+    assert getattr(first_fh, "closed", False) is True
+
+
 def test_sigterm_during_process_registration_still_tears_down_child_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -943,7 +1023,7 @@ def test_pgid_owns_tcp_port_dispatches_to_lsof_when_proc_absent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When `/proc/net/tcp` does not exist (macOS), `_pgid_owns_tcp_port` uses `lsof`."""
+    """When `/proc/net/tcp` does not exist (macOS), `_pgid_owns_tcp_port` uses `/usr/sbin/lsof`."""
     import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess monkeypatch.
 
     import smolquint.process as process_module  # noqa: PLC0415  Local alias for proc constant.
@@ -955,10 +1035,28 @@ def test_pgid_owns_tcp_port_dispatches_to_lsof_when_proc_absent(
         _subprocess,
         "run",
         lambda *_a, **_kw: _subprocess.CompletedProcess(
-            args=["lsof"],
+            args=["/usr/sbin/lsof"],
             returncode=0,
             stdout=f"p{my_pid}\n",
             stderr="",
         ),
     )
-    assert _pgid_owns_tcp_port(my_pgid, 9999) is True
+    assert _pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=1.5) is True
+
+
+def test_fake_process_runner_default_start_tracks_port_and_terminates() -> None:
+    """Default `FakeProcessRunner.start` extracts `--port=<N>` and tracks lifecycle."""
+    runner = FakeProcessRunner()
+    handle = runner.start(ProcessRequest(argv=("apalache-mc", "server", "--port=41234")))
+    expected_port = 41_234
+    assert handle.pid > 0
+    assert handle.poll() is None
+    assert handle.owns_tcp_port(expected_port) is True
+    assert handle.owns_tcp_port(expected_port + 1) is False
+    result = handle.terminate()
+    assert result.returncode == -signal.SIGTERM
+    assert handle.poll() == -signal.SIGTERM
+    assert handle.owns_tcp_port(expected_port) is False
+
+    no_port = runner.start(ProcessRequest(argv=("quint", "verify")))
+    assert no_port.owns_tcp_port(expected_port) is False

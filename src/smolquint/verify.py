@@ -29,6 +29,7 @@ VERIFY_EXIT_TOOL_ERROR = 3
 DEFAULT_MAX_PORT_ATTEMPTS = 3
 APALACHE_BACKEND = "apalache"
 _SERVER_POLL_INTERVAL_SECONDS = 0.02
+_OWNERSHIP_RECHECK_INTERVAL_SECONDS = 0.25
 _BIND_CONFLICT_MARKERS = (
     "address already in use",
     "bindexception",
@@ -394,7 +395,12 @@ def _wait_for_server_ready(
 ) -> tuple[bool, ProcessResult | None]:
     """Wait until `server` owns TCP `port`, exits early, or `deadline` expires."""
     while True:
-        if server.owns_tcp_port(port):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if server.poll() is not None:
+                return False, server.terminate()
+            return False, None
+        if server.owns_tcp_port(port, timeout_seconds=remaining):
             return True, None
         if server.poll() is not None:
             return False, server.terminate()
@@ -424,10 +430,101 @@ class _AttemptOutcome:
     bind_conflict: bool = False
     server_timed_out: bool = False
     server_failed: bool = False
+    server_died: bool = False
+    server_lost_port: bool = False
+
+
+def _server_lost_outcome(server: ManagedProcess) -> _AttemptOutcome:
+    """Record whether the owned Apalache server exited or lost its listener port."""
+    exited = server.poll() is not None
+    server_result = server.terminate()
+    if exited:
+        return _AttemptOutcome(proc=server_result, server_died=True)
+    return _AttemptOutcome(proc=server_result, server_lost_port=True)
+
+
+def _timed_out_quint_outcome(quint_proc: ManagedProcess) -> _AttemptOutcome:
+    """Terminate Quint on deadline expiry and return a timed-out outcome."""
+    quint_result = quint_proc.terminate()
+    return _AttemptOutcome(
+        proc=ProcessResult(
+            returncode=quint_result.returncode,
+            stdout=quint_result.stdout,
+            stderr=quint_result.stderr,
+            timed_out=True,
+        )
+    )
+
+
+def _finalize_completed_quint(
+    *,
+    quint_proc: ManagedProcess,
+    server: ManagedProcess,
+    port: int,
+    deadline: float,
+) -> _AttemptOutcome:
+    """Collect Quint output only if the owned Apalache server still lives and owns `port`."""
+    quint_result = quint_proc.terminate()
+    if server.poll() is not None:
+        return _AttemptOutcome(proc=server.terminate(), server_died=True)
+    if quint_result.timed_out or quint_result.returncode < 0:
+        return _AttemptOutcome(proc=quint_result)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _AttemptOutcome(
+            proc=ProcessResult(
+                returncode=quint_result.returncode,
+                stdout=quint_result.stdout,
+                stderr=quint_result.stderr,
+                timed_out=True,
+            )
+        )
+    if not server.owns_tcp_port(port, timeout_seconds=remaining):
+        return _server_lost_outcome(server)
+    return _AttemptOutcome(proc=quint_result)
+
+
+def _supervise_quint_with_server(
+    *,
+    quint_proc: ManagedProcess,
+    server: ManagedProcess,
+    port: int,
+    deadline: float,
+) -> _AttemptOutcome:
+    """Supervise `quint_proc` alongside `server`; stop Quint if `server` dies or loses `port`."""
+    last_ownership_check = time.monotonic()
+    while True:
+        if server.poll() is not None:
+            quint_proc.terminate()
+            return _AttemptOutcome(proc=server.terminate(), server_died=True)
+
+        if quint_proc.poll() is not None:
+            return _finalize_completed_quint(
+                quint_proc=quint_proc,
+                server=server,
+                port=port,
+                deadline=deadline,
+            )
+
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            return _timed_out_quint_outcome(quint_proc)
+
+        if now - last_ownership_check >= _OWNERSHIP_RECHECK_INTERVAL_SECONDS:
+            if not server.owns_tcp_port(port, timeout_seconds=remaining):
+                quint_proc.terminate()
+                return _server_lost_outcome(server)
+            last_ownership_check = time.monotonic()
+            remaining = deadline - last_ownership_check
+            if remaining <= 0:
+                return _timed_out_quint_outcome(quint_proc)
+
+        time.sleep(min(_SERVER_POLL_INTERVAL_SECONDS, remaining))
 
 
 def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
-    """Start our pinned Apalache server, verify ownership, run `quint verify`, and tear down."""
+    """Start our pinned Apalache server, supervise it while `quint verify` runs, and tear down."""
     with _verify_workspace(ctx.toolchain) as workspace:
         server_request = ProcessRequest(
             argv=(normalize_path(ctx.toolchain.apalache_mc), "server", f"--port={port}"),
@@ -466,11 +563,30 @@ def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
                 env=workspace.env,
                 timeout_seconds=remaining,
             )
-            proc_result = ctx.runner.run(quint_request)
-            if proc_result.timed_out or proc_result.returncode < 0:
-                return _AttemptOutcome(proc=proc_result)
-            parsed = parse_quint_verify_output(proc_result.returncode, workspace.out_path)
-            return _AttemptOutcome(proc=proc_result, parsed=parsed)
+            quint_proc: ManagedProcess | None = None
+            try:
+                with defer_cancellation():
+                    quint_proc = ctx.runner.start(quint_request)
+                supervised = _supervise_quint_with_server(
+                    quint_proc=quint_proc,
+                    server=server,
+                    port=port,
+                    deadline=ctx.deadline,
+                )
+            finally:
+                if quint_proc is not None:
+                    quint_proc.terminate()
+
+            if (
+                supervised.server_died
+                or supervised.server_lost_port
+                or supervised.proc is None
+                or supervised.proc.timed_out
+                or supervised.proc.returncode < 0
+            ):
+                return supervised
+            parsed = parse_quint_verify_output(supervised.proc.returncode, workspace.out_path)
+            return _AttemptOutcome(proc=supervised.proc, parsed=parsed)
         finally:
             if server is not None:
                 server.terminate()
@@ -534,15 +650,13 @@ def _interpret_attempt(
 
     proc = attempt_outcome.proc
     assert proc is not None  # noqa: S101  Non-server-timeout paths always carry a ProcessResult.
-    if attempt_outcome.server_failed:
+    server_detail = _server_failure_detail(attempt_outcome, proc=proc, port=port)
+    if server_detail is not None:
         return _make_check_result(
             instance=instance,
             outcome=VerifyOutcome.TOOL_ERROR,
             raw_status=QuintVerifyStatus.TOOL_ERROR,
-            detail=(
-                f"tool error: Apalache server exited {proc.returncode} "
-                f"before listening on port {port}"
-            ),
+            detail=server_detail,
             meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
         )
 
@@ -575,6 +689,27 @@ def _interpret_attempt(
         detail=detail,
         meta=_AttemptMeta(port=port, attempts=attempt, proc=proc, has_trace=parsed.has_trace),
     )
+
+
+def _server_failure_detail(
+    attempt_outcome: _AttemptOutcome,
+    *,
+    proc: ProcessResult,
+    port: int,
+) -> str | None:
+    """Return a diagnostic message when the owned server failed before or during verify."""
+    if attempt_outcome.server_failed:
+        return (
+            f"tool error: Apalache server exited {proc.returncode} before listening on port {port}"
+        )
+    if attempt_outcome.server_died:
+        return (
+            f"tool error: Apalache server exited {proc.returncode} "
+            f"during verification on port {port}"
+        )
+    if attempt_outcome.server_lost_port:
+        return f"tool error: Apalache server lost ownership of port {port} during verification"
+    return None
 
 
 def verify_instance(

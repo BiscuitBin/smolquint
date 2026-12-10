@@ -70,6 +70,15 @@ STARTER_CONFIG_TEMPLATE = (
     "\n"
     "[[tests]]\n"
     f'spec = "{STARTER_SPEC_RELPATH.as_posix()}"\n'
+    "\n"
+    "[[verify.instances]]\n"
+    'name = "counter_non_negative"\n'
+    f'spec = "{STARTER_SPEC_RELPATH.as_posix()}"\n'
+    'main = "counter"\n'
+    'init = "init"\n'
+    'step = "step"\n'
+    "max_steps = 5\n"
+    'invariants = ["non_negative"]\n'
 )
 
 STARTER_SPEC_TEMPLATE = (

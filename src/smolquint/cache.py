@@ -102,7 +102,11 @@ def _verify_digest(path: Path, pin: ArtifactPin) -> None:
 
 def _normalize_dir(path: Path) -> Path:
     """Expand user markers and return a normalized absolute Path without interior `//`."""
-    return Path(os.path.normpath(str(path.expanduser().resolve())))
+    try:
+        return Path(os.path.normpath(str(path.expanduser().resolve())))
+    except (OSError, RuntimeError) as exc:
+        msg = f"Failed to resolve cache path {path}: {exc}"
+        raise CacheError(msg) from exc
 
 
 def ensure_cache_outside_project(cache_dir: Path, project_root: Path) -> None:
@@ -230,10 +234,17 @@ def _remove_corrupt_entry(target: Path) -> None:
         st = os.lstat(target)
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(target)
-    else:
-        target.unlink(missing_ok=True)
+    except OSError as exc:
+        msg = f"Failed to inspect corrupt cache entry {target}: {exc}"
+        raise CacheError(msg) from exc
+    try:
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(target)
+        else:
+            target.unlink(missing_ok=True)
+    except OSError as exc:
+        msg = f"Failed to remove corrupt cache entry {target}: {exc}"
+        raise CacheError(msg) from exc
 
 
 def _validate_archive_member_path(raw_name: str, *, archive_name: str) -> PurePosixPath | None:
@@ -446,10 +457,14 @@ def _extract_archive_safely(
         "files": state.files,
         "symlinks": state.symlinks,
     }
-    (extract_root / ARCHIVE_MANIFEST_NAME).write_text(
-        json.dumps(manifest, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        (extract_root / ARCHIVE_MANIFEST_NAME).write_text(
+            json.dumps(manifest, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        msg = f"Failed to write archive manifest for {pin.name}: {exc}"
+        raise CacheError(msg) from exc
 
 
 def _is_str_dict(raw: object) -> TypeGuard[dict[str, str]]:
@@ -646,7 +661,8 @@ def _atomic_symlink(target: Path, link_path: Path) -> None:
         tmp_link.symlink_to(target)
         tmp_link.replace(link_path)
     except BaseException:
-        tmp_link.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp_link.unlink(missing_ok=True)
         raise
 
 
@@ -744,6 +760,36 @@ class ToolCache:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
 
+    def _create_staging_file(self, pin: ArtifactPin) -> Path:
+        """Create a private file under `<cache>/staging`, wrapping OSError in CacheError."""
+        staging_dir = self._cache_dir / "staging"
+        try:
+            staging_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
+            fd, raw_staging = tempfile.mkstemp(
+                prefix=f"{pin.name}-",
+                suffix=".part",
+                dir=staging_dir,
+            )
+            os.close(fd)
+        except OSError as exc:
+            msg = f"Failed to prepare cache staging for {pin.name}: {exc}"
+            raise CacheError(msg) from exc
+        return Path(raw_staging)
+
+    def _create_archive_staging(self, pin: ArtifactPin) -> tuple[Path, Path]:
+        """Create staging archive file and extraction dir, cleaning up and raising CacheError."""
+        staging_archive = self._create_staging_file(pin)
+        try:
+            staging_extract = Path(
+                tempfile.mkdtemp(prefix=f"{pin.name}-extract-", dir=self._cache_dir / "staging")
+            )
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                staging_archive.unlink(missing_ok=True)
+            msg = f"Failed to prepare archive staging for {pin.name}: {exc}"
+            raise CacheError(msg) from exc
+        return staging_archive, staging_extract
+
     def ensure_binary(self, pin: ArtifactPin) -> Path:
         """Return a verified executable path for `pin`, recovering corrupt entries via download."""
         target = self.binary_path(pin)
@@ -753,21 +799,16 @@ class ToolCache:
                 return existing
 
             _remove_corrupt_entry(target)
-
-            staging_dir = self._cache_dir / "staging"
-            staging_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
-            fd, raw_staging = tempfile.mkstemp(
-                prefix=f"{pin.name}-",
-                suffix=".part",
-                dir=staging_dir,
-            )
-            os.close(fd)
-            staging_path = Path(raw_staging)
+            staging_path = self._create_staging_file(pin)
 
             try:
                 self._downloader.download(pin.url, staging_path)
-                _verify_digest(staging_path, pin)
-                staging_path.chmod(EXECUTABLE_MODE)
+                try:
+                    _verify_digest(staging_path, pin)
+                    staging_path.chmod(EXECUTABLE_MODE)
+                except OSError as exc:
+                    msg = f"Failed to prepare cached {pin.name} in staging: {exc}"
+                    raise CacheError(msg) from exc
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     staging_path.replace(target)
@@ -775,13 +816,15 @@ class ToolCache:
                     msg = f"Failed to publish cached {pin.name} at {target}: {exc}"
                     raise CacheError(msg) from exc
             except DownloadError:
-                staging_path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    staging_path.unlink(missing_ok=True)
                 concurrent = _use_valid_existing(target, pin)
                 if concurrent is not None:
                     return concurrent
                 raise
             except BaseException:
-                staging_path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    staging_path.unlink(missing_ok=True)
                 raise
 
         return target
@@ -795,27 +838,24 @@ class ToolCache:
         """Return a verified extracted archive directory for `pin`, downloading on miss."""
         target = self.archive_dir(pin)
         with self._artifact_lock(pin):
-            if _inspect_archive_dir(target, pin, required_executables).state is CacheState.VALID:
+            try:
+                inspection = _inspect_archive_dir(target, pin, required_executables)
+            except OSError as exc:
+                msg = f"Failed to inspect cached {pin.name} at {target}: {exc}"
+                raise CacheError(msg) from exc
+            if inspection.state is CacheState.VALID:
                 return target
 
             _remove_corrupt_entry(target)
-
-            staging_dir = self._cache_dir / "staging"
-            staging_dir.mkdir(parents=True, exist_ok=True, mode=STAGING_DIR_MODE)
-            fd, raw_staging = tempfile.mkstemp(
-                prefix=f"{pin.name}-",
-                suffix=".part",
-                dir=staging_dir,
-            )
-            os.close(fd)
-            staging_archive = Path(raw_staging)
-            staging_extract = Path(
-                tempfile.mkdtemp(prefix=f"{pin.name}-extract-", dir=staging_dir)
-            )
+            staging_archive, staging_extract = self._create_archive_staging(pin)
 
             try:
                 self._downloader.download(pin.url, staging_archive)
-                _verify_digest(staging_archive, pin)
+                try:
+                    _verify_digest(staging_archive, pin)
+                except OSError as exc:
+                    msg = f"Failed to read staged archive for {pin.name}: {exc}"
+                    raise CacheError(msg) from exc
                 _extract_archive_safely(
                     staging_archive,
                     staging_extract,
@@ -829,9 +869,11 @@ class ToolCache:
                     msg = f"Failed to publish cached {pin.name} at {target}: {exc}"
                     raise CacheError(msg) from exc
             finally:
-                staging_archive.unlink(missing_ok=True)
-                if staging_extract.exists():
-                    shutil.rmtree(staging_extract)
+                with contextlib.suppress(OSError):
+                    staging_archive.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    if staging_extract.exists():
+                        shutil.rmtree(staging_extract)
 
         return target
 
@@ -860,8 +902,12 @@ class ToolCache:
         """Atomically symlink `entry_name -> target_dir` inside the resolved `QUINT_HOME`."""
         _validate_quint_home_entry_name(entry_name)
         quint_home = self.quint_home_dir(project_root)
-        quint_home.mkdir(parents=True, exist_ok=True)
-        _atomic_symlink(target_dir, quint_home / entry_name)
+        try:
+            quint_home.mkdir(parents=True, exist_ok=True)
+            _atomic_symlink(target_dir, quint_home / entry_name)
+        except OSError as exc:
+            msg = f"Failed to link {entry_name} into QUINT_HOME {quint_home}: {exc}"
+            raise CacheError(msg) from exc
         return quint_home
 
     def ensure_project_quint_home(

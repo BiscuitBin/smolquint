@@ -24,11 +24,12 @@
 --     files into non-Python projects.
 --   - `--version` flag and `version` subcommand (`smolquint <version>`, exit 0).
 --   - `smolquint init`: writes `smolquint.toml` (with a starter `[[tests]]`
---     target) and a starter spec (`specs/counter.qnt`) that typechecks and has
---     a passing spec test, using exclusive creation (never truncating
---     concurrent files, rolling back only files created by the current run on
---     failure), enforcing project containment on the starter spec path, and
---     refusing to overwrite an existing config or starter spec.
+--     target and a starter `[[verify.instances]]` entry) and a starter spec
+--     (`specs/counter.qnt`) that typechecks, passes its starter spec test, and
+--     holds under `smolquint verify`, using exclusive creation (never
+--     truncating concurrent files, rolling back only files created by the
+--     current run on failure), enforcing project containment on the starter
+--     spec path, and refusing to overwrite an existing config or starter spec.
 --   - `smolquint quint ...`: resolves the project root (nearest ancestor with
 --     `smolquint.toml`, or a global cache key when outside any project), refuses
 --     cache directories inside a discovered project root, resolves the shipped
@@ -448,6 +449,7 @@ rule InitProject {
     ensures: project.has_config = true
     ensures: project.has_starter_spec = true
     ensures: project.config_valid = true
+    ensures: project.verify_config_valid = true
     ensures: starter = SpecFile.created(
         project: project,
         relative_path: starter_spec_path(),
@@ -461,8 +463,20 @@ rule InitProject {
         expected_outcome: passed,
         failed_test_names: {}
     )
+    ensures: starter_verify = VerifyInstance.created(
+        project: project,
+        name: "counter_non_negative",
+        spec: starter,
+        main_module: "counter",
+        init_action: "init",
+        step_action: "step",
+        max_steps: 5,
+        invariants: {"non_negative"},
+        expected_raw_status: ok
+    )
     ensures: project.specs = {starter}
     ensures: project.test_targets = {starter_test}
+    ensures: project.verify_instances = {starter_verify}
     ensures: InitInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -472,14 +486,15 @@ rule InitProject {
     )
 
     @guidance
-        -- Writes `specs/counter.qnt` (containing a passing starter test) and
-        -- `smolquint.toml` (declaring `specs` and a starter `[[tests]]` entry)
-        -- using exclusive creation (open mode "x") so concurrent files are
-        -- never truncated, rolling back only files created by this invocation
-        -- if the second write fails. Works identically in Python and
-        -- non-Python projects without creating a Python manifest or virtual
-        -- environment. Prints created paths to stdout, writes nothing to
-        -- stderr, and exits 0.
+        -- Writes `specs/counter.qnt` (containing a passing starter test and
+        -- holding invariant `non_negative`) and `smolquint.toml` (declaring
+        -- `specs`, a starter `[[tests]]` entry, and a starter
+        -- `[[verify.instances]]` entry `counter_non_negative`) using exclusive
+        -- creation (open mode "x") so concurrent files are never truncated,
+        -- rolling back only files created by this invocation if the second
+        -- write fails. Works identically in Python and non-Python projects
+        -- without creating a Python manifest or virtual environment. Prints
+        -- created paths to stdout, writes nothing to stderr, and exits 0.
 }
 
 rule RefuseInitWhenStarterEscapesProject {
@@ -1344,12 +1359,12 @@ rule VerifyStopsServerOnInterruption {
     )
 
     @guidance
-        -- Cancellation handling (`SIGINT` and `SIGTERM`) spans the entire
-        -- `smolquint verify` command. Signal-triggered cancellation is
+        -- Cancellation handling (`SIGINT`, `SIGTERM`, and `SIGHUP`) spans the
+        -- entire `smolquint verify` command. Signal-triggered cancellation is
         -- deferred during process registration and process-group teardown so
-        -- `SIGTERM`-to-`SIGKILL` escalation always finishes before unwinding
-        -- temporary directories, reporting cancellation to stderr, and exiting
-        -- with exit code 3.
+        -- `SIGTERM`-to-`SIGKILL` escalation always finishes for both Quint and
+        -- Apalache process groups before unwinding temporary directories,
+        -- reporting cancellation to stderr, and exiting with exit code 3.
 }
 
 rule VerifyPassesWhenAllInstancesHold {
@@ -1388,13 +1403,17 @@ rule VerifyPassesWhenAllInstancesHold {
         -- `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`, and the project's
         -- managed `QUINT_HOME` in the per-user cache with
         -- `apalache-dist-<version>` linked via `link_into_quint_home`), waits
-        -- until that server process group owns the TCP listener, retries
-        -- bounded fresh ports on bind conflict while the shared deadline has
-        -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
-        -- with the remaining deadline and fresh `--out` JSON path, stops both
-        -- Quint and Apalache process groups under separately bounded teardown,
-        -- and exits 0 when every instance reports `stage == "verifying"` and
-        -- `status == "ok"`.
+        -- until that server process group owns the TCP listener (probing Linux
+        -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
+        -- instance budget, surfacing probe launch failures directly as tool
+        -- errors), retries bounded fresh ports on bind conflict while the
+        -- shared deadline has time remaining, runs
+        -- `quint verify --server-endpoint=127.0.0.1:<port>` while supervising
+        -- the owned Apalache server (if the server exits or loses ownership of
+        -- the port during Quint's run, stops Quint immediately and classifies
+        -- the attempt as `tool_error`), stops both Quint and Apalache process
+        -- groups under separately bounded teardown, and exits 0 when every
+        -- instance reports `stage == "verifying"` and `status == "ok"`.
 }
 
 rule VerifyReportsViolationWithDistinctExitCode {
@@ -1640,7 +1659,9 @@ surface CliCommands {
         -- path, creates files exclusively without truncating concurrent files,
         -- rolls back only its own files on partial failure, never overwrites
         -- an existing `smolquint.toml` or starter spec, and creates a starter
-        -- spec that passes `quint typecheck` and a starter spec test.
+        -- spec and config (`specs`, `[[tests]]`, and `[[verify.instances]]`)
+        -- that pass `quint typecheck`, the starter spec test, and
+        -- `smolquint verify`.
 
     @guarantee PinnedCacheIsolation
         -- `smolquint check`, `smolquint quint`, and `smolquint verify` refuse
@@ -1651,8 +1672,11 @@ surface CliCommands {
         -- locked `ToolCache.ensure_archive` path) before use without leaving a
         -- usable file on mismatch or invalid archive, recover corrupt or
         -- non-regular cached entries by removing and re-downloading, reuse
-        -- valid cached (or concurrently published) entries, and store
-        -- downloads and managed `QUINT_HOME` only in the per-user cache.
+        -- valid cached (or concurrently published) entries, wrap cache
+        -- filesystem errors (staging, locks, `QUINT_HOME` linking, path
+        -- resolution) in `CacheError` so `verify` exits 3 and `check`/`quint`
+        -- report them cleanly, and store downloads and managed `QUINT_HOME`
+        -- only in the per-user cache.
 
     @guarantee EvaluatorPreinstalledInQuintHome
         -- Before every managed or passthrough Quint invocation, the pinned
@@ -1686,15 +1710,20 @@ surface CliCommands {
         -- literals and expressions) without relying on naming conventions.
 
     @guarantee VerifyPerRunPortAndTeardown
-        -- Each verify instance uses one shared monotonic deadline, starts the
-        -- pinned `apalache-mc server --port=<port>` directly in its own
-        -- process group, verifies that process owns the TCP listener before
-        -- invoking `quint verify` against it, retries bounded fresh ports on
-        -- bind conflict while deadline remains, turns setup failures into
-        -- per-instance tool errors, and stops both Quint and Apalache process
-        -- groups under separately bounded teardown with whole-command deferred
-        -- `SIGINT`/`SIGTERM` cancellation so registration and `SIGKILL`
-        -- escalation cannot be interrupted.
+        -- Each verify instance uses one shared monotonic deadline, opens child
+        -- capture files inside its guarded startup block, starts the pinned
+        -- `apalache-mc server --port=<port>` directly in its own process
+        -- group, verifies that process owns the TCP listener (using Linux
+        -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
+        -- budget, reporting probe launch errors directly), supervises the
+        -- owned server while `quint verify` runs (stopping Quint and
+        -- classifying as `tool_error` if the server exits or loses port
+        -- ownership), retries bounded fresh ports on bind conflict while
+        -- deadline remains, turns setup failures into per-instance tool
+        -- errors, and stops both Quint and Apalache process groups under
+        -- separately bounded teardown with whole-command deferred
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` cancellation so registration and
+        -- `SIGKILL` escalation cannot be interrupted.
 
     @guarantee VerifyDistinctViolationAndToolError
         -- `smolquint verify` classifies results from Quint's exit code paired

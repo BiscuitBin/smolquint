@@ -23,6 +23,7 @@ DEFAULT_TERMINATE_GRACE_SECONDS = 2.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 2.0
 _POLL_INTERVAL_SECONDS = 0.02
 _KILL_WAIT_FLOOR_SECONDS = 1.0
+_LSOF_BIN = "/usr/sbin/lsof"
 _LSOF_TIMEOUT_SECONDS = 2.0
 _PROC_ROOT = Path("/proc")
 _PROC_NET_FILES = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
@@ -66,7 +67,7 @@ _CANCELLATION = _CancellationState()
 
 @contextlib.contextmanager
 def cancellation_scope() -> Iterator[None]:
-    """Install deferred SIGTERM/SIGINT cancellation handling on the main thread."""
+    """Install deferred SIGINT/SIGTERM/SIGHUP cancellation handling on the main thread."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -87,17 +88,15 @@ def cancellation_scope() -> Iterator[None]:
             return
         raise CancellationError(sig_name)
 
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    prev_sigint = signal.getsignal(signal.SIGINT)
+    previous: list[tuple[signal.Signals, _SignalHandler]] = []
     _CANCELLATION.scope_depth = 1
     _CANCELLATION.pending_signal = None
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
     try:
+        previous.extend((sig, signal.signal(sig, _on_signal)) for sig in _FORWARDED_SIGNALS)
         yield
     finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        signal.signal(signal.SIGINT, prev_sigint)
+        for sig, handler in reversed(previous):
+            signal.signal(sig, handler)
         _CANCELLATION.scope_depth = 0
         _CANCELLATION.pending_signal = None
 
@@ -151,7 +150,7 @@ class ManagedProcess(Protocol):
     def poll(self) -> int | None:
         """Return the process exit code if exited, or None while still running."""
 
-    def owns_tcp_port(self, port: int) -> bool:
+    def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
         """Return True iff this process group owns a TCP LISTEN socket on `port`."""
 
     def terminate(self) -> ProcessResult:
@@ -307,19 +306,38 @@ def _linux_pgid_owns_tcp_port(pgid: int, port: int) -> bool:
     )
 
 
-def _lsof_pgid_owns_tcp_port(pgid: int, port: int) -> bool:
-    """Check `lsof` (used on macOS) to verify that a process in `pgid` listens on TCP `port`."""
+def _lsof_pgid_owns_tcp_port(
+    pgid: int,
+    port: int,
+    *,
+    timeout_seconds: float | None = None,
+) -> bool:
+    """Check `/usr/sbin/lsof` (used on macOS) to verify a process in `pgid` listens on `port`."""
+    if timeout_seconds is not None:
+        if timeout_seconds <= 0:
+            return False
+        probe_timeout = min(_LSOF_TIMEOUT_SECONDS, timeout_seconds)
+    else:
+        probe_timeout = _LSOF_TIMEOUT_SECONDS
+
     try:
-        completed = subprocess.run(  # noqa: S603  Fixed lsof argv without a shell.
-            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],  # noqa: S607  PATH lookup.
+        completed = subprocess.run(  # noqa: S603  Fixed absolute lsof path without a shell.
+            [_LSOF_BIN, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=_LSOF_TIMEOUT_SECONDS,
+            timeout=probe_timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
         return False
+    except OSError as exc:
+        msg = f"Failed to start {_LSOF_BIN} to inspect port {port}: {exc}"
+        raise ToolExecutionError(msg) from exc
+    except subprocess.SubprocessError as exc:
+        msg = f"{_LSOF_BIN} failed while inspecting port {port}: {exc}"
+        raise ToolExecutionError(msg) from exc
+
     for line in completed.stdout.splitlines():
         if line.startswith("p"):
             raw_pid = line[1:]
@@ -330,11 +348,16 @@ def _lsof_pgid_owns_tcp_port(pgid: int, port: int) -> bool:
     return False
 
 
-def _pgid_owns_tcp_port(pgid: int, port: int) -> bool:
+def _pgid_owns_tcp_port(
+    pgid: int,
+    port: int,
+    *,
+    timeout_seconds: float | None = None,
+) -> bool:
     """Return True iff a process in process group `pgid` holds a TCP LISTEN socket on `port`."""
     if _PROC_NET_FILES[0].is_file():
         return _linux_pgid_owns_tcp_port(pgid, port)
-    return _lsof_pgid_owns_tcp_port(pgid, port)
+    return _lsof_pgid_owns_tcp_port(pgid, port, timeout_seconds=timeout_seconds)
 
 
 class _SubprocessHandle:
@@ -365,11 +388,11 @@ class _SubprocessHandle:
             return self._terminated_result.returncode
         return self._proc.poll()
 
-    def owns_tcp_port(self, port: int) -> bool:
+    def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
         """Return True iff this live process group holds a TCP LISTEN socket on `port`."""
         if self._terminated_result is not None or self._proc.poll() is not None:
             return False
-        return _pgid_owns_tcp_port(self._proc.pid, port)
+        return _pgid_owns_tcp_port(self._proc.pid, port, timeout_seconds=timeout_seconds)
 
     def terminate(self) -> ProcessResult:
         """Tear down this process group with deferred cancellation and return captured stdio."""
@@ -552,12 +575,14 @@ class SubprocessRunner:
             raise ToolExecutionError(msg)
 
         env = None if request.env is None else dict(request.env)
-        stdout_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by handle.
-        stderr_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by handle.
+        stdout_file: IO[bytes] | None = None
+        stderr_file: IO[bytes] | None = None
         proc: subprocess.Popen[bytes] | None = None
         try:
             with defer_cancellation():
                 try:
+                    stdout_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by handle.
+                    stderr_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by handle.
                     proc = subprocess.Popen(  # noqa: S603  Runs explicit argv without a shell.
                         list(request.argv),
                         cwd=request.cwd,
@@ -580,7 +605,11 @@ class SubprocessRunner:
             if proc is not None:
                 with defer_cancellation():
                     _terminate_process_group(proc, self._terminate_grace_seconds)
-            stdout_file.close()
-            stderr_file.close()
+            if stdout_file is not None:
+                with contextlib.suppress(OSError):
+                    stdout_file.close()
+            if stderr_file is not None:
+                with contextlib.suppress(OSError):
+                    stderr_file.close()
             raise
         return handle

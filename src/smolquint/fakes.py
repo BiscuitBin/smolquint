@@ -73,8 +73,9 @@ class FakeManagedProcess:
             return -signal.SIGTERM
         return None
 
-    def owns_tcp_port(self, port: int) -> bool:
+    def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
         """Return True iff this live fake process owns `port`."""
+        del timeout_seconds
         if self.terminated or self._exit_result is not None:
             return False
         return port in self._owned_ports

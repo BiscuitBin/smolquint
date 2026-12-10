@@ -534,6 +534,8 @@ def _check_verify_fixture(
         raise _LiveSmokeError(msg)
     sys.stdout.write("live: holding-only verify exited 0\n")
 
+    _check_starter_init_verify(smolquint_bin, work_root / "init-project", cache_dir, offline_env)
+
     # Spec/argument tool error must exit 3 (distinct from exit 1 violation).
     err_copy = work_root / "fixture-verify-err"
     shutil.copytree(VERIFY_FIXTURE_DIR, err_copy)
@@ -560,6 +562,29 @@ def _check_verify_fixture(
         raise _LiveSmokeError(msg)
     _assert_no_leftover_server(cache_dir)
     sys.stdout.write("live: tool-error verify exited 3 distinctly from violation exit 1\n")
+
+
+def _check_starter_init_verify(
+    smolquint_bin: str,
+    init_project: Path,
+    cache_dir: Path,
+    offline_env: dict[str, str],
+) -> None:
+    """Verify that the fresh `smolquint init` project verifies out of the box."""
+    init_verify = _run_smolquint(smolquint_bin, ["verify"], cwd=init_project, env=offline_env)
+    if (
+        init_verify.returncode != VERIFY_EXIT_OK
+        or "HELD instance:counter_non_negative" not in init_verify.stdout
+    ):
+        msg = (
+            f"starter init project verify expected exit 0, got {init_verify.returncode}:\n"
+            f"stdout:\n{init_verify.stdout}\nstderr:\n{init_verify.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write(
+        "live: starter init project verified counter_non_negative=HELD (exit 0) out of the box\n"
+    )
 
 
 def _build_local_wheel(work_root: Path, cache_dir: Path) -> Path:

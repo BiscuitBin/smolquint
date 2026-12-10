@@ -171,7 +171,7 @@ def _inspect_pin(cache: ToolCache | None, cache_error: str | None, pin: Artifact
     tool_path = cache.artifact_path(pin)
     try:
         inspection = cache.inspect(pin)
-    except OSError as exc:
+    except (OSError, SmolquintError) as exc:
         return ToolReport(
             name=pin.name,
             pinned_version=pin.version,

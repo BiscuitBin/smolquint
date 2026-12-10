@@ -35,10 +35,23 @@ def test_init_project_writes_config_and_starter_spec(tmp_path: Path) -> None:
     assert cfg.schema_version == SCHEMA_VERSION
     assert cfg.specs == (STARTER_SPEC_RELPATH,)
     assert cfg.tests == (SpecTestTarget(spec=STARTER_SPEC_RELPATH),)
+    assert cfg.verify.instances == (
+        VerifyInstanceConfig(
+            name="counter_non_negative",
+            spec=STARTER_SPEC_RELPATH,
+            main="counter",
+            init="init",
+            step="step",
+            max_steps=5,
+            invariants=("non_negative",),
+            timeout_seconds=DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        ),
+    )
 
     spec_text = result.spec_path.read_text(encoding="utf-8")
     assert "module counter" in spec_text
     assert "run incrementTest" in spec_text
+    assert "val non_negative" in spec_text
 
 
 def test_init_project_refuses_to_overwrite_existing_config(tmp_path: Path) -> None:
