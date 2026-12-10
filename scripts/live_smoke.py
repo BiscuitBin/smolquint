@@ -548,8 +548,18 @@ def _check_verify_fixture(
 
     _check_starter_init_verify(smolquint_bin, work_root / "init-project", cache_dir, offline_env)
     _check_canary_and_witness_live(smolquint_bin, work_root, cache_dir, offline_env)
+    _check_verify_tool_error(smolquint_bin, work_root, cache_dir, offline_env)
+    _check_verify_mutants(smolquint_bin, work_root, cache_dir, offline_env)
+    _check_verify_split(smolquint_bin, work_root, cache_dir, offline_env)
 
-    # Spec/argument tool error must exit 3 (distinct from exit 1 violation).
+
+def _check_verify_tool_error(
+    smolquint_bin: str,
+    work_root: Path,
+    cache_dir: Path,
+    offline_env: dict[str, str],
+) -> None:
+    """Confirm spec/argument tool errors in `smolquint verify` exit 3 distinctly from exit 1."""
     err_copy = work_root / "fixture-verify-err"
     shutil.copytree(VERIFY_FIXTURE_DIR, err_copy)
     (err_copy / "smolquint.toml").write_text(
@@ -577,7 +587,89 @@ def _check_verify_fixture(
     _assert_no_leftover_server(cache_dir)
     sys.stdout.write("live: tool-error verify exited 3 distinctly from violation exit 1\n")
 
-    _check_verify_mutants(smolquint_bin, work_root, cache_dir, offline_env)
+
+def _check_verify_split(
+    smolquint_bin: str,
+    work_root: Path,
+    cache_dir: Path,
+    offline_env: dict[str, str],
+) -> None:
+    """Exercise split `smolquint verify --part N/M --receipt` and offline `verify join`."""
+    split_copy = work_root / "fixture-verify-split"
+    shutil.copytree(VERIFY_FIXTURE_DIR, split_copy)
+    (split_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_holds"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["non_negative", "bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
+        'witnesses = ["reached_cap"]\n'
+        "[[verify.mutants]]\n"
+        'name = "exceed_bound"\n'
+        'instance = "counter_holds"\n'
+        'patch = "mutants/exceed_bound.patch"\n',
+        encoding="utf-8",
+    )
+    receipts_dir = work_root / "split-receipts"
+    receipt_1 = receipts_dir / "part-1.json"
+    receipt_2 = receipts_dir / "part-2.json"
+
+    for part_label, receipt_path in (("1/2", receipt_1), ("2/2", receipt_2)):
+        part_proc = _run_smolquint(
+            smolquint_bin,
+            ["verify", "--part", part_label, "--receipt", str(receipt_path)],
+            cwd=split_copy,
+            env=offline_env,
+        )
+        if part_proc.returncode != VERIFY_EXIT_OK or not receipt_path.is_file():
+            msg = (
+                f"split verify part {part_label} expected exit {VERIFY_EXIT_OK} and receipt, "
+                f"got rc={part_proc.returncode}:\n"
+                f"stdout:\n{part_proc.stdout}\nstderr:\n{part_proc.stderr}"
+            )
+            raise _LiveSmokeError(msg)
+
+    _assert_no_leftover_server(cache_dir)
+
+    join_ok = _run_smolquint(
+        smolquint_bin,
+        ["verify", "join", str(receipt_1), str(receipt_2)],
+        cwd=split_copy,
+        env=offline_env,
+    )
+    if (
+        join_ok.returncode != VERIFY_EXIT_OK
+        or "Joined 2 receipt(s), 4/4 check(s): 4 held" not in join_ok.stdout
+    ):
+        msg = (
+            f"split verify join expected exit {VERIFY_EXIT_OK}, got {join_ok.returncode}:\n"
+            f"stdout:\n{join_ok.stdout}\nstderr:\n{join_ok.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+
+    join_missing = _run_smolquint(
+        smolquint_bin,
+        ["verify", "join", str(receipt_1)],
+        cwd=split_copy,
+        env=offline_env,
+    )
+    if (
+        join_missing.returncode != VERIFY_EXIT_TOOL_ERROR
+        or "Missing receipt(s) for part(s): 2/2" not in join_missing.stderr
+    ):
+        msg = (
+            f"split verify join (missing part) expected exit {VERIFY_EXIT_TOOL_ERROR}, "
+            f"got {join_missing.returncode}:\n"
+            f"stdout:\n{join_missing.stdout}\nstderr:\n{join_missing.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    sys.stdout.write(
+        "live: split verify (1/2 + 2/2 across instance/canary/witness/mutant) "
+        "joined cleanly (exit 0) and rejected missing part (exit 3)\n"
+    )
 
 
 def _check_verify_mutants(

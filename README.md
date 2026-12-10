@@ -4,7 +4,7 @@
 
 ## Status
 
-Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec with a passing test, invariant, canary, and witness), `smolquint quint …` (passing any command through to the pinned Quint binary with an isolated `QUINT_HOME` and pre-installed Rust evaluator), `smolquint check` (installing the release-pinned Quint binary and Rust evaluator into a per-user cache with SHA-256 verification, typechecking every configured spec, and running configured `[[tests]]` targets), `smolquint verify` (installing the release-pinned Eclipse Temurin 21 JRE and Apalache into the per-user cache and model-checking explicitly configured instances along with their required canary and optional witness checks, plus optional `[[verify.mutants]]` patches), `smolquint doctor` (reporting platform, virtualization availability, pinned tool cache state, and runnable features in human or `--json` form), and `--version` / `version` (`smolquint.__version__`). Split CI verification, Quint Studio, and VM features are not built yet.
+Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec with a passing test, invariant, canary, and witness), `smolquint quint …` (passing any command through to the pinned Quint binary with an isolated `QUINT_HOME` and pre-installed Rust evaluator), `smolquint check` (installing the release-pinned Quint binary and Rust evaluator into a per-user cache with SHA-256 verification, typechecking every configured spec, and running configured `[[tests]]` targets), `smolquint verify` (installing the release-pinned Eclipse Temurin 21 JRE and Apalache into the per-user cache, model-checking explicitly configured instances along with their required canary, optional witness, and optional mutant checks, and supporting deterministic split CI runs via `--part N/M --receipt <path>` plus offline `smolquint verify join`), `smolquint doctor` (reporting platform, virtualization availability, pinned tool cache state, and runnable features in human or `--json` form), and `--version` / `version` (`smolquint.__version__`). Quint Studio and VM features are not built yet.
 
 ## Installation and usage
 
@@ -62,6 +62,7 @@ smolquint quint --version
 - `smolquint quint …` runs the release-pinned Quint binary directly with arguments, stdin/stdout/stderr, signals, and exit code passed through unchanged inside a controlled environment and an isolated `QUINT_HOME` pre-populated with the pinned Rust evaluator.
 - `smolquint check` downloads the single release-pinned Quint binary and Rust evaluator for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies SHA-256 digests before use, reuses the cache on later runs (including across installation routes), typechecks every spec listed in `smolquint.toml`, and runs every configured `[[tests]]` target via `quint test`.
 - `smolquint verify` installs the pinned Quint binary, Eclipse Temurin 21 JRE, and Apalache archive into the per-user cache with verified SHA-256 checksums, links Apalache into `QUINT_HOME`, runs each explicit `[[verify.instances]]` entry from `smolquint.toml` along with its required `canary` check (which must fail with a verified counterexample and non-empty trace, catching vacuous instances) and each configured `witnesses` observation (which must be observed with its own name in `reached`) against a directly owned Apalache server on its own free loopback port with clean process-group teardown, runs optional `[[verify.mutants]]` unified-diff patches against disposable temporary copies of the project specs (requiring each patch header `# property: <name>` to name one invariant that produces a verified counterexample violation with a non-empty trace, without ever modifying the project's own specs), reports which instance, canary, witness, or mutant failed and why, and exits `0` when all checks hold, `1` on a verification violation or surviving mutant (with no tool errors), `2` on CLI usage errors, or `3` on tool, config, patch, header, or installation errors.
+- `smolquint verify --part N/M --receipt <path>` and `smolquint verify join <receipt>...` spread instance, canary, witness, and mutant checks deterministically across parallel CI jobs, write versioned JSON receipts carrying the effective config hash and pin-set hash, and validate offline that every part and every expected check ran once and held. See [docs/split-verify-ci.md](https://github.com/BiscuitBin/smolquint/blob/main/docs/split-verify-ci.md) for a complete GitHub Actions workflow example.
 
 ## Run from source
 
@@ -85,7 +86,7 @@ Run the offline check suite after `just initialize`:
 just check
 ```
 
-To run the online live smoke check (downloading the real pinned Quint binary, Rust evaluator, Temurin 21 JRE, and Apalache archive and running passthrough, typecheck, passing/failing spec tests, holding/violated/vacuous-canary/unreachable-witness/tool-error verification, caught/surviving mutant checks, and both `uvx` and Python dev-dependency fixture installation routes outside the worktree):
+To run the online live smoke check (downloading the real pinned Quint binary, Rust evaluator, Temurin 21 JRE, and Apalache archive and running passthrough, typecheck, passing/failing spec tests, holding/violated/vacuous-canary/unreachable-witness/tool-error verification, caught/surviving mutant checks, split verify + receipt join, and both `uvx` and Python dev-dependency fixture installation routes outside the worktree):
 
 ```sh
 just live
@@ -95,6 +96,7 @@ Run `just --list` to see all available recipes.
 
 - [CONTRIBUTING.md](https://github.com/BiscuitBin/smolquint/blob/main/CONTRIBUTING.md) — setup, running checks, and working with git worktrees
 - [CHANGELOG.md](https://github.com/BiscuitBin/smolquint/blob/main/CHANGELOG.md) — release history
+- [docs/split-verify-ci.md](https://github.com/BiscuitBin/smolquint/blob/main/docs/split-verify-ci.md) — splitting `smolquint verify` across CI jobs with GitHub Actions
 - [docs/releasing.md](https://github.com/BiscuitBin/smolquint/blob/main/docs/releasing.md) — versioning, tagging, and PyPI release process
 - [docs/decisions/README.md](https://github.com/BiscuitBin/smolquint/blob/main/docs/decisions/README.md) — architecture and tooling decision records
 - [AGENTS.md](https://github.com/BiscuitBin/smolquint/blob/main/AGENTS.md) — instructions for coding agents

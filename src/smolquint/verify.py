@@ -110,6 +110,7 @@ class VerifyCheckResult:
     stdout: str = ""
     stderr: str = ""
     has_trace: bool = False
+    witness_reached: bool | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serializable representation suitable for CI receipts."""
@@ -128,6 +129,7 @@ class VerifyCheckResult:
             "port": self.port,
             "attempts": self.attempts,
             "has_trace": self.has_trace,
+            "witness_reached": self.witness_reached,
         }
 
 
@@ -699,6 +701,7 @@ class _AttemptMeta:
     attempts: int
     proc: ProcessResult | None = None
     has_trace: bool = False
+    witness_reached: bool = False
 
 
 def _make_check_result(
@@ -727,6 +730,7 @@ def _make_check_result(
         stdout="" if meta.proc is None else meta.proc.stdout,
         stderr="" if meta.proc is None else meta.proc.stderr,
         has_trace=meta.has_trace,
+        witness_reached=meta.witness_reached if check.kind is VerifyCheckKind.WITNESS else None,
     )
 
 
@@ -782,12 +786,23 @@ def _interpret_attempt(
     parsed = attempt_outcome.parsed
     assert parsed is not None  # noqa: S101  Completed quint run always parses `--out`.
     outcome, detail = check.classifier(parsed)
+    witness_reached = (
+        check.kind is VerifyCheckKind.WITNESS
+        and check.target is not None
+        and check.target in parsed.reached
+    )
     return _make_check_result(
         check=check,
         outcome=outcome,
         raw_status=parsed.status,
         detail=detail,
-        meta=_AttemptMeta(port=port, attempts=attempt, proc=proc, has_trace=parsed.has_trace),
+        meta=_AttemptMeta(
+            port=port,
+            attempts=attempt,
+            proc=proc,
+            has_trace=parsed.has_trace,
+            witness_reached=witness_reached,
+        ),
     )
 
 

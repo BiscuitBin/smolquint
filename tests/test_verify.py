@@ -1641,6 +1641,7 @@ def test_verify_result_model_supports_receipt_serialization(tmp_path: Path) -> N
         "port": 44_100,
         "attempts": 1,
         "has_trace": False,
+        "witness_reached": None,
     }
 
 
