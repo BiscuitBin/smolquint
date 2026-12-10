@@ -65,6 +65,10 @@ Routine updates arrive through Renovate ([renovate.json](renovate.json)), which 
 
 Run `just audit` to check locked dependencies in `uv.lock` against OSV (`uv audit --locked`). Because it requires network access, `just audit` is intentionally excluded from `just check`. [.github/workflows/audit.yml](.github/workflows/audit.yml) runs `just audit` weekly (Mondays, 06:00 UTC), on pull requests, and on demand (`workflow_dispatch`), and is not a required check. See [decision 0009](docs/decisions/0009-vulnerability-audit-and-renovate.md).
 
+### Live Quint smoke checks
+
+Run `just live` to download the pinned Quint binary over HTTPS into a temporary cache and run real `smolquint init` and `smolquint check` checks against the fixture project (`fixtures/basic/`). Because it requires network access, `just live` is excluded from the offline `just check` gate. [.github/workflows/live.yml](.github/workflows/live.yml) runs `just live` on Linux x86_64 and macOS arm64 as a non-required workflow. See [decision 0015](docs/decisions/0015-process-and-download-seams.md).
+
 ## Secondary worktrees
 
 Work on one ticket per git worktree so branches and environments stay isolated:

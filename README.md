@@ -1,10 +1,22 @@
 # smolquint
 
-`smolquint` will be a command-line tool that installs, manages, and configures Quint and Quint Studio inside a project.
+`smolquint` is a command-line tool that installs, manages, and configures Quint and Quint Studio inside a project.
 
 ## Status
 
-Early development. Quint, Quint Studio, and VM features are not built yet. Today `smolquint` provides only the installable package skeleton (`smolquint.__version__`) and a placeholder CLI supporting `--help`, `--version`, and `version`.
+Early development. Today `smolquint` provides `smolquint init` (creating `smolquint.toml` and a starter Quint spec), `smolquint check` (installing the release-pinned Quint binary into a per-user cache with SHA-256 verification and typechecking every configured spec), and `--version` / `version` (`smolquint.__version__`). Spec tests, Apalache verification, Quint Studio, and VM features are not built yet.
+
+## Usage
+
+In any project directory (Python or not):
+
+```sh
+smolquint init
+smolquint check
+```
+
+- `smolquint init` writes `smolquint.toml` and `specs/counter.qnt`, and refuses to overwrite an existing config or starter spec.
+- `smolquint check` downloads the single release-pinned Quint binary for Linux x86_64 or macOS arm64 into your per-user cache (`SMOLQUINT_CACHE_DIR`, `~/Library/Caches/smolquint` on macOS, or `$XDG_CACHE_HOME/smolquint` / `~/.cache/smolquint` on Linux), verifies its SHA-256 digest before use, reuses the cache on later runs, and typechecks every spec listed in `smolquint.toml`.
 
 ## Run from source
 
@@ -26,6 +38,12 @@ Run the offline check suite after `just initialize`:
 
 ```sh
 just check
+```
+
+To run the online live smoke check (downloading the real pinned Quint binary and typechecking the fixture project outside the worktree):
+
+```sh
+just live
 ```
 
 Run `just --list` to see all available recipes.
