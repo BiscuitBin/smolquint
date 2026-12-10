@@ -19,7 +19,18 @@ ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs", "tests", "verify"
 ALLOWED_TEST_KEYS = frozenset({"spec", "main", "match", "name", "max_samples"})
 ALLOWED_VERIFY_KEYS = frozenset({"instances", "mutants", "timeout_seconds"})
 ALLOWED_VERIFY_INSTANCE_KEYS = frozenset(
-    {"name", "spec", "main", "init", "step", "max_steps", "invariants", "timeout_seconds"}
+    {
+        "name",
+        "spec",
+        "main",
+        "init",
+        "step",
+        "max_steps",
+        "invariants",
+        "canary",
+        "witnesses",
+        "timeout_seconds",
+    }
 )
 ALLOWED_VERIFY_MUTANT_KEYS = frozenset({"name", "instance", "patch", "timeout_seconds"})
 
@@ -80,6 +91,8 @@ STARTER_CONFIG_TEMPLATE = (
     'step = "step"\n'
     "max_steps = 5\n"
     'invariants = ["non_negative"]\n'
+    'canary = "canary_counter_moves"\n'
+    'witnesses = ["reached_three"]\n'
 )
 
 STARTER_SPEC_TEMPLATE = (
@@ -95,6 +108,8 @@ STARTER_SPEC_TEMPLATE = (
     "  }\n"
     "\n"
     "  val non_negative = count >= 0\n"
+    "  val canary_counter_moves = count < 1\n"
+    "  val reached_three = count == 3\n"
     "\n"
     "  run incrementTest = init.then(step).expect(count == 1)\n"
     "}\n"
@@ -137,7 +152,9 @@ class VerifyInstanceConfig:
     step: str
     max_steps: int
     invariants: tuple[str, ...]
-    timeout_seconds: float
+    canary: str
+    witnesses: tuple[str, ...] = ()
+    timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -524,6 +541,30 @@ def _validate_invariants(raw: object, *, location: str) -> tuple[str, ...]:
     return tuple(parsed)
 
 
+def _validate_witnesses(raw: object, *, location: str) -> tuple[str, ...]:
+    """Validate an optional list of distinct Quint witness observation identifiers."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        msg = f"`witnesses` in {location} must be a list of witness observation names."
+        raise ConfigError(msg)
+
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        symbol = _validate_quint_symbol(
+            entry,
+            field_name="witnesses",
+            location=location,
+        )
+        if symbol in seen:
+            msg = f"Duplicate witness {symbol!r} in {location}."
+            raise ConfigError(msg)
+        seen.add(symbol)
+        parsed.append(symbol)
+    return tuple(parsed)
+
+
 def _validate_verify_instance(
     raw: object,
     *,
@@ -559,6 +600,11 @@ def _validate_verify_instance(
     step = _validate_quint_symbol(raw.get("step"), field_name="step", location=location)
     max_steps = _validate_max_steps(raw.get("max_steps"), location=location)
     invariants = _validate_invariants(raw.get("invariants"), location=location)
+    canary = _validate_quint_symbol(raw.get("canary"), field_name="canary", location=location)
+    if canary in invariants:
+        msg = f"`canary` {canary!r} in {location} must not also appear in `invariants`."
+        raise ConfigError(msg)
+    witnesses = _validate_witnesses(raw.get("witnesses"), location=location)
     timeout = _validate_timeout(
         raw.get("timeout_seconds"),
         default=default_timeout,
@@ -572,6 +618,8 @@ def _validate_verify_instance(
         step=step,
         max_steps=max_steps,
         invariants=invariants,
+        canary=canary,
+        witnesses=witnesses,
         timeout_seconds=timeout,
     )
 

@@ -1,7 +1,7 @@
 # property: non_negative
 --- a/specs/counter.qnt
 +++ b/specs/counter.qnt
-@@ -8,6 +8,6 @@
+@@ -17,6 +17,6 @@
    action step = {
      if (count < 3) {
 -      count' = count + 1

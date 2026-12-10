@@ -399,23 +399,29 @@ def _check_fixture_project_pass_and_fail(
 
 
 def _assert_verify_mixed_output(proc: subprocess.CompletedProcess[str], label: str) -> None:
-    """Assert `fixtures/verify` reported one held, one violated, and zero tool errors (exit 1)."""
+    """Assert `fixtures/verify` reported held instance/canary/witness and one violated instance."""
     if proc.returncode != VERIFY_EXIT_VIOLATION:
         msg = (
             f"{label}: expected exit {VERIFY_EXIT_VIOLATION}, got {proc.returncode}:\n"
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         )
         raise _LiveSmokeError(msg)
-    if "HELD instance:counter_holds" not in proc.stdout:
-        msg = f"{label}: missing HELD instance:counter_holds in stdout: {proc.stdout!r}"
-        raise _LiveSmokeError(msg)
+    for expected_stdout in (
+        "HELD instance:counter_holds",
+        "HELD canary:counter_holds:canary_reaches_one",
+        "HELD witness:counter_holds:reached_cap",
+        "HELD canary:counter_violated:canary_reaches_one",
+    ):
+        if expected_stdout not in proc.stdout:
+            msg = f"{label}: missing {expected_stdout!r} in stdout: {proc.stdout!r}"
+            raise _LiveSmokeError(msg)
     if "VIOLATED instance:counter_violated" not in proc.stderr:
         msg = f"{label}: missing VIOLATED instance:counter_violated in stderr: {proc.stderr!r}"
         raise _LiveSmokeError(msg)
     if "found a counterexample" not in proc.stderr:
         msg = f"{label}: missing counterexample detail in stderr: {proc.stderr!r}"
         raise _LiveSmokeError(msg)
-    if "1 held, 1 violated, 0 tool error(s)" not in proc.stderr:
+    if "4 held, 1 violated, 0 tool error(s)" not in proc.stderr:
         msg = f"{label}: unexpected verify summary in stderr: {proc.stderr!r}"
         raise _LiveSmokeError(msg)
 
@@ -483,7 +489,7 @@ def _check_verify_fixture(
     _assert_no_leftover_server(cache_dir)
     sys.stdout.write(
         "live: cold verify cached JRE and Apalache and reported "
-        "counter_holds=HELD, counter_violated=VIOLATED (exit 1)\n"
+        "counter_holds (+canary+witness)=HELD, counter_violated=VIOLATED (exit 1)\n"
     )
 
     _check_doctor_reports_all_cached_tools_valid(smolquint_bin, verify_copy, cache_dir)
@@ -512,7 +518,7 @@ def _check_verify_fixture(
     _assert_no_leftover_server(cache_dir)
     sys.stdout.write("live: warm offline verify reused Quint/JRE/Apalache cache cleanly\n")
 
-    # Holding-only project must exit 0.
+    # Holding-only project (instance + canary + witness) must exit 0.
     ok_only = work_root / "fixture-verify-ok"
     shutil.copytree(VERIFY_FIXTURE_DIR, ok_only)
     (ok_only / "smolquint.toml").write_text(
@@ -522,19 +528,26 @@ def _check_verify_fixture(
         'name = "counter_holds"\n'
         'spec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
-        'max_steps = 5\ninvariants = ["bounded_ok"]\n',
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\nwitnesses = ["reached_cap"]\n',
         encoding="utf-8",
     )
     ok_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=ok_only, env=offline_env)
-    if ok_proc.returncode != VERIFY_EXIT_OK or "HELD instance:counter_holds" not in ok_proc.stdout:
+    if (
+        ok_proc.returncode != VERIFY_EXIT_OK
+        or "HELD instance:counter_holds" not in ok_proc.stdout
+        or "HELD canary:counter_holds:canary_reaches_one" not in ok_proc.stdout
+        or "HELD witness:counter_holds:reached_cap" not in ok_proc.stdout
+    ):
         msg = (
             f"holding-only verify expected exit 0, got {ok_proc.returncode}:\n"
             f"stdout:\n{ok_proc.stdout}\nstderr:\n{ok_proc.stderr}"
         )
         raise _LiveSmokeError(msg)
-    sys.stdout.write("live: holding-only verify exited 0\n")
+    sys.stdout.write("live: holding-only verify (instance + canary + witness) exited 0\n")
 
     _check_starter_init_verify(smolquint_bin, work_root / "init-project", cache_dir, offline_env)
+    _check_canary_and_witness_live(smolquint_bin, work_root, cache_dir, offline_env)
 
     # Spec/argument tool error must exit 3 (distinct from exit 1 violation).
     err_copy = work_root / "fixture-verify-err"
@@ -546,7 +559,8 @@ def _check_verify_fixture(
         'name = "counter_missing_inv"\n'
         'spec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
-        'max_steps = 5\ninvariants = ["no_such_invariant"]\n',
+        'max_steps = 5\ninvariants = ["no_such_invariant"]\n'
+        'canary = "canary_reaches_one"\n',
         encoding="utf-8",
     )
     err_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=err_copy, env=offline_env)
@@ -586,6 +600,7 @@ def _check_verify_mutants(
         'spec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
         'max_steps = 5\ninvariants = ["non_negative", "bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
         "[[verify.mutants]]\n"
         'name = "exceed_bound"\n'
         'instance = "counter_holds"\n'
@@ -625,6 +640,7 @@ def _check_verify_mutants(
         'spec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
         'max_steps = 5\ninvariants = ["non_negative", "bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
         "[[verify.mutants]]\n"
         'name = "surviving_wrong_property"\n'
         'instance = "counter_holds"\n'
@@ -654,6 +670,137 @@ def _check_verify_mutants(
     )
 
 
+def _check_canary_and_witness_live(
+    smolquint_bin: str,
+    work_root: Path,
+    cache_dir: Path,
+    offline_env: dict[str, str],
+) -> None:
+    """Cover vacuous canary, deadlock canary, unreachable witness, and canary/witness errors."""
+    # 1. Vacuous instance: `stutter_step` leaves count at 0, so `too_small` holds vacuously and
+    #    only `canary_reaches_one` catches it by holding instead of producing a counterexample.
+    vacuous_copy = work_root / "fixture-verify-vacuous"
+    shutil.copytree(VERIFY_FIXTURE_DIR, vacuous_copy)
+    (vacuous_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "vacuous_counter"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "stutter_step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok", "too_small"]\n'
+        'canary = "canary_reaches_one"\n',
+        encoding="utf-8",
+    )
+    vacuous_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=vacuous_copy, env=offline_env)
+    if (
+        vacuous_proc.returncode != VERIFY_EXIT_VIOLATION
+        or "HELD instance:vacuous_counter" not in vacuous_proc.stdout
+        or "VIOLATED canary:vacuous_counter:canary_reaches_one" not in vacuous_proc.stderr
+        or "held instead of failing" not in vacuous_proc.stderr
+    ):
+        msg = (
+            f"vacuous canary check failed (rc={vacuous_proc.returncode}):\n"
+            f"stdout:\n{vacuous_proc.stdout}\nstderr:\n{vacuous_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write("live: vacuous instance caught by canary_reaches_one (exit 1)\n")
+
+    # 1b. Deadlock canary: unsatisfiable `deadlock_init` deadlocks and must NOT pass the canary.
+    deadlock_copy = work_root / "fixture-verify-deadlock"
+    shutil.copytree(VERIFY_FIXTURE_DIR, deadlock_copy)
+    (deadlock_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "deadlock_counter"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "deadlock_init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n',
+        encoding="utf-8",
+    )
+    deadlock_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=deadlock_copy, env=offline_env)
+    if (
+        deadlock_proc.returncode != VERIFY_EXIT_VIOLATION
+        or "VIOLATED canary:deadlock_counter:canary_reaches_one" not in deadlock_proc.stderr
+        or "reached a deadlock instead of a counterexample" not in deadlock_proc.stderr
+    ):
+        msg = (
+            f"deadlock canary check failed (rc={deadlock_proc.returncode}):\n"
+            f"stdout:\n{deadlock_proc.stdout}\nstderr:\n{deadlock_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write("live: deadlock in canary rejected (never counted as counterexample)\n")
+
+    # 2. Unreachable witness: instance and canary pass, unreachable witness fails verify (exit 1).
+    witness_copy = work_root / "fixture-verify-unreachable-witness"
+    shutil.copytree(VERIFY_FIXTURE_DIR, witness_copy)
+    (witness_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_unreachable_witness"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
+        'witnesses = ["reached_cap", "unreachable_ten"]\n',
+        encoding="utf-8",
+    )
+    witness_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=witness_copy, env=offline_env)
+    expected_witness_err = "VIOLATED witness:counter_unreachable_witness:unreachable_ten"
+    if (
+        witness_proc.returncode != VERIFY_EXIT_VIOLATION
+        or "HELD instance:counter_unreachable_witness" not in witness_proc.stdout
+        or "HELD canary:counter_unreachable_witness:canary_reaches_one" not in witness_proc.stdout
+        or "HELD witness:counter_unreachable_witness:reached_cap" not in witness_proc.stdout
+        or expected_witness_err not in witness_proc.stderr
+        or "was not observed" not in witness_proc.stderr
+    ):
+        msg = (
+            f"unreachable witness check failed (rc={witness_proc.returncode}):\n"
+            f"stdout:\n{witness_proc.stdout}\nstderr:\n{witness_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write("live: unreachable witness unreachable_ten caught cleanly (exit 1)\n")
+
+    # 3. Missing canary / witness symbols produce TOOL_ERROR (exit 3), never passing.
+    cw_err_copy = work_root / "fixture-verify-cw-err"
+    shutil.copytree(VERIFY_FIXTURE_DIR, cw_err_copy)
+    (cw_err_copy / "smolquint.toml").write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "counter_bad_cw"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\ninit = "init"\nstep = "step"\n'
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "no_such_canary"\n'
+        'witnesses = ["no_such_witness"]\n',
+        encoding="utf-8",
+    )
+    cw_err_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=cw_err_copy, env=offline_env)
+    if (
+        cw_err_proc.returncode != VERIFY_EXIT_TOOL_ERROR
+        or "TOOL_ERROR canary:counter_bad_cw:no_such_canary" not in cw_err_proc.stderr
+        or "TOOL_ERROR witness:counter_bad_cw:no_such_witness" not in cw_err_proc.stderr
+    ):
+        msg = (
+            f"canary/witness tool-error check expected exit {VERIFY_EXIT_TOOL_ERROR}, "
+            f"got {cw_err_proc.returncode}:\n"
+            f"stdout:\n{cw_err_proc.stdout}\nstderr:\n{cw_err_proc.stderr}"
+        )
+        raise _LiveSmokeError(msg)
+    _assert_no_leftover_server(cache_dir)
+    sys.stdout.write(
+        "live: missing canary/witness symbols reported as TOOL_ERROR (exit 3), never passing\n"
+    )
+
+
 def _check_starter_init_verify(
     smolquint_bin: str,
     init_project: Path,
@@ -665,6 +812,8 @@ def _check_starter_init_verify(
     if (
         init_verify.returncode != VERIFY_EXIT_OK
         or "HELD instance:counter_non_negative" not in init_verify.stdout
+        or "HELD canary:counter_non_negative:canary_counter_moves" not in init_verify.stdout
+        or "HELD witness:counter_non_negative:reached_three" not in init_verify.stdout
     ):
         msg = (
             f"starter init project verify expected exit 0, got {init_verify.returncode}:\n"
@@ -673,7 +822,7 @@ def _check_starter_init_verify(
         raise _LiveSmokeError(msg)
     _assert_no_leftover_server(cache_dir)
     sys.stdout.write(
-        "live: starter init project verified counter_non_negative=HELD (exit 0) out of the box\n"
+        "live: starter init project verified instance, canary, and witness as HELD (exit 0)\n"
     )
 
 

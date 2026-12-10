@@ -61,7 +61,6 @@ from smolquint.workflows import Runtime, run_verify
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 NON_EMPTY_TRACE: list[dict[str, object]] = [{"id": 0, "kind": "app", "opcode": "Rec", "args": []}]
-EXPECTED_TWO_CHECKS = 2
 
 COUNTER_SPEC = (
     "module counter {\n"
@@ -81,6 +80,7 @@ COUNTER_SPEC = (
     "\n"
     "  val bounded_ok = count >= 0 and count <= 3\n"
     "  val non_negative = count >= 0\n"
+    "  val canary_reaches_one = count < 1\n"
     "}\n"
 )
 
@@ -132,6 +132,8 @@ def _test_pin_set() -> tuple[PinSet, dict[str, bytes]]:
             "apalache/lib/apalache.jar": (b"fake-jar", 0o644),
         }
     )
+    evaluator = _build_archive({"quint_evaluator": (b"#!/bin/sh\nexit 0\n", 0o755)})
+    evaluator_sha = hashlib.sha256(evaluator).hexdigest()
     quint_sha = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
     pins = PinSet.create(
         quint_version="0.35.0",
@@ -152,6 +154,19 @@ def _test_pin_set() -> tuple[PinSet, dict[str, bytes]]:
                 sha256=quint_sha,
                 filename="quint-macos-arm64",
             ),
+        },
+        evaluator={
+            platform: ArtifactPin(
+                name="rust-evaluator",
+                version="v0.8.0",
+                platform=platform,
+                url=f"https://example.invalid/evaluator-{platform.value}.tar.gz",
+                sha256=evaluator_sha,
+                filename=f"evaluator-{platform.value}.tar.gz",
+                kind=ArtifactKind.ARCHIVE,
+                required_executables=(Path("quint_evaluator"),),
+            )
+            for platform in (Platform.LINUX_X86_64, Platform.DARWIN_ARM64)
         },
         jre={
             Platform.LINUX_X86_64: ArtifactPin(
@@ -189,6 +204,8 @@ def _test_pin_set() -> tuple[PinSet, dict[str, bytes]]:
     payloads = {
         pins.quint_for(Platform.LINUX_X86_64).url: FAKE_QUINT_BYTES,
         pins.quint_for(Platform.DARWIN_ARM64).url: FAKE_QUINT_BYTES,
+        pins.evaluator_for(Platform.LINUX_X86_64).url: evaluator,
+        pins.evaluator_for(Platform.DARWIN_ARM64).url: evaluator,
         pins.jre_for(Platform.LINUX_X86_64).url: ljre,
         pins.jre_for(Platform.DARWIN_ARM64).url: djre,
         pins.apalache.url: apal,
@@ -209,6 +226,9 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+_CANARY = "canary_reaches_one"
+
+
 class _VerifyFakeRunner(FakeProcessRunner):
     """Fake runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
@@ -219,6 +239,7 @@ class _VerifyFakeRunner(FakeProcessRunner):
         self._quint_handler = quint_handler
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
+        self.canary_calls: list[ProcessRequest] = []
         super().__init__(start_handler=self._dispatch_start)
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
@@ -226,6 +247,21 @@ class _VerifyFakeRunner(FakeProcessRunner):
             self.server_calls.append(request)
             port = int(_extract_flag(request.argv, "--port="))
             return FakeManagedProcess(owned_ports={port})
+        if f"--invariant={_CANARY}" in request.argv:
+            # Instance canaries (ticket 08) always catch the vacuity probe here, so
+            # these tests observe only instance and mutant invocations.
+            self.canary_calls.append(request)
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            canary_result = ProcessResult(returncode=1, stdout="", stderr="")
+            return FakeManagedProcess(exit_result=canary_result)
         self.quint_calls.append(request)
         if self._quint_handler is None:
             return FakeManagedProcess(
@@ -296,6 +332,7 @@ def _make_mutant_project(
         'step = "step"\n'
         "max_steps = 5\n"
         f"invariants = {invariants}\n"
+        'canary = "canary_reaches_one"\n'
         "\n"
         f"{mutants_block}",
         encoding="utf-8",
@@ -320,6 +357,7 @@ def test_load_config_parses_verify_mutants_with_defaults_and_overrides(tmp_path:
         'step = "step"\n'
         "max_steps = 5\n"
         'invariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
         "timeout_seconds = 90\n"
         "\n"
         "[[verify.mutants]]\n"
@@ -362,7 +400,8 @@ def test_load_config_allows_empty_verify_mutants_list(tmp_path: Path) -> None:
         'name = "counter_holds"\n'
         'spec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
-        'max_steps = 5\ninvariants = ["bounded_ok"]\n',
+        'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n',
         encoding="utf-8",
     )
     assert load_config(tmp_path).verify.mutants == ()
@@ -374,6 +413,7 @@ _BASE_INSTANCE = (
     'spec = "specs/counter.qnt"\n'
     'main = "counter"\ninit = "init"\nstep = "step"\n'
     'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+    'canary = "canary_reaches_one"\n'
 )
 
 
@@ -863,16 +903,22 @@ def test_verify_mutant_surviving_or_wrong_property_fails_verify_and_cleans_up(
     runtime = _make_runtime(tmp_path, process_runner=runner)
 
     report = run_verify(project, runtime)
-    assert len(report.checks) == EXPECTED_TWO_CHECKS
-    assert report.checks[0].kind is VerifyCheckKind.INSTANCE
+    assert [check.kind for check in report.checks] == [
+        VerifyCheckKind.INSTANCE,
+        VerifyCheckKind.CANARY,
+        VerifyCheckKind.MUTANT,
+    ]
     assert report.checks[0].outcome is VerifyOutcome.HELD
-    assert report.checks[1].kind is VerifyCheckKind.MUTANT
-    assert report.checks[1].outcome is VerifyOutcome.VIOLATED
-    assert report.checks[1].raw_status is QuintVerifyStatus.OK
-    assert report.checks[1].target == "bounded_ok"
+    assert report.checks[1].outcome is VerifyOutcome.HELD
+    mutant = report.checks[2]
+    assert mutant.outcome is VerifyOutcome.VIOLATED
+    assert mutant.raw_status is QuintVerifyStatus.OK
+    assert mutant.target == "bounded_ok"
     assert report.exit_code == VERIFY_EXIT_VIOLATION
-    # Instance passed both invariants; mutant passed ONLY its named property.
+    # Instance passed both invariants; mutant passed ONLY its named property and
+    # ran no canary of its own (the single canary call belongs to the instance).
     assert seen_invariants == ["bounded_ok,non_negative", "bounded_ok"]
+    assert len(runner.canary_calls) == 1
     assert len(seen_temp_specs) == 1
     assert not seen_temp_specs[0].exists()
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
@@ -1035,7 +1081,7 @@ def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_path: Pat
         return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
     runner = _VerifyFakeRunner(sigterm_quint)
-    with pytest.raises(CancellationError), cancellation_scope():
+    with pytest.raises(CancellationError) as exc_info, cancellation_scope():
         verify_mutant(
             toolchain=_make_toolchain(tmp_path),
             project_root=cfg.root,
@@ -1046,6 +1092,9 @@ def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_path: Pat
             patch_applier=UnifiedDiffPatchApplier(),
         )
 
+    # The interruption names the active mutant check, not its baseline instance.
+    assert exc_info.value.signal_name == "SIGTERM"
+    assert exc_info.value.check_id == "mutant:counter_holds:exceed_bound"
     assert len(captured_copy_roots) == 1
     assert not captured_copy_roots[0].exists()
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
@@ -1369,6 +1418,7 @@ def test_finding_1_symlinked_dir_with_dotdot_stays_canonical_inside_temp_copy(
         'spec = "shortcut/../../d2/d3/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
         'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
         "[[verify.mutants]]\n"
         'name = "m"\ninstance = "counter_holds"\npatch = "mutants/m.patch"\n',
         encoding="utf-8",
@@ -1673,6 +1723,7 @@ def test_finding_4_patch_targets_restricted_to_configured_specs_and_imports(
         'name = "counter_holds"\nspec = "specs/counter.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
         'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
         "[[verify.mutants]]\n"
         'name = "hit_unrelated"\ninstance = "counter_holds"\n'
         'patch = "mutants/hit_unrelated.patch"\n',
@@ -1789,6 +1840,7 @@ def test_finding_5_symlinked_entry_spec_preserves_canonical_path_for_relative_im
         'name = "counter_holds"\nspec = "specs/alias.qnt"\n'
         'main = "counter"\ninit = "init"\nstep = "step"\n'
         'max_steps = 5\ninvariants = ["bounded_ok"]\n'
+        'canary = "canary_reaches_one"\n'
         "[[verify.mutants]]\n"
         'name = "m"\ninstance = "counter_holds"\npatch = "mutants/m.patch"\n',
         encoding="utf-8",

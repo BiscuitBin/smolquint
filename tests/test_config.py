@@ -44,6 +44,8 @@ def test_init_project_writes_config_and_starter_spec(tmp_path: Path) -> None:
             step="step",
             max_steps=5,
             invariants=("non_negative",),
+            canary="canary_counter_moves",
+            witnesses=("reached_three",),
             timeout_seconds=DEFAULT_VERIFY_TIMEOUT_SECONDS,
         ),
     )
@@ -52,6 +54,8 @@ def test_init_project_writes_config_and_starter_spec(tmp_path: Path) -> None:
     assert "module counter" in spec_text
     assert "run incrementTest" in spec_text
     assert "val non_negative" in spec_text
+    assert "val canary_counter_moves" in spec_text
+    assert "val reached_three" in spec_text
 
 
 def test_init_project_refuses_to_overwrite_existing_config(tmp_path: Path) -> None:
@@ -279,7 +283,7 @@ def test_load_config_without_verify_defaults_to_empty_verify_config(tmp_path: Pa
 
 
 def test_load_config_parses_explicit_verify_instances_and_timeouts(tmp_path: Path) -> None:
-    """Explicit `[[verify.instances]]` entries preserve order, fields, and timeout overrides."""
+    """Explicit `[[verify.instances]]` entries preserve order, canary, witnesses, and timeouts."""
     (tmp_path / CONFIG_FILENAME).write_text(
         "schema_version = 1\n"
         'specs = ["specs/counter.qnt"]\n'
@@ -295,6 +299,8 @@ def test_load_config_parses_explicit_verify_instances_and_timeouts(tmp_path: Pat
         'step = "step"\n'
         "max_steps = 5\n"
         'invariants = ["non_negative", "bounded"]\n'
+        'canary = "canary_moves"\n'
+        'witnesses = ["reached_one", "M::reached_three"]\n'
         "\n"
         "[[verify.instances]]\n"
         'name = "counter.init-only"\n'
@@ -304,7 +310,19 @@ def test_load_config_parses_explicit_verify_instances_and_timeouts(tmp_path: Pat
         'step = "M::step"\n'
         "max_steps = 0\n"
         'invariants = ["non_negative"]\n'
-        "timeout_seconds = 45.5\n",
+        'canary = "M::canary_init"\n'
+        "timeout_seconds = 45.5\n"
+        "\n"
+        "[[verify.instances]]\n"
+        'name = "counter_empty_witnesses"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\n'
+        'init = "init"\n'
+        'step = "step"\n'
+        "max_steps = 2\n"
+        'invariants = ["non_negative"]\n'
+        'canary = "canary_moves"\n'
+        "witnesses = []\n",
         encoding="utf-8",
     )
 
@@ -321,6 +339,8 @@ def test_load_config_parses_explicit_verify_instances_and_timeouts(tmp_path: Pat
             step="step",
             max_steps=5,
             invariants=("non_negative", "bounded"),
+            canary="canary_moves",
+            witnesses=("reached_one", "M::reached_three"),
             timeout_seconds=expected_default_timeout,
         ),
         VerifyInstanceConfig(
@@ -331,7 +351,21 @@ def test_load_config_parses_explicit_verify_instances_and_timeouts(tmp_path: Pat
             step="M::step",
             max_steps=0,
             invariants=("non_negative",),
+            canary="M::canary_init",
+            witnesses=(),
             timeout_seconds=expected_override_timeout,
+        ),
+        VerifyInstanceConfig(
+            name="counter_empty_witnesses",
+            spec=Path("specs/counter.qnt"),
+            main="counter",
+            init="init",
+            step="step",
+            max_steps=2,
+            invariants=("non_negative",),
+            canary="canary_moves",
+            witnesses=(),
+            timeout_seconds=expected_default_timeout,
         ),
     )
 
@@ -346,6 +380,7 @@ def _instance_toml(**overrides: str | None) -> str:
         "step": '"s"',
         "max_steps": "1",
         "invariants": '["ok"]',
+        "canary": '"canary_bad"',
     }
     for key, val in overrides.items():
         if val is None:
@@ -401,6 +436,22 @@ def _instance_toml(**overrides: str | None) -> str:
         (_instance_toml(invariants='["M:ok"]'), "invariants"),
         (_instance_toml(invariants='["M::::ok"]'), "invariants"),
         (_instance_toml(invariants='["all"]'), "invariants"),
+        (_instance_toml(canary=None), "canary"),
+        (_instance_toml(canary='"false"'), "canary"),
+        (_instance_toml(canary='"true"'), "canary"),
+        (_instance_toml(canary='"count < 1"'), "canary"),
+        (_instance_toml(canary='"a,b"'), "canary"),
+        (_instance_toml(canary='"--invariant=x"'), "canary"),
+        (_instance_toml(canary="123"), "canary"),
+        (_instance_toml(canary='"ok"'), "must not also appear in `invariants`"),
+        (_instance_toml(witnesses='"obs"'), "witnesses"),
+        (_instance_toml(witnesses='["obs", "obs"]'), "Duplicate witness"),
+        (_instance_toml(witnesses='["true"]'), "witnesses"),
+        (_instance_toml(witnesses='["false"]'), "witnesses"),
+        (_instance_toml(witnesses='["count == 1"]'), "witnesses"),
+        (_instance_toml(witnesses='["a,b"]'), "witnesses"),
+        (_instance_toml(witnesses='["--observation=x"]'), "witnesses"),
+        (_instance_toml(witnesses="[123]"), "witnesses"),
         (_instance_toml(timeout_seconds='"fast"'), "timeout_seconds"),
     ],
 )

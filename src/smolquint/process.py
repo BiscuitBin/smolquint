@@ -47,10 +47,15 @@ class StdioMode(StrEnum):
 class CancellationError(BaseException):
     """Signal-triggered cancellation allowing deferred registration and teardown to finish."""
 
-    def __init__(self, signal_name: str) -> None:
-        """Record the cancelling signal name."""
+    def __init__(self, signal_name: str, *, check_id: str | None = None) -> None:
+        """Record the cancelling signal name and optional active check identifier."""
         self.signal_name = signal_name
-        super().__init__(f"Verification interrupted by {signal_name}.")
+        self.check_id = check_id
+        if check_id is not None:
+            message = f"Verification interrupted by {signal_name} during {check_id}."
+        else:
+            message = f"Verification interrupted by {signal_name}."
+        super().__init__(message)
 
 
 @dataclass
@@ -60,6 +65,8 @@ class _CancellationState:
     scope_depth: int = 0
     defer_depth: int = 0
     pending_signal: str | None = None
+    active_check_id: str | None = None
+    pending_check_id: str | None = None
 
 
 _CANCELLATION = _CancellationState()
@@ -85,12 +92,15 @@ def cancellation_scope() -> Iterator[None]:
         if _CANCELLATION.defer_depth > 0:
             if _CANCELLATION.pending_signal is None:
                 _CANCELLATION.pending_signal = sig_name
+                _CANCELLATION.pending_check_id = _CANCELLATION.active_check_id
             return
-        raise CancellationError(sig_name)
+        raise CancellationError(sig_name, check_id=_CANCELLATION.active_check_id)
 
     previous: list[tuple[signal.Signals, _SignalHandler]] = []
     _CANCELLATION.scope_depth = 1
     _CANCELLATION.pending_signal = None
+    _CANCELLATION.active_check_id = None
+    _CANCELLATION.pending_check_id = None
     try:
         previous.extend((sig, signal.signal(sig, _on_signal)) for sig in _FORWARDED_SIGNALS)
         yield
@@ -99,6 +109,23 @@ def cancellation_scope() -> Iterator[None]:
             signal.signal(sig, handler)
         _CANCELLATION.scope_depth = 0
         _CANCELLATION.pending_signal = None
+        _CANCELLATION.active_check_id = None
+        _CANCELLATION.pending_check_id = None
+
+
+@contextlib.contextmanager
+def cancellation_check_context(check_id: str) -> Iterator[None]:
+    """Attach `check_id` to any signal-triggered CancellationError while this check runs."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous = _CANCELLATION.active_check_id
+    _CANCELLATION.active_check_id = check_id
+    try:
+        yield
+    finally:
+        _CANCELLATION.active_check_id = previous
 
 
 @contextlib.contextmanager
@@ -115,8 +142,10 @@ def defer_cancellation() -> Iterator[None]:
         _CANCELLATION.defer_depth -= 1
         if _CANCELLATION.defer_depth == 0 and _CANCELLATION.pending_signal is not None:
             sig_name = _CANCELLATION.pending_signal
+            check_id = _CANCELLATION.pending_check_id
             _CANCELLATION.pending_signal = None
-            raise CancellationError(sig_name)
+            _CANCELLATION.pending_check_id = None
+            raise CancellationError(sig_name, check_id=check_id)
 
 
 @dataclass(frozen=True)

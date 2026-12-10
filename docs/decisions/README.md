@@ -54,4 +54,5 @@ Add the new record to the index below.
 | [0018](0018-doctor-and-capability-checks.md) | `smolquint doctor`, virtualization probe seam, and Studio capability checks |
 | [0019](0019-explicit-verify-config.md) | Explicit `smolquint.toml` verify config over naming conventions |
 | [0020](0020-verify-lifecycle-and-exit-codes.md) | Verify server lifecycle, port allocation, `QUINT_HOME` wiring, and exit codes |
+| [0021](0021-canary-and-witness-checks.md) | Canary and witness checks in `smolquint verify` |
 | [0022](0022-mutant-checks-and-patch-seam.md) | Mutant checks, patch header contract, and patch-applier seam |

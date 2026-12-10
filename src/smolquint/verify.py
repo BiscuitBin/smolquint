@@ -1,11 +1,11 @@
 # Copyright 2026 Steven Cutting
-"""Apalache verification runner, `--out` parser, and result model (decisions 0011, 0019, 0020)."""
+"""Apalache verification runner, `--out` parser, and result model (decisions 0011, 0019-0021)."""
 
 import contextlib
 import json
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -18,6 +18,7 @@ from smolquint.process import (
     ProcessRequest,
     ProcessResult,
     ProcessRunner,
+    cancellation_check_context,
     defer_cancellation,
 )
 from smolquint.quint import build_quint_env, describe_signal, normalize_path
@@ -39,13 +40,11 @@ _BIND_CONFLICT_MARKERS = (
 
 
 class VerifyCheckKind(StrEnum):
-    """Kind of verification check executed by `smolquint verify`.
-
-    Follow-up tickets add `CANARY`, `WITNESS`, and `MUTANT` without reshaping
-    `VerifyCheckResult` or `VerifyReport`.
-    """
+    """Kind of verification check executed by `smolquint verify`."""
 
     INSTANCE = "instance"
+    CANARY = "canary"
+    WITNESS = "witness"
     MUTANT = "mutant"
 
 
@@ -178,9 +177,28 @@ def instance_check_id(instance_name: str) -> str:
     return f"{VerifyCheckKind.INSTANCE.value}:{instance_name}"
 
 
+def canary_check_id(instance_name: str, canary: str) -> str:
+    """Build the stable deterministic check identifier for a canary check."""
+    return f"{VerifyCheckKind.CANARY.value}:{instance_name}:{canary}"
+
+
+def witness_check_id(instance_name: str, witness: str) -> str:
+    """Build the stable deterministic check identifier for a witness check."""
+    return f"{VerifyCheckKind.WITNESS.value}:{instance_name}:{witness}"
+
+
+def _is_valid_trace_state(state: object) -> bool:
+    """Return True iff `state` is a non-empty JSON object representing a Quint trace state."""
+    return isinstance(state, dict) and len(state) > 0
+
+
 def _has_non_empty_trace(raw_trace: object) -> bool:
-    """Return True iff Quint's `--out` JSON `trace` field is a non-empty list of states."""
-    return isinstance(raw_trace, list) and len(raw_trace) > 0
+    """Return True iff Quint's `--out` JSON `trace` is a non-empty list of valid state records."""
+    return (
+        isinstance(raw_trace, list)
+        and len(raw_trace) > 0
+        and all(_is_valid_trace_state(state) for state in raw_trace)
+    )
 
 
 def _format_report_error(data: dict[str, object]) -> str:
@@ -308,15 +326,88 @@ def classify_instance_outcome(parsed: ParsedQuintVerify) -> tuple[VerifyOutcome,
     return VerifyOutcome.TOOL_ERROR, parsed.detail
 
 
+def classify_canary_outcome(
+    parsed: ParsedQuintVerify,
+    *,
+    canary: str,
+) -> tuple[VerifyOutcome, str | None]:
+    """Map a raw Quint verify outcome onto a canary check outcome (decision 0021)."""
+    if parsed.status is QuintVerifyStatus.VIOLATION:
+        if not parsed.has_trace:
+            return (
+                VerifyOutcome.TOOL_ERROR,
+                f"canary {canary!r} reported a violation without a non-empty trace",
+            )
+        return VerifyOutcome.HELD, None
+    if parsed.status is QuintVerifyStatus.OK:
+        return (
+            VerifyOutcome.VIOLATED,
+            f"canary {canary!r} held instead of failing (instance may be vacuous)",
+        )
+    if parsed.status is QuintVerifyStatus.DEADLOCK:
+        return (
+            VerifyOutcome.VIOLATED,
+            f"canary {canary!r} reached a deadlock instead of a counterexample",
+        )
+    if parsed.status in {QuintVerifyStatus.OBSERVED, QuintVerifyStatus.NOT_OBSERVED}:
+        return (
+            VerifyOutcome.TOOL_ERROR,
+            f"unexpected verify status {parsed.status.value!r} for canary {canary!r}",
+        )
+    return VerifyOutcome.TOOL_ERROR, parsed.detail or f"canary {canary!r} hit a tool error"
+
+
+def classify_witness_outcome(
+    parsed: ParsedQuintVerify,
+    *,
+    witness: str,
+) -> tuple[VerifyOutcome, str | None]:
+    """Map a raw Quint verify outcome onto a witness observation outcome (decision 0021)."""
+    if parsed.status is QuintVerifyStatus.OBSERVED:
+        if witness in parsed.reached:
+            return VerifyOutcome.HELD, None
+        return (
+            VerifyOutcome.TOOL_ERROR,
+            f"witness {witness!r} was not listed in reached observations",
+        )
+    if parsed.status is QuintVerifyStatus.NOT_OBSERVED:
+        suffix = f" ({parsed.detail})" if parsed.detail else ""
+        return VerifyOutcome.VIOLATED, f"witness {witness!r} was not observed{suffix}"
+    if parsed.status is QuintVerifyStatus.DEADLOCK:
+        return (
+            VerifyOutcome.VIOLATED,
+            f"witness {witness!r} reached a deadlock before being observed",
+        )
+    if parsed.status in {QuintVerifyStatus.OK, QuintVerifyStatus.VIOLATION}:
+        return (
+            VerifyOutcome.TOOL_ERROR,
+            f"unexpected verify status {parsed.status.value!r} for witness {witness!r}",
+        )
+    return VerifyOutcome.TOOL_ERROR, parsed.detail or f"witness {witness!r} hit a tool error"
+
+
+@dataclass(frozen=True)
+class VerifyCheckSpec:
+    """Parameters defining one single-server Apalache check execution."""
+
+    check_id: str
+    kind: VerifyCheckKind
+    instance: VerifyInstanceConfig
+    property_flags: tuple[str, ...]
+    classifier: Callable[[ParsedQuintVerify], tuple[VerifyOutcome, str | None]]
+    target: str | None = None
+    invariants: tuple[str, ...] = ()
+
+
 def _build_verify_argv(
     *,
     toolchain: VerifyToolchain,
     port: int,
     out_path: Path,
-    instance: VerifyInstanceConfig,
+    check: VerifyCheckSpec,
     spec_abs: str,
 ) -> tuple[str, ...]:
-    """Construct the exact `quint verify` command line for one instance attempt."""
+    """Construct the exact `quint verify` command line for one check attempt."""
     return (
         normalize_path(toolchain.quint_binary),
         "verify",
@@ -324,11 +415,11 @@ def _build_verify_argv(
         f"--apalache-version={toolchain.apalache_version}",
         f"--server-endpoint=127.0.0.1:{port}",
         f"--out={normalize_path(out_path)}",
-        f"--main={instance.main}",
-        f"--init={instance.init}",
-        f"--step={instance.step}",
-        f"--max-steps={instance.max_steps}",
-        f"--invariant={','.join(instance.invariants)}",
+        f"--main={check.instance.main}",
+        f"--init={check.instance.init}",
+        f"--step={check.instance.step}",
+        f"--max-steps={check.instance.max_steps}",
+        *check.property_flags,
         spec_abs,
     )
 
@@ -413,10 +504,10 @@ def _wait_for_server_ready(
 
 @dataclass(frozen=True)
 class _InstanceContext:
-    """Immutable parameters shared across port-retry attempts for one verify instance."""
+    """Immutable parameters shared across port-retry attempts for one verify check."""
 
     toolchain: VerifyToolchain
-    instance: VerifyInstanceConfig
+    check: VerifyCheckSpec
     spec_abs: str
     deadline: float
     runner: ProcessRunner
@@ -457,6 +548,18 @@ def _timed_out_quint_outcome(quint_proc: ManagedProcess) -> _AttemptOutcome:
     )
 
 
+def _timed_out_result(quint_result: ProcessResult) -> _AttemptOutcome:
+    """Wrap an already-terminated Quint process result as a timed-out outcome."""
+    return _AttemptOutcome(
+        proc=ProcessResult(
+            returncode=quint_result.returncode,
+            stdout=quint_result.stdout,
+            stderr=quint_result.stderr,
+            timed_out=True,
+        )
+    )
+
+
 def _finalize_completed_quint(
     *,
     quint_proc: ManagedProcess,
@@ -472,16 +575,11 @@ def _finalize_completed_quint(
         return _AttemptOutcome(proc=quint_result)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return _AttemptOutcome(
-            proc=ProcessResult(
-                returncode=quint_result.returncode,
-                stdout=quint_result.stdout,
-                stderr=quint_result.stderr,
-                timed_out=True,
-            )
-        )
+        return _timed_out_result(quint_result)
     if not server.owns_tcp_port(port, timeout_seconds=remaining):
         return _server_lost_outcome(server)
+    if deadline - time.monotonic() <= 0:
+        return _timed_out_result(quint_result)
     return _AttemptOutcome(proc=quint_result)
 
 
@@ -557,7 +655,7 @@ def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
                     toolchain=ctx.toolchain,
                     port=port,
                     out_path=workspace.out_path,
-                    instance=ctx.instance,
+                    check=ctx.check,
                     spec_abs=ctx.spec_abs,
                 ),
                 cwd=workspace.cwd_dir,
@@ -605,23 +703,23 @@ class _AttemptMeta:
 
 def _make_check_result(
     *,
-    instance: VerifyInstanceConfig,
+    check: VerifyCheckSpec,
     outcome: VerifyOutcome,
     raw_status: QuintVerifyStatus,
     detail: str | None,
     meta: _AttemptMeta,
 ) -> VerifyCheckResult:
-    """Build a uniform `VerifyCheckResult` for an instance verification run."""
+    """Build a uniform `VerifyCheckResult` for any verification check run."""
     return VerifyCheckResult(
-        check_id=instance_check_id(instance.name),
-        kind=VerifyCheckKind.INSTANCE,
-        instance=instance.name,
-        spec=instance.spec,
-        main=instance.main,
+        check_id=check.check_id,
+        kind=check.kind,
+        instance=check.instance.name,
+        spec=check.instance.spec,
+        main=check.instance.main,
         outcome=outcome,
         raw_status=raw_status,
-        target=None,
-        invariants=instance.invariants,
+        target=check.target,
+        invariants=check.invariants,
         detail=detail,
         returncode=None if meta.proc is None else meta.proc.returncode,
         port=meta.port,
@@ -634,18 +732,19 @@ def _make_check_result(
 
 def _interpret_attempt(
     *,
-    instance: VerifyInstanceConfig,
+    check: VerifyCheckSpec,
     port: int,
     attempt: int,
     attempt_outcome: _AttemptOutcome,
 ) -> VerifyCheckResult:
     """Convert a non-retrying `_AttemptOutcome` into a uniform `VerifyCheckResult`."""
+    timeout_seconds = check.instance.timeout_seconds
     if attempt_outcome.server_timed_out:
         return _make_check_result(
-            instance=instance,
+            check=check,
             outcome=VerifyOutcome.TOOL_ERROR,
             raw_status=QuintVerifyStatus.TOOL_ERROR,
-            detail=f"tool error: Apalache server timed out after {instance.timeout_seconds:g}s",
+            detail=f"tool error: Apalache server timed out after {timeout_seconds:g}s",
             meta=_AttemptMeta(port=port, attempts=attempt),
         )
 
@@ -654,7 +753,7 @@ def _interpret_attempt(
     server_detail = _server_failure_detail(attempt_outcome, proc=proc, port=port)
     if server_detail is not None:
         return _make_check_result(
-            instance=instance,
+            check=check,
             outcome=VerifyOutcome.TOOL_ERROR,
             raw_status=QuintVerifyStatus.TOOL_ERROR,
             detail=server_detail,
@@ -663,17 +762,17 @@ def _interpret_attempt(
 
     if proc.timed_out:
         return _make_check_result(
-            instance=instance,
+            check=check,
             outcome=VerifyOutcome.TOOL_ERROR,
             raw_status=QuintVerifyStatus.TOOL_ERROR,
-            detail=f"tool error: quint verify timed out after {instance.timeout_seconds:g}s",
+            detail=f"tool error: quint verify timed out after {timeout_seconds:g}s",
             meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
         )
 
     if proc.returncode < 0:
         sig_desc = describe_signal(-proc.returncode)
         return _make_check_result(
-            instance=instance,
+            check=check,
             outcome=VerifyOutcome.TOOL_ERROR,
             raw_status=QuintVerifyStatus.TOOL_ERROR,
             detail=f"tool error: quint terminated by {sig_desc}",
@@ -682,9 +781,9 @@ def _interpret_attempt(
 
     parsed = attempt_outcome.parsed
     assert parsed is not None  # noqa: S101  Completed quint run always parses `--out`.
-    outcome, detail = classify_instance_outcome(parsed)
+    outcome, detail = check.classifier(parsed)
     return _make_check_result(
-        instance=instance,
+        check=check,
         outcome=outcome,
         raw_status=parsed.status,
         detail=detail,
@@ -713,20 +812,40 @@ def _server_failure_detail(
     return None
 
 
-def verify_instance(
+def run_verify_check(
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
-    instance: VerifyInstanceConfig,
+    check: VerifyCheckSpec,
     runner: ProcessRunner,
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
-    """Run Apalache verification for one configured instance with owned server and deadline."""
-    deadline = time.monotonic() + instance.timeout_seconds
+    """Run Apalache verification for one check spec with owned server, retries, and deadline."""
+    with cancellation_check_context(check.check_id):
+        return _run_verify_check_attempts(
+            toolchain=toolchain,
+            project_root=project_root,
+            check=check,
+            runner=runner,
+            port_allocator=port_allocator,
+        )
+
+
+def _run_verify_check_attempts(
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    check: VerifyCheckSpec,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+) -> VerifyCheckResult:
+    """Execute bounded port-retry attempts for one check spec within its deadline."""
+    timeout_seconds = check.instance.timeout_seconds
+    deadline = time.monotonic() + timeout_seconds
     ctx = _InstanceContext(
         toolchain=toolchain,
-        instance=instance,
-        spec_abs=normalize_path(project_root / instance.spec),
+        check=check,
+        spec_abs=normalize_path(project_root / check.instance.spec),
         deadline=deadline,
         runner=runner,
     )
@@ -737,7 +856,7 @@ def verify_instance(
             port = port_allocator.allocate()
         except OSError as exc:
             return _make_check_result(
-                instance=instance,
+                check=check,
                 outcome=VerifyOutcome.TOOL_ERROR,
                 raw_status=QuintVerifyStatus.TOOL_ERROR,
                 detail=f"tool error: port allocation failed: {exc}",
@@ -748,7 +867,7 @@ def verify_instance(
             attempt_outcome = _run_verify_attempt(ctx, port=port)
         except _WorkspaceSetupError as exc:
             return _make_check_result(
-                instance=instance,
+                check=check,
                 outcome=VerifyOutcome.TOOL_ERROR,
                 raw_status=QuintVerifyStatus.TOOL_ERROR,
                 detail=f"tool error: temporary workspace setup failed: {exc}",
@@ -756,7 +875,7 @@ def verify_instance(
             )
         except ToolExecutionError as exc:
             return _make_check_result(
-                instance=instance,
+                check=check,
                 outcome=VerifyOutcome.TOOL_ERROR,
                 raw_status=QuintVerifyStatus.TOOL_ERROR,
                 detail=f"tool error: {exc}",
@@ -766,18 +885,16 @@ def verify_instance(
         if attempt_outcome.bind_conflict:
             if deadline - time.monotonic() <= 0:
                 return _make_check_result(
-                    instance=instance,
+                    check=check,
                     outcome=VerifyOutcome.TOOL_ERROR,
                     raw_status=QuintVerifyStatus.TOOL_ERROR,
-                    detail=(
-                        f"tool error: verification timed out after {instance.timeout_seconds:g}s"
-                    ),
+                    detail=f"tool error: verification timed out after {timeout_seconds:g}s",
                     meta=_AttemptMeta(port=port, attempts=attempt, proc=attempt_outcome.proc),
                 )
             if attempt < max_attempts:
                 continue
             return _make_check_result(
-                instance=instance,
+                check=check,
                 outcome=VerifyOutcome.TOOL_ERROR,
                 raw_status=QuintVerifyStatus.TOOL_ERROR,
                 detail=(
@@ -787,11 +904,150 @@ def verify_instance(
             )
 
         return _interpret_attempt(
-            instance=instance,
+            check=check,
             port=port,
             attempt=attempt,
             attempt_outcome=attempt_outcome,
         )
 
-    msg = "unreachable: verify_instance loop exited without returning"  # pragma: no cover
+    msg = "unreachable: run_verify_check loop exited without returning"  # pragma: no cover
     raise AssertionError(msg)  # pragma: no cover
+
+
+def verify_instance(
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+) -> VerifyCheckResult:
+    """Run Apalache verification for one configured instance with owned server and deadline."""
+    return run_verify_check(
+        toolchain=toolchain,
+        project_root=project_root,
+        check=instance_check_spec(instance),
+        runner=runner,
+        port_allocator=port_allocator,
+    )
+
+
+def instance_check_spec(
+    instance: VerifyInstanceConfig,
+    *,
+    check_id: str | None = None,
+) -> VerifyCheckSpec:
+    """Describe checking `instance`'s invariants, under `check_id` (default `instance:<name>`).
+
+    Callers that run an instance-shaped check under their own id (such as mutants) pass it
+    here so cancellation and results name the active check.
+    """
+    return VerifyCheckSpec(
+        check_id=instance_check_id(instance.name) if check_id is None else check_id,
+        kind=VerifyCheckKind.INSTANCE,
+        instance=instance,
+        property_flags=(f"--invariant={','.join(instance.invariants)}",),
+        classifier=classify_instance_outcome,
+        target=None,
+        invariants=instance.invariants,
+    )
+
+
+def verify_canary(
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+) -> VerifyCheckResult:
+    """Run the single-property canary check for one configured instance."""
+    canary = instance.canary
+    return run_verify_check(
+        toolchain=toolchain,
+        project_root=project_root,
+        check=VerifyCheckSpec(
+            check_id=canary_check_id(instance.name, canary),
+            kind=VerifyCheckKind.CANARY,
+            instance=instance,
+            property_flags=(f"--invariant={canary}",),
+            classifier=lambda parsed: classify_canary_outcome(parsed, canary=canary),
+            target=canary,
+            invariants=(canary,),
+        ),
+        runner=runner,
+        port_allocator=port_allocator,
+    )
+
+
+@dataclass(frozen=True)
+class WitnessTarget:
+    """Pairs a verify instance with one explicit witness observation name."""
+
+    instance: VerifyInstanceConfig
+    witness: str
+
+
+def verify_witness(
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    target: WitnessTarget,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+) -> VerifyCheckResult:
+    """Run a single-property witness observation check for one configured instance."""
+    witness = target.witness
+    return run_verify_check(
+        toolchain=toolchain,
+        project_root=project_root,
+        check=VerifyCheckSpec(
+            check_id=witness_check_id(target.instance.name, witness),
+            kind=VerifyCheckKind.WITNESS,
+            instance=target.instance,
+            property_flags=("--no-invariant", f"--observation={witness}"),
+            classifier=lambda parsed: classify_witness_outcome(parsed, witness=witness),
+            target=witness,
+            invariants=(),
+        ),
+        runner=runner,
+        port_allocator=port_allocator,
+    )
+
+
+def verify_instance_checks(
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+) -> tuple[VerifyCheckResult, ...]:
+    """Run the instance, canary, and every configured witness check for one instance."""
+    results = [
+        verify_instance(
+            toolchain=toolchain,
+            project_root=project_root,
+            instance=instance,
+            runner=runner,
+            port_allocator=port_allocator,
+        ),
+        verify_canary(
+            toolchain=toolchain,
+            project_root=project_root,
+            instance=instance,
+            runner=runner,
+            port_allocator=port_allocator,
+        ),
+    ]
+    results.extend(
+        verify_witness(
+            toolchain=toolchain,
+            project_root=project_root,
+            target=WitnessTarget(instance=instance, witness=witness),
+            runner=runner,
+            port_allocator=port_allocator,
+        )
+        for witness in instance.witnesses
+    )
+    return tuple(results)

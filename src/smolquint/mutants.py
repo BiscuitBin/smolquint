@@ -24,7 +24,8 @@ from smolquint.verify import (
     VerifyCheckResult,
     VerifyOutcome,
     VerifyToolchain,
-    verify_instance,
+    instance_check_spec,
+    run_verify_check,
 )
 
 _PROPERTY_HEADER_RE = re.compile(r"^(?:#\s*)?property\s*:\s*(.*)$", re.IGNORECASE)
@@ -899,10 +900,13 @@ def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_insta
                 invariants=(property_name,),
                 timeout_seconds=mutant.timeout_seconds,
             )
-            raw_result = verify_instance(
+            raw_result = run_verify_check(
                 toolchain=toolchain,
                 project_root=snapshot.copy_root,
-                instance=single_prop_instance,
+                check=instance_check_spec(
+                    single_prop_instance,
+                    check_id=mutant_check_id(instance.name, mutant.name),
+                ),
                 runner=runner,
                 port_allocator=port_allocator,
             )
