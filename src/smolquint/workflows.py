@@ -34,15 +34,14 @@ from smolquint.quint import (
 )
 from smolquint.split import (
     PlannedVerifyCheck,
+    ReceiptIdentity,
     VerifyJoinReport,
     VerifyPart,
     build_verify_receipt,
     join_verify_receipts,
     plan_verify_checks,
     prepare_receipt_output_path,
-    protected_paths_for_config,
     select_verify_part,
-    validate_receipt_output_path,
     write_verify_receipt,
 )
 from smolquint.verify import (
@@ -321,13 +320,15 @@ def run_verify(
 
     with cancellation_scope():
         if receipt_path is not None:
-            prepare_receipt_output_path(receipt_path, project_dir=project_dir)
+            prepare_receipt_output_path(receipt_path)
 
         config = _preflight_verify_config(project_dir)
-        protected: frozenset[Path] = frozenset()
+        receipt_target: tuple[Path, ReceiptIdentity] | None = None
         if receipt_path is not None:
-            protected = protected_paths_for_config(config)
-            validate_receipt_output_path(receipt_path, protected_paths=protected)
+            receipt_target = (
+                receipt_path,
+                ReceiptIdentity.capture(config, pins=runtime.pins),
+            )
 
         if part is not None:
             planned = plan_verify_checks(config)
@@ -378,15 +379,15 @@ def run_verify(
             report = VerifyReport(checks=(*instance_results, *mutant_results))
             effective_part = VerifyPart(index=1, total=1)
 
-        if receipt_path is not None:
+        if receipt_target is not None:
+            target_path, identity = receipt_target
             receipt = build_verify_receipt(
-                config=config,
-                pins=runtime.pins,
+                identity=identity,
                 platform=runtime.platform,
                 part=effective_part,
                 report=report,
             )
-            write_verify_receipt(receipt_path, receipt, protected_paths=protected)
+            write_verify_receipt(target_path, receipt)
 
         return report
 

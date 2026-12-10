@@ -298,10 +298,10 @@ def check_command() -> None:
 
 
 def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
-    """Remove any receipt written by an interrupted verify run before exiting 3."""
+    """Remove any smolquint receipt written by an interrupted verify run before exiting 3."""
     if receipt_path is not None:
-        with contextlib.suppress(OSError):
-            receipt_path.unlink(missing_ok=True)
+        with contextlib.suppress(SmolquintError, OSError):
+            prepare_receipt_output_path(receipt_path)
 
 
 @verify_app.callback(invoke_without_command=True)
@@ -345,7 +345,7 @@ def verify_command(
         with cancellation_scope():
             cwd = Path.cwd()
             if receipt is not None:
-                prepare_receipt_output_path(receipt, project_dir=cwd)
+                prepare_receipt_output_path(receipt)
                 prepared_receipt = receipt
             runtime = _build_runtime()
             report = run_verify(cwd, runtime, part=parsed_part, receipt_path=receipt)

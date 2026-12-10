@@ -18,14 +18,14 @@ Large Quint specifications can accumulate many verification checks across `[[ver
    ```
 
    - `--part N/M` requires an explicit `--receipt PATH` (otherwise `smolquint` exits `2`) so `smolquint` never writes implicit receipt files into your repository. Pass a path outside the repository (such as `"${RUNNER_TEMP}/verify-receipts/part-${PART}.json"` in CI or `/tmp/part-1.json` locally) to keep your project worktree clean.
-   - `smolquint` refuses a `--receipt` path whose final component is a symlink or existing non-regular file (directory, FIFO) or that resolves to `smolquint.toml`, any configured spec, any instance spec or transitive Quint import, or any mutant patch.
-   - At the start of a `--receipt` run (before config preflight), `smolquint` removes any pre-existing regular receipt at `--receipt PATH` so a retry that fails preflight cannot leave an earlier passing receipt behind.
+   - At the very start of a `--receipt` run — before config loading, runtime setup, or import scanning — `smolquint` inspects `--receipt PATH`. It refuses a final-component symlink or existing non-regular file (directory, FIFO), and if a regular file already exists at that path, `smolquint` removes it **only** if it parses as a `smolquint` verify receipt (`format = "smolquint.verify.receipt"`, `schema_version = 1`). Any other existing file (including `smolquint.toml`, specs, case-variant spec paths, mutant patches, or unrelated JSON files) is refused with exit `3` and left untouched. Removing an old receipt first ensures a retry that fails preflight or receives `SIGTERM` during config loading or import discovery cannot leave a previous passing receipt behind.
+   - Before running any check, `smolquint` snapshots the pre-run `config_hash` (including source, imported module, and mutant patch contents) so mid-run edits cannot rebind earlier check results to edited files.
    - If `M` exceeds the total number of checks, empty parts still validate `smolquint.toml` and spec/patch paths, skip tool downloads, write a valid empty-check receipt for `N/M`, and exit `0`.
    - Receipts are written atomically via a temporary file in the same directory plus `os.replace`. If a check in the part fails with a violation (`1`) or tool error (`3`), `smolquint` still writes the receipt recording those failures before exiting with that code. If `SIGINT`, `SIGTERM`, or `SIGHUP` cancels the run (even while the deferred atomic write is finishing), `smolquint` removes the receipt before exiting `3`.
    - Passing `--receipt PATH` without `--part` runs all checks as part `1/1` and writes a single receipt.
-3. **Receipt identity:** Each versioned JSON receipt (`schema_version = 1`) records:
-   - `smolquint_version`, `part` (`index`, `total`), and `platform`
-   - `config_hash`: SHA-256 of the normalized effective verify configuration (`schema_version`, `specs`, `[verify]`, `[[verify.instances]]`, `[[verify.mutants]]`) **and** the SHA-256 content digests of every configured spec, every instance spec and its transitive Quint imports, and every mutant patch
+3. **Receipt identity:** Each versioned JSON receipt (`format = "smolquint.verify.receipt"`, `schema_version = 1`) records:
+   - `format`, `schema_version`, `smolquint_version`, `part` (`index`, `total`), and `platform`
+   - `config_hash`: SHA-256 of the normalized effective verify configuration (`schema_version`, `specs`, `[verify]`, `[[verify.instances]]`, `[[verify.mutants]]`) **and** a mapping from every configured or discovered project-relative path (configured specs, instance specs and their transitive Quint imports, and mutant patches) to the SHA-256 of its file contents, captured before any check runs
    - `pin_set_hash` and `pin_set`: SHA-256 and tool versions (`quint_version`, `evaluator_version`, `jre_version`, `apalache_version`) of the full shipped pin set
    - `outcome` and every `checks` entry (`check_id`, `kind`, `instance`, `spec`, `main`, `outcome`, `raw_status`, `target`, `invariants`, `detail`, `returncode`, `port`, `attempts`, `has_trace`, `witness_reached`)
 4. **Offline join:** After all parts upload their receipts, the join job runs offline without downloading Quint, Java, or Apalache (inside the same signal cancellation scope as `verify`, so `SIGINT`/`SIGTERM`/`SIGHUP` exit `3`):
@@ -38,12 +38,17 @@ Large Quint specifications can accumulate many verification checks across `[[ver
    - missing, unreadable, non-regular, malformed, deeply nested, oversized-integer, or schema-invalid receipts,
    - any check whose recorded `outcome` disagrees with re-classification from its raw fields (`returncode`, `raw_status`, `has_trace`, and `witness_reached`) using the verify/mutant classifiers,
    - receipts from mixed `smolquint` versions or a version other than the running `smolquint`,
-   - receipts from a different effective config or different spec, imported module, or mutant patch contents (`config_hash` mismatch), or a different pin set (`pin_set_hash` or `pin_set` version mismatch),
+   - receipts from a different effective config, different spec/import/patch contents, or swapped symlink targets (`config_hash` mismatch), or a different pin set (`pin_set_hash` or `pin_set` version mismatch),
    - disagreeing total part counts, missing parts (including empty parts), duplicate parts, or checks assigned to the wrong part,
    - missing, duplicated, unexpected, or metadata-mismatched checks (including mutant checks whose `target` does not match the `# property:` header parsed from the current checkout's mutant patch), and
    - any check whose outcome is `violated` or `tool_error`.
 
    > Receipts give integrity and completeness checks, **not authenticity**: they are unsigned JSON files, so CI artifact permissions are the trust boundary.
+
+### Limitations
+
+- **Distinct receipt paths per invocation:** Two concurrent `smolquint verify` invocations writing to the same `--receipt` path are unsupported; assign each parallel job its own receipt filename (for example `part-1.json`, `part-2.json`).
+- **Python-level version override:** The optional `smolquint_version` parameter on `smolquint.split.join_verify_receipts` (not exposed via `run_verify_join` or the CLI) is for tests only.
 
 ### Exit codes
 
@@ -188,4 +193,4 @@ receipts=("${RUNNER_TEMP}/verify-receipts"/part-*.json)
 uv run --frozen smolquint verify join "${receipts[@]}"
 ```
 
-See [decision 0023](decisions/0023-split-verify-and-ci-receipts.md) for the partitioning algorithm, receipt schema, trust boundary, and join validation contract.
+See [decision 0023](decisions/0023-split-verify-and-ci-receipts.md) for the partitioning algorithm, receipt schema, trust boundary, limitations, and join validation contract.

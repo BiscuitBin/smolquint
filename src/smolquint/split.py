@@ -8,7 +8,6 @@ import os
 import re
 import stat
 import tempfile
-import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +15,9 @@ from typing import TypeVar
 
 import smolquint
 from smolquint.config import (
-    CONFIG_FILENAME,
     ProjectConfig,
     VerifyInstanceConfig,
     VerifyMutantConfig,
-    find_project_root,
     load_config,
 )
 from smolquint.errors import ConfigError, MutantHeaderError, ReceiptError
@@ -50,6 +47,7 @@ from smolquint.verify import (
     witness_check_id,
 )
 
+RECEIPT_FORMAT = "smolquint.verify.receipt"
 RECEIPT_SCHEMA_VERSION = 1
 _PART_RE = re.compile(r"^(?P<index>[1-9][0-9]*)/(?P<total>[1-9][0-9]*)$")
 _MAX_PART_DIGITS = 6
@@ -65,6 +63,7 @@ _KIND_RANK: Mapping[VerifyCheckKind, int] = {
 
 _RECEIPT_TOP_KEYS = frozenset(
     {
+        "format",
         "schema_version",
         "smolquint_version",
         "part",
@@ -192,6 +191,7 @@ class VerifyReceipt:
     def to_dict(self) -> dict[str, object]:
         """Serialize this receipt to a deterministic JSON-compatible dictionary."""
         return {
+            "format": RECEIPT_FORMAT,
             "schema_version": self.schema_version,
             "smolquint_version": self.smolquint_version,
             "part": {"index": self.part.index, "total": self.part.total},
@@ -266,14 +266,18 @@ def _read_regular_file_bytes(
     *,
     error_cls: type[ConfigError] | type[ReceiptError],
     label: str,
+    follow_symlinks: bool = True,
 ) -> bytes:
     """Read raw bytes from a regular file non-blockingly so FIFOs and directories fail fast."""
     raw_str = str(path)
     if "\x00" in raw_str:
         msg = f"{label} path {raw_str!r} contains a NUL character."
         raise error_cls(msg)
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if not follow_symlinks:
+        flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, flags)
     except OSError as exc:
         msg = f"Unable to open {label.lower()} {path}: {exc}"
         raise error_cls(msg) from exc
@@ -298,7 +302,7 @@ def _hash_contained_project_file(
     *,
     label: str,
 ) -> tuple[str, str]:
-    """Resolve one project-contained file and return `(canonical_posix_path, sha256_hex)`."""
+    """Resolve one project-contained file and return `(normalized_relative_posix, sha256_hex)`."""
     try:
         resolved = (resolved_project / rel_path).resolve()
     except (OSError, ValueError, RuntimeError) as exc:
@@ -308,14 +312,14 @@ def _hash_contained_project_file(
         msg = f"{label} path {rel_path.as_posix()!r} escapes project root."
         raise ConfigError(msg)
     data = _read_regular_file_bytes(resolved, error_cls=ConfigError, label=label)
-    canonical_rel = resolved.relative_to(resolved_project).as_posix()
-    return canonical_rel, hashlib.sha256(data).hexdigest()
+    normalized_rel = Path(os.path.normpath(rel_path)).as_posix()
+    return normalized_rel, hashlib.sha256(data).hexdigest()
 
 
 def _collect_source_content_hashes(
     config: ProjectConfig,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Hash every configured spec, instance spec + transitive Quint imports, and mutant patch."""
+    """Hash configured specs, instance specs, transitive Quint imports, and patches by relpath."""
     resolved_project = config.root.resolve()
     seed_specs = (*config.specs, *(inst.spec for inst in config.verify.instances))
     spec_files: dict[str, str] = {}
@@ -327,9 +331,13 @@ def _collect_source_content_hashes(
         )
         spec_files[rel_posix] = digest
 
-    discovered = discover_spec_files(resolved_project, seed_specs=seed_specs)
+    discovered = discover_spec_files(
+        resolved_project,
+        seed_specs=seed_specs,
+        include_logical_aliases=True,
+    )
     for rel in sorted(discovered, key=lambda item: item.as_posix()):
-        rel_posix = rel.as_posix()
+        rel_posix = Path(os.path.normpath(rel)).as_posix()
         if rel_posix not in spec_files:
             _, digest = _hash_contained_project_file(
                 resolved_project,
@@ -481,110 +489,65 @@ def select_verify_part(
     return tuple(check for idx, check in enumerate(planned) if idx % part.total == part.index - 1)
 
 
-def build_verify_receipt(  # noqa: PLR0913  Explicit keyword-only receipt constructor fields.
+@dataclass(frozen=True)
+class ReceiptIdentity:
+    """Release, config/source-content, and pin-set identity captured before checks run."""
+
+    smolquint_version: str
+    config_hash: str
+    pin_set_hash: str
+    pin_set: PinSetSummary
+
+    @classmethod
+    def capture(
+        cls,
+        config: ProjectConfig,
+        *,
+        pins: PinSet = SHIPPED_PINS,
+        smolquint_version: str | None = None,
+    ) -> "ReceiptIdentity":
+        """Snapshot effective config + source content hash, pin set, and release version."""
+        return cls(
+            smolquint_version=(
+                smolquint.__version__ if smolquint_version is None else smolquint_version
+            ),
+            config_hash=compute_config_hash(config),
+            pin_set_hash=compute_pin_set_hash(pins),
+            pin_set=PinSetSummary.from_pin_set(pins),
+        )
+
+
+def build_verify_receipt(
     *,
-    config: ProjectConfig,
-    pins: PinSet,
+    identity: ReceiptIdentity,
     platform: Platform,
     part: VerifyPart,
     report: VerifyReport,
-    smolquint_version: str | None = None,
 ) -> VerifyReceipt:
-    """Build a `VerifyReceipt` from a completed verify run's config, pin set, and report."""
+    """Build a `VerifyReceipt` binding a pre-run `ReceiptIdentity` to a `VerifyReport`."""
     return VerifyReceipt(
         schema_version=RECEIPT_SCHEMA_VERSION,
-        smolquint_version=(
-            smolquint.__version__ if smolquint_version is None else smolquint_version
-        ),
+        smolquint_version=identity.smolquint_version,
         part=part,
         platform=platform,
-        config_hash=compute_config_hash(config),
-        pin_set_hash=compute_pin_set_hash(pins),
-        pin_set=PinSetSummary.from_pin_set(pins),
+        config_hash=identity.config_hash,
+        pin_set_hash=identity.pin_set_hash,
+        pin_set=identity.pin_set,
         outcome=report.outcome,
         checks=report.checks,
     )
 
 
-def protected_paths_for_config(config: ProjectConfig) -> frozenset[Path]:
-    """Return resolved paths of `smolquint.toml`, specs, transitive imports, and mutant patches."""
-    resolved_project = config.root.resolve()
-    protected: set[Path] = {config.config_path.resolve()}
-    seed_specs = (*config.specs, *(inst.spec for inst in config.verify.instances))
-    for spec in seed_specs:
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            protected.add((resolved_project / spec).resolve())
-    for rel in discover_spec_files(resolved_project, seed_specs=seed_specs):
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            protected.add((resolved_project / rel).resolve())
-    for mutant in config.verify.mutants:
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            protected.add((resolved_project / mutant.patch).resolve())
-    return frozenset(protected)
+def _check_existing_output_target(path: Path) -> bool:
+    """Return True if `path` is an existing regular smolquint receipt, False if absent.
 
-
-def _extract_raw_toml_paths(raw_doc: Mapping[str, object]) -> tuple[list[Path], list[Path]]:
-    """Best-effort extract spec and mutant patch paths from raw parsed `smolquint.toml`."""
-    spec_paths: list[Path] = []
-    patch_paths: list[Path] = []
-    raw_specs = raw_doc.get("specs")
-    if isinstance(raw_specs, list):
-        spec_paths.extend(Path(item) for item in raw_specs if isinstance(item, str) and item)
-
-    raw_verify = raw_doc.get("verify")
-    if not isinstance(raw_verify, dict):
-        return spec_paths, patch_paths
-
-    raw_instances = raw_verify.get("instances")
-    if isinstance(raw_instances, list):
-        spec_paths.extend(
-            Path(entry["spec"])
-            for entry in raw_instances
-            if isinstance(entry, dict) and isinstance(entry.get("spec"), str) and entry["spec"]
-        )
-
-    raw_mutants = raw_verify.get("mutants")
-    if isinstance(raw_mutants, list):
-        patch_paths.extend(
-            Path(entry["patch"])
-            for entry in raw_mutants
-            if isinstance(entry, dict) and isinstance(entry.get("patch"), str) and entry["patch"]
-        )
-    return spec_paths, patch_paths
-
-
-def protected_paths_for_project_dir(project_dir: Path) -> frozenset[Path]:
-    """Return best-effort protected project file paths before full config preflight runs."""
-    found_root = find_project_root(project_dir)
-    resolved_project = (project_dir if found_root is None else found_root).resolve()
-    config_path = resolved_project / CONFIG_FILENAME
-    protected: set[Path] = {config_path.resolve()}
-    if not config_path.is_file():
-        return frozenset(protected)
-
-    try:
-        raw_doc: object = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return frozenset(protected)
-    if not isinstance(raw_doc, dict):
-        return frozenset(protected)
-
-    spec_paths, patch_paths = _extract_raw_toml_paths(raw_doc)
-    for rel in (*spec_paths, *patch_paths):
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            protected.add((resolved_project / rel).resolve())
-    for discovered in discover_spec_files(resolved_project, seed_specs=spec_paths):
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            protected.add((resolved_project / discovered).resolve())
-    return frozenset(protected)
-
-
-def _check_existing_output_target(path: Path) -> None:
-    """Reject a receipt path whose final component is a symlink, directory, or non-regular file."""
+    Refuses symlinks, directories, non-regular files (such as FIFOs), and any existing regular
+    file that does not parse as a smolquint verify receipt without touching it.
+    """
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return
+        return False
     except OSError as exc:
         msg = f"Cannot inspect receipt path {path}: {exc}"
         raise ReceiptError(msg) from exc
@@ -599,27 +562,16 @@ def _check_existing_output_target(path: Path) -> None:
         msg = f"Refusing to write receipt to non-regular file: {path}"
         raise ReceiptError(msg)
 
-
-def _check_not_protected_target(path: Path, protected_paths: frozenset[Path]) -> None:
-    """Refuse writing a receipt over `smolquint.toml`, specs, imports, or mutant patches."""
-    if not protected_paths:
-        return
     try:
-        resolved_target = path.resolve()
-    except (OSError, RuntimeError) as exc:
-        msg = f"Cannot resolve receipt path {path}: {exc}"
+        load_verify_receipt(path, follow_symlinks=False)
+    except ReceiptError as exc:
+        msg = f"Refusing to overwrite {path}: existing file is not a smolquint verify receipt."
         raise ReceiptError(msg) from exc
-    if resolved_target in protected_paths:
-        msg = f"Refusing to write receipt over protected project file: {path}"
-        raise ReceiptError(msg)
+    return True
 
 
-def validate_receipt_output_path(
-    path: Path,
-    *,
-    protected_paths: frozenset[Path] = frozenset(),
-) -> None:
-    """Validate that `path` is a safe destination for writing a JSON receipt."""
+def validate_receipt_output_path(path: Path) -> bool:
+    """Validate `path` as a receipt destination and return whether an old receipt exists there."""
     raw = str(path)
     if "\x00" in raw:
         msg = f"Receipt path {raw!r} contains a NUL character."
@@ -630,31 +582,24 @@ def validate_receipt_output_path(
         msg = f"Receipt parent path is not a directory: {parent}"
         raise ReceiptError(msg)
 
-    _check_existing_output_target(path)
-    _check_not_protected_target(path, protected_paths)
+    return _check_existing_output_target(path)
 
 
-def prepare_receipt_output_path(path: Path, *, project_dir: Path) -> None:
-    """Validate `path` against protected project files and remove any stale regular receipt."""
-    validate_receipt_output_path(
-        path,
-        protected_paths=protected_paths_for_project_dir(project_dir),
-    )
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        msg = f"Failed to remove previous receipt at {path}: {exc}"
-        raise ReceiptError(msg) from exc
+def prepare_receipt_output_path(path: Path) -> None:
+    """Validate `path` and immediately remove any stale smolquint verify receipt before work."""
+    with defer_cancellation():
+        existed = validate_receipt_output_path(path)
+        if existed:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                msg = f"Failed to remove previous receipt at {path}: {exc}"
+                raise ReceiptError(msg) from exc
 
 
-def write_verify_receipt(
-    path: Path,
-    receipt: VerifyReceipt,
-    *,
-    protected_paths: frozenset[Path] = frozenset(),
-) -> Path:
+def write_verify_receipt(path: Path, receipt: VerifyReceipt) -> Path:
     """Atomically write `receipt` as UTF-8 JSON to `path`, cleaning up on deferred cancel."""
-    validate_receipt_output_path(path, protected_paths=protected_paths)
+    validate_receipt_output_path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -663,6 +608,7 @@ def write_verify_receipt(
 
     serialized = json.dumps(receipt.to_dict(), indent=2, sort_keys=False) + "\n"
     tmp_path: Path | None = None
+    replaced = False
     with defer_cancellation():
         try:
             with tempfile.NamedTemporaryFile(
@@ -676,6 +622,7 @@ def write_verify_receipt(
                 tmp_path = Path(fh.name)
                 fh.write(serialized)
             tmp_path.replace(path)
+            replaced = True
         except OSError as exc:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
@@ -683,15 +630,20 @@ def write_verify_receipt(
             msg = f"Failed to write receipt to {path}: {exc}"
             raise ReceiptError(msg) from exc
         finally:
-            if is_cancellation_pending():
+            if replaced and is_cancellation_pending():
                 with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
     return path
 
 
-def _read_regular_file_utf8(path: Path) -> str:
+def _read_regular_file_utf8(path: Path, *, follow_symlinks: bool = True) -> str:
     """Read a regular UTF-8 receipt file non-blockingly so FIFOs and directories fail fast."""
-    data = _read_regular_file_bytes(path, error_cls=ReceiptError, label="Receipt")
+    data = _read_regular_file_bytes(
+        path,
+        error_cls=ReceiptError,
+        label="Receipt",
+        follow_symlinks=follow_symlinks,
+    )
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -993,9 +945,9 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
     return result
 
 
-def load_verify_receipt(path: Path) -> VerifyReceipt:
+def load_verify_receipt(path: Path, *, follow_symlinks: bool = True) -> VerifyReceipt:
     """Load and strictly validate a JSON verification receipt from `path`."""
-    raw_text = _read_regular_file_utf8(path)
+    raw_text = _read_regular_file_utf8(path, follow_symlinks=follow_symlinks)
     try:
         parsed: object = json.loads(raw_text, parse_constant=_reject_json_constant)
     except (RecursionError, ValueError) as exc:
@@ -1006,6 +958,14 @@ def load_verify_receipt(path: Path) -> VerifyReceipt:
         msg = f"Receipt {path} must contain a JSON object."
         raise ReceiptError(msg)
     _require_exact_keys(parsed, expected=_RECEIPT_TOP_KEYS, label=f"receipt {path}")
+
+    receipt_format = _require_non_empty_str(parsed["format"], label=f"`format` in {path}")
+    if receipt_format != RECEIPT_FORMAT:
+        msg = (
+            f"Unsupported receipt format {receipt_format!r} in {path}: "
+            f"expected {RECEIPT_FORMAT!r}."
+        )
+        raise ReceiptError(msg)
 
     schema_version = _require_int(parsed["schema_version"], label=f"`schema_version` in {path}")
     if schema_version != RECEIPT_SCHEMA_VERSION:
@@ -1128,20 +1088,10 @@ def _check_metadata_matches_plan(
     return None
 
 
-@dataclass(frozen=True)
-class _ExpectedJoinIdentity:
-    """Expected release, config/source, and pin-set identity for an offline join."""
-
-    smolquint_version: str
-    config_hash: str
-    pin_set_hash: str
-    pin_set: PinSetSummary
-
-
 def _validate_receipt_identities(
     loaded: Sequence[tuple[Path, VerifyReceipt]],
     *,
-    expected: _ExpectedJoinIdentity,
+    expected: ReceiptIdentity,
 ) -> list[str]:
     """Validate smolquint version, config hash, and pin-set identity across all loaded receipts."""
     issues: list[str] = []
@@ -1315,13 +1265,10 @@ def join_verify_receipts(
         msg = "At least one verification receipt path is required."
         raise ReceiptError(msg)
 
-    expected = _ExpectedJoinIdentity(
-        smolquint_version=(
-            smolquint.__version__ if smolquint_version is None else smolquint_version
-        ),
-        config_hash=compute_config_hash(config),
-        pin_set_hash=compute_pin_set_hash(pins),
-        pin_set=PinSetSummary.from_pin_set(pins),
+    expected = ReceiptIdentity.capture(
+        config,
+        pins=pins,
+        smolquint_version=smolquint_version,
     )
     planned = plan_verify_checks(config)
     expected_by_id = {check.check_id: check for check in planned}

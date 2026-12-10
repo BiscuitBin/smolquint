@@ -20,6 +20,8 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
+import smolquint.split as split_module
+import smolquint.workflows as workflows_module
 from smolquint.config import CONFIG_FILENAME, load_config
 from smolquint.errors import ConfigError, ReceiptError, UnsupportedPlatformError
 from smolquint.fakes import (
@@ -29,6 +31,7 @@ from smolquint.fakes import (
     FakePortAllocator,
     FakeProcessRunner,
 )
+from smolquint.mutants import UnifiedDiffPatchApplier, discover_spec_files
 from smolquint.pins import SHIPPED_PINS, ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import (
     CancellationError,
@@ -40,6 +43,7 @@ from smolquint.process import (
 from smolquint.split import (
     RECEIPT_SCHEMA_VERSION,
     PinSetSummary,
+    ReceiptIdentity,
     VerifyPart,
     VerifyReceipt,
     build_verify_receipt,
@@ -656,12 +660,10 @@ def _sample_receipt(project: Path, pins: PinSet) -> VerifyReceipt:
         has_trace=False,
     )
     return build_verify_receipt(
-        config=cfg,
-        pins=pins,
+        identity=ReceiptIdentity.capture(cfg, pins=pins, smolquint_version="0.1.0"),
         platform=Platform.LINUX_X86_64,
         part=VerifyPart(index=1, total=2),
         report=VerifyReport(checks=(check,)),
-        smolquint_version="0.1.0",
     )
 
 
@@ -763,6 +765,7 @@ def test_load_receipt_rejects_missing_dir_fifo_bad_json_and_tampered_fields(
     tamper_updates: list[tuple[str, dict[str, object], tuple[str, ...]]] = [
         ("unknown_key", {"extra": 1}, ()),
         ("missing_key", {}, ("config_hash",)),
+        ("bad_format", {"format": "other.receipt"}, ()),
         ("bad_schema_bool", {"schema_version": True}, ()),
         ("bad_schema_ver", {"schema_version": 2}, ()),
         ("empty_smolquint_ver", {"smolquint_version": ""}, ()),
@@ -1441,6 +1444,8 @@ def test_decision_0023_and_split_verify_ci_docs_exist_without_touching_own_workf
     assert "authenticity" in adr_text
     assert "not signed" in adr_text
     assert "trust boundary" in adr_text
+    assert "concurrent" in adr_text
+    assert "for tests only" in adr_text
 
     index = (REPO_ROOT / "docs" / "decisions" / "README.md").read_text(encoding="utf-8")
     assert "0023-split-verify-and-ci-receipts.md" in index
@@ -1448,12 +1453,15 @@ def test_decision_0023_and_split_verify_ci_docs_exist_without_touching_own_workf
     doc = REPO_ROOT / "docs" / "split-verify-ci.md"
     assert doc.is_file(), f"missing {doc}"
     doc_text = doc.read_text(encoding="utf-8")
+    doc_lower = doc_text.lower()
     assert "smolquint verify --part" in doc_text
     assert "--receipt" in doc_text
     assert "smolquint verify join" in doc_text
     assert "actions/upload-artifact" in doc_text
     assert "actions/download-artifact" in doc_text
     assert "matrix" in doc_text
+    assert "concurrent" in doc_lower
+    assert "for tests only" in doc_lower
     # A part job that exits nonzero must never upload a receipt or allow verify-join to pass.
     assert "if: ${{ !cancelled() }}" not in doc_text
     assert "if-no-files-found: error" in doc_text
@@ -1494,8 +1502,7 @@ def test_receipt_null_optionals_non_string_enum_and_kind_metadata(
         has_trace=False,
     )
     receipt = build_verify_receipt(
-        config=cfg,
-        pins=SHIPPED_PINS,
+        identity=ReceiptIdentity.capture(cfg, pins=SHIPPED_PINS),
         platform=Platform.LINUX_X86_64,
         part=VerifyPart(index=1, total=1),
         report=VerifyReport(checks=(tool_err_check,)),
@@ -1964,11 +1971,11 @@ def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
     assert "interrupted" in res_kbd.stderr.lower()
 
 
-def test_receipt_output_path_refuses_fifo_dangling_symlink_and_project_files(
+def test_receipt_output_path_refuses_fifo_symlink_and_any_non_receipt_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Output path safety rejects FIFOs, symlinks, and protected project files without deleting."""
+    """Output path removes only a parsed smolquint receipt; any other file is refused intact."""
     project = _make_import_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
 
@@ -1984,36 +1991,67 @@ def test_receipt_output_path_refuses_fifo_dangling_symlink_and_project_files(
         validate_receipt_output_path(dangling)
     assert dangling.is_symlink()
 
-    monkeypatch.chdir(project)
-    protected_targets = [
-        project / CONFIG_FILENAME,
-        project / "specs" / ".." / CONFIG_FILENAME,
-        project / "specs" / "counter.qnt",
-        project / "specs" / "extra.qnt",
-        project / "specs" / "lib" / "helper.qnt",
-        project / "specs" / "lib" / "base.qnt",
-        project / "mutants" / "mut_a.patch",
-    ]
-    for target in protected_targets:
-        before = target.resolve().read_bytes()
-        rt, _, _, _ = _make_runtime(tmp_path / "prot", pins=pins, payloads=payloads)
-        with pytest.raises(ReceiptError, match="protected project file"):
-            run_verify(project, rt, part=VerifyPart(index=1, total=2), receipt_path=target)
-        assert target.resolve().read_bytes() == before
+    # Case-variant spec path (aliases counter.qnt on case-insensitive macOS; distinct file on
+    # case-sensitive Linux) and an arbitrary JSON file that is NOT a smolquint receipt.
+    case_variant = project / "specs" / "Counter.qnt"
+    if not case_variant.exists():
+        case_variant.write_text("module CounterVariant {\n  val ok = true\n}\n", encoding="utf-8")
+    other_json = tmp_path / "not-a-receipt.json"
+    other_json.write_text(json.dumps({"schema_version": 1, "name": "other"}), encoding="utf-8")
 
-    # Even when smolquint.toml is syntactically broken, --receipt smolquint.toml is refused
-    # without deleting smolquint.toml.
-    broken_toml = "broken = [toml\n"
-    (project / CONFIG_FILENAME).write_text(broken_toml, encoding="utf-8")
-    rt_broken, _, _, _ = _make_runtime(tmp_path / "broken", pins=pins, payloads=payloads)
-    with pytest.raises(ReceiptError, match="protected project file"):
-        run_verify(
-            project,
-            rt_broken,
-            part=VerifyPart(index=1, total=2),
-            receipt_path=project / CONFIG_FILENAME,
+    monkeypatch.chdir(project)
+    non_receipt_targets = [
+        project / CONFIG_FILENAME,
+        project / "specs" / "counter.qnt",
+        case_variant,
+        project / "specs" / "extra.qnt",
+        project / "mutants" / "mut_a.patch",
+        other_json,
+    ]
+    for target in non_receipt_targets:
+        before = target.read_bytes()
+        rt, _, _, _ = _make_runtime(tmp_path / "nr", pins=pins, payloads=payloads)
+        with pytest.raises(ReceiptError, match="not a smolquint verify receipt"):
+            run_verify(project, rt, part=VerifyPart(index=1, total=2), receipt_path=target)
+        assert target.read_bytes() == before
+
+    # Malformed smolquint.toml plus a spec as --receipt leaves the spec intact (exits 3).
+    original_toml = (project / CONFIG_FILENAME).read_text(encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text("broken = [toml\n", encoding="utf-8")
+    spec_before = (project / "specs" / "counter.qnt").read_bytes()
+    case_before = case_variant.read_bytes()
+    for target, expected_bytes in (
+        (project / "specs" / "counter.qnt", spec_before),
+        (case_variant, case_before),
+    ):
+        cli_res = _cli_runner().invoke(
+            cli_module.app,
+            ["verify", "--part", "1/2", "--receipt", str(target)],
+            prog_name="smolquint",
         )
-    assert (project / CONFIG_FILENAME).read_text(encoding="utf-8") == broken_toml
+        assert cli_res.exit_code == VERIFY_EXIT_TOOL_ERROR
+        assert target.read_bytes() == expected_bytes
+    (project / CONFIG_FILENAME).write_text(original_toml, encoding="utf-8")
+
+    # An existing valid smolquint receipt IS removed and replaced cleanly.
+    old_receipt = tmp_path / "old-receipt.json"
+    rt_old, _, _, _ = _make_runtime(tmp_path / "old", pins=pins, payloads=payloads)
+    rep_old = run_verify(
+        project,
+        rt_old,
+        part=VerifyPart(index=1, total=2),
+        receipt_path=old_receipt,
+    )
+    assert rep_old.exit_code == VERIFY_EXIT_OK
+    old_doc = json.loads(old_receipt.read_text(encoding="utf-8"))
+    assert old_doc["format"] == "smolquint.verify.receipt"
+
+    # Retry with broken TOML removes the old smolquint receipt cleanly.
+    (project / CONFIG_FILENAME).write_text("broken = [toml\n", encoding="utf-8")
+    rt_retry, _, _, _ = _make_runtime(tmp_path / "retry", pins=pins, payloads=payloads)
+    with pytest.raises(ConfigError):
+        run_verify(project, rt_retry, part=VerifyPart(index=1, total=2), receipt_path=old_receipt)
+    assert not old_receipt.exists()
 
 
 def test_join_fails_on_mixed_or_mismatched_smolquint_version(tmp_path: Path) -> None:
@@ -2109,3 +2147,298 @@ def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(tmp_pa
     p_null.write_text(json.dumps(null_target), encoding="utf-8")
     with pytest.raises(ReceiptError, match="requires a target property"):
         load_verify_receipt(p_null)
+
+
+def test_stale_receipt_removed_before_config_loading_and_import_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM during config loading or import scan never leaves a previous passing receipt."""
+    project = _make_import_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    receipt_path = tmp_path / "part-1.json"
+
+    # 1. Produce an initial passing receipt, then raise SIGTERM during the import scan.
+    rt1, _, _, _ = _make_runtime(tmp_path / "init1", pins=pins, payloads=payloads)
+    assert (
+        run_verify(
+            project, rt1, part=VerifyPart(index=1, total=2), receipt_path=receipt_path
+        ).exit_code
+        == VERIFY_EXIT_OK
+    )
+    assert receipt_path.is_file()
+
+    monkeypatch.chdir(project)
+
+    def sigterm_in_import_scan(*_args: object, **_kwargs: object) -> frozenset[Path]:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return frozenset()
+
+    rt_cli, _, _, _ = _make_runtime(tmp_path / "cli-scan", pins=pins, payloads=payloads)
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_module, "_build_runtime", lambda: rt_cli)
+        mp.setattr(split_module, "discover_spec_files", sigterm_in_import_scan)
+        res = _cli_runner().invoke(
+            cli_module.app,
+            ["verify", "--part", "1/2", "--receipt", str(receipt_path)],
+            prog_name="smolquint",
+        )
+    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "SIGTERM" in res.stderr
+    assert not receipt_path.exists()
+
+    # 2. Produce another passing receipt, then raise SIGTERM during load_config.
+    rt2, _, _, _ = _make_runtime(tmp_path / "init2", pins=pins, payloads=payloads)
+    run_verify(project, rt2, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
+    assert receipt_path.is_file()
+
+    def sigterm_in_load_config(*_args: object, **_kwargs: object) -> object:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return None
+
+    rt3, _, _, _ = _make_runtime(tmp_path / "cfg-cancel", pins=pins, payloads=payloads)
+    with monkeypatch.context() as mp:
+        mp.setattr(workflows_module, "load_config", sigterm_in_load_config)
+        with pytest.raises(CancellationError, match="SIGTERM"):
+            run_verify(project, rt3, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
+    assert not receipt_path.exists()
+
+
+def test_mid_run_spec_edit_binds_receipt_to_pre_run_hash_so_join_fails(tmp_path: Path) -> None:
+    """Editing a spec while checks run cannot rebind the receipt to the edited bytes."""
+    project = _make_full_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    pre_run_hash = compute_config_hash(load_config(project))
+
+    spec_file = project / "specs" / "counter.qnt"
+    edited = False
+
+    def edit_spec_mid_check(request: ProcessRequest) -> ProcessResult:
+        nonlocal edited
+        if not edited:
+            edited = True
+            spec_file.write_text(
+                spec_file.read_text(encoding="utf-8") + "// edited mid-run\n",
+                encoding="utf-8",
+            )
+        return _default_passing_quint_handler(request)
+
+    p1 = tmp_path / "part-1.json"
+    p2 = tmp_path / "part-2.json"
+    rt1, _, _, _ = _make_runtime(
+        tmp_path / "r1",
+        pins=pins,
+        payloads=payloads,
+        runner=_SplitVerifyFakeRunner(edit_spec_mid_check),
+    )
+    rep1 = run_verify(project, rt1, part=VerifyPart(index=1, total=2), receipt_path=p1)
+    assert rep1.exit_code == VERIFY_EXIT_OK
+    assert edited
+
+    # Receipt 1 must record the pre-run hash, NOT the post-edit hash.
+    r1 = load_verify_receipt(p1)
+    post_edit_hash = compute_config_hash(load_config(project))
+    assert post_edit_hash != pre_run_hash
+    assert r1.config_hash == pre_run_hash
+
+    # Joining against the edited checkout must fail with Config mismatch.
+    rt2, _, _, _ = _make_runtime(tmp_path / "r2", pins=pins, payloads=payloads)
+    run_verify(project, rt2, part=VerifyPart(index=2, total=2), receipt_path=p2)
+    joined = join_verify_receipts(project, [p1, p2], pins=pins)
+    assert joined.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("Config mismatch" in msg for msg in joined.issues)
+
+
+def test_swapping_configured_symlink_targets_changes_config_hash_and_fails_join(
+    tmp_path: Path,
+) -> None:
+    """Source hashes are keyed by configured/discovered relative path, not only target sets."""
+    project = tmp_path / "proj"
+    (project / "specs" / "lib").mkdir(parents=True)
+    (project / "mutants").mkdir(parents=True)
+
+    (project / "specs" / "lib" / "target_x.qnt").write_text(
+        "module target_x {\n  pure val X = 1\n}\n",
+        encoding="utf-8",
+    )
+    (project / "specs" / "lib" / "target_y.qnt").write_text(
+        "module target_y {\n  pure val Y = 2\n}\n",
+        encoding="utf-8",
+    )
+    mod_x = project / "specs" / "lib" / "mod_x.qnt"
+    mod_y = project / "specs" / "lib" / "mod_y.qnt"
+    mod_x.symlink_to(Path("target_x.qnt"))
+    mod_y.symlink_to(Path("target_y.qnt"))
+
+    spec_body = COUNTER_SPEC.split("{", 1)[1]
+    (project / "specs" / "real_a.qnt").write_text(
+        'module real_a {\n  import target_x.* from "./lib/mod_x"\n' + spec_body,
+        encoding="utf-8",
+    )
+    (project / "specs" / "real_b.qnt").write_text(
+        'module real_b {\n  import target_y.* from "./lib/mod_y"\n' + spec_body,
+        encoding="utf-8",
+    )
+    link_one = project / "specs" / "link_one.qnt"
+    link_two = project / "specs" / "link_two.qnt"
+    link_one.symlink_to(Path("real_a.qnt"))
+    link_two.symlink_to(Path("real_b.qnt"))
+
+    (project / "mutants" / "real_p1.patch").write_text(MUTANT_PATCH_A, encoding="utf-8")
+    (project / "mutants" / "real_p2.patch").write_text(MUTANT_PATCH_B, encoding="utf-8")
+    link_p1 = project / "mutants" / "link_p1.patch"
+    link_p2 = project / "mutants" / "link_p2.patch"
+    link_p1.symlink_to(Path("real_p1.patch"))
+    link_p2.symlink_to(Path("real_p2.patch"))
+
+    (project / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/link_one.qnt", "specs/link_two.qnt"]\n'
+        "\n"
+        "[[verify.instances]]\n"
+        'name = "inst_one"\n'
+        'spec = "specs/link_one.qnt"\n'
+        'main = "real_a"\n'
+        'init = "init"\n'
+        'step = "step"\n'
+        "max_steps = 4\n"
+        'invariants = ["non_negative", "bounded_ok"]\n'
+        'canary = "canary_moves"\n'
+        "\n"
+        "[[verify.instances]]\n"
+        'name = "inst_two"\n'
+        'spec = "specs/link_two.qnt"\n'
+        'main = "real_b"\n'
+        'init = "init"\n'
+        'step = "step"\n'
+        "max_steps = 4\n"
+        'invariants = ["non_negative", "bounded_ok"]\n'
+        'canary = "canary_moves"\n'
+        "\n"
+        "[[verify.mutants]]\n"
+        'name = "m1"\n'
+        'instance = "inst_one"\n'
+        'patch = "mutants/link_p1.patch"\n'
+        "\n"
+        "[[verify.mutants]]\n"
+        'name = "m2"\n'
+        'instance = "inst_two"\n'
+        'patch = "mutants/link_p2.patch"\n',
+        encoding="utf-8",
+    )
+
+    pins, payloads = _test_pin_set()
+    base_hash = compute_config_hash(load_config(project))
+    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+    assert join_verify_receipts(project, [p1, p2], pins=pins).exit_code == VERIFY_EXIT_OK
+
+    def _swap_symlinks(a: Path, b: Path) -> None:
+        t_a, t_b = a.readlink(), b.readlink()
+        a.unlink()
+        b.unlink()
+        a.symlink_to(t_b)
+        b.symlink_to(t_a)
+
+    for first, second in ((link_one, link_two), (link_p1, link_p2), (mod_x, mod_y)):
+        _swap_symlinks(first, second)
+        try:
+            assert compute_config_hash(load_config(project)) != base_hash
+            rep = join_verify_receipts(project, [p1, p2], pins=pins)
+            assert rep.exit_code == VERIFY_EXIT_TOOL_ERROR
+            assert any("Config mismatch" in msg for msg in rep.issues)
+        finally:
+            _swap_symlinks(first, second)
+
+
+def test_quint_import_discovery_preserves_double_slash_in_quoted_paths(tmp_path: Path) -> None:
+    """Comments are stripped only outside string literals so `./lib//base` is discovered."""
+    project = tmp_path / "proj"
+    (project / "specs" / "lib").mkdir(parents=True)
+    (project / "mutants").mkdir(parents=True)
+
+    (project / "specs" / "lib" / "base.qnt").write_text(
+        "module base {\n  pure val LIMIT = 3\n}\n",
+        encoding="utf-8",
+    )
+    (project / "specs" / "lib" / "extra_mod.qnt").write_text(
+        "module extra_mod {\n  pure val EXTRA = 1\n}\n",
+        encoding="utf-8",
+    )
+    (project / "specs" / "lib" / "ignored_line.qnt").write_text(
+        "module ignored_line {}\n",
+        encoding="utf-8",
+    )
+    (project / "specs" / "lib" / "ignored_block.qnt").write_text(
+        "module ignored_block {}\n",
+        encoding="utf-8",
+    )
+    (project / "specs" / "counter.qnt").write_text(
+        "module counter {\n"
+        '  // import ignored_line.* from "./lib/ignored_line"\n'
+        '  /* import ignored_block.* from "./lib/ignored_block" */\n'
+        '  import base.* from "./lib//base"\n'
+        '  import /* inline */ extra_mod.* from "./lib//extra_mod" // trailing comment\n'
+        "  var count: int\n"
+        "  action init = { count' = 0 }\n"
+        "  action step = { if (count < LIMIT) { count' = count + 1 } else { count' = LIMIT } }\n"
+        "  val non_negative = count >= 0\n"
+        "  val canary_moves = count < 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    patch_file = project / "mutants" / "mut_base.patch"
+    patch_file.write_text(
+        "# property: non_negative\n"
+        "--- a/specs/lib/base.qnt\n"
+        "+++ b/specs/lib/base.qnt\n"
+        "@@ -1,3 +1,3 @@\n"
+        " module base {\n"
+        "-  pure val LIMIT = 3\n"
+        "+  pure val LIMIT = -1\n"
+        " }\n",
+        encoding="utf-8",
+    )
+    (project / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/counter.qnt"]\n'
+        "\n"
+        "[[verify.instances]]\n"
+        'name = "alpha"\n'
+        'spec = "specs/counter.qnt"\n'
+        'main = "counter"\n'
+        'init = "init"\n'
+        'step = "step"\n'
+        "max_steps = 4\n"
+        'invariants = ["non_negative"]\n'
+        'canary = "canary_moves"\n'
+        "\n"
+        "[[verify.mutants]]\n"
+        'name = "mut_base"\n'
+        'instance = "alpha"\n'
+        'patch = "mutants/mut_base.patch"\n',
+        encoding="utf-8",
+    )
+
+    discovered = discover_spec_files(project.resolve(), seed_specs=(Path("specs/counter.qnt"),))
+    assert Path("specs/lib/base.qnt") in discovered
+    assert Path("specs/lib/extra_mod.qnt") in discovered
+    assert Path("specs/lib/ignored_line.qnt") not in discovered
+    assert Path("specs/lib/ignored_block.qnt") not in discovered
+
+    # Both config_hash and real UnifiedDiffPatchApplier mutant runs include specs/lib/base.qnt.
+    base_hash = compute_config_hash(load_config(project))
+    pins, payloads = _test_pin_set()
+    rt, _, _, _ = _make_runtime(tmp_path / "run", pins=pins, payloads=payloads)
+    rt = replace(rt, patch_applier=UnifiedDiffPatchApplier())
+    receipt_path = tmp_path / "part-1.json"
+    rep = run_verify(project, rt, part=VerifyPart(index=1, total=1), receipt_path=receipt_path)
+    assert rep.exit_code == VERIFY_EXIT_OK
+
+    (project / "specs" / "lib" / "base.qnt").write_text(
+        "module base {\n  pure val LIMIT = 5\n}\n",
+        encoding="utf-8",
+    )
+    assert compute_config_hash(load_config(project)) != base_hash
+    join_rep = join_verify_receipts(project, [receipt_path], pins=pins)
+    assert join_rep.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("Config mismatch" in msg for msg in join_rep.issues)

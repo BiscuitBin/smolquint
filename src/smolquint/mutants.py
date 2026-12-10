@@ -2,6 +2,7 @@
 """Mutant check runner, patch header parser, and unified-diff patch seam (decision 0022)."""
 
 import contextlib
+import os
 import re
 import shutil
 import tempfile
@@ -47,8 +48,9 @@ _HUNK_HEADER_RE = re.compile(
 )
 _MAX_HUNK_NUMBER = 10_000_000
 _MAX_HUNK_DIGITS = 8
-_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_QUINT_COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/'
+)
 _QUINT_IMPORT_FROM_RE = re.compile(r'\b(?:import|export)\b[^;{}"]*\bfrom\s+"([^"\x00\n]+)"')
 
 
@@ -624,10 +626,40 @@ class _MutantSnapshot:
     allowed_targets: frozenset[Path]
 
 
+def _strip_quint_comments(source_text: str) -> str:
+    """Strip Quint `//` and `/* ... */` comments only outside double-quoted string literals."""
+    return _QUINT_COMMENT_OR_STRING_RE.sub(
+        lambda match: match.group(0) if match.group(0).startswith('"') else " ",
+        source_text,
+    )
+
+
 def _extract_quint_import_paths(source_text: str) -> tuple[str, ...]:
     """Extract relative `from "..."` paths from Quint `import`/`export` statements."""
-    stripped = _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", source_text))
+    stripped = _strip_quint_comments(source_text)
     return tuple(_QUINT_IMPORT_FROM_RE.findall(stripped))
+
+
+def _resolve_contained_file(
+    candidate: Path,
+    *,
+    resolved_project: Path,
+) -> tuple[Path, Path | None] | None:
+    """Resolve `candidate` inside `resolved_project` to `(canonical_rel, logical_rel)`."""
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not resolved.is_relative_to(resolved_project) or not resolved.is_file():
+        return None
+    canonical_rel = resolved.relative_to(resolved_project)
+    normalized = Path(os.path.normpath(candidate))
+    logical_rel = (
+        normalized.relative_to(resolved_project)
+        if normalized.is_relative_to(resolved_project)
+        else None
+    )
+    return canonical_rel, logical_rel
 
 
 def _resolve_import_candidate(
@@ -635,8 +667,8 @@ def _resolve_import_candidate(
     raw_import: str,
     *,
     resolved_project: Path,
-) -> Path | None:
-    """Resolve one Quint `from "..."` import inside `resolved_project`, or return None."""
+) -> tuple[Path, Path | None] | None:
+    """Resolve one Quint `from "..."` import inside `resolved_project`."""
     imp_path = Path(raw_import)
     if imp_path.is_absolute():
         return None
@@ -644,32 +676,54 @@ def _resolve_import_candidate(
     if imp_path.suffix != ".qnt":
         candidates.append(current_file.parent / f"{raw_import}.qnt")
     for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-        except (OSError, ValueError, RuntimeError):
-            continue
-        if resolved.is_relative_to(resolved_project) and resolved.is_file():
-            return resolved.relative_to(resolved_project)
+        resolved = _resolve_contained_file(candidate, resolved_project=resolved_project)
+        if resolved is not None:
+            return resolved
     return None
+
+
+def _enqueue_spec_path(
+    resolved_entry: tuple[Path, Path | None],
+    *,
+    visited: set[Path],
+    discovered: set[Path],
+    queue: deque[Path],
+    include_logical_aliases: bool,
+) -> None:
+    """Record a canonical spec path (and optional logical alias) and enqueue unvisited files."""
+    canonical_rel, logical_rel = resolved_entry
+    if canonical_rel not in visited:
+        visited.add(canonical_rel)
+        discovered.add(canonical_rel)
+        queue.append(canonical_rel)
+    if include_logical_aliases and logical_rel is not None:
+        discovered.add(logical_rel)
 
 
 def discover_spec_files(
     resolved_project: Path,
     *,
     seed_specs: Sequence[Path],
+    include_logical_aliases: bool = False,
 ) -> frozenset[Path]:
-    """Return canonical project-relative paths of `seed_specs` and all transitive Quint imports."""
-    allowed: set[Path] = set()
+    """Return project-relative paths of `seed_specs` and all transitive Quint imports."""
+    visited: set[Path] = set()
+    discovered: set[Path] = set()
     queue: deque[Path] = deque()
 
     for spec in seed_specs:
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            resolved_spec = (resolved_project / spec).resolve()
-            if resolved_spec.is_relative_to(resolved_project) and resolved_spec.is_file():
-                rel = resolved_spec.relative_to(resolved_project)
-                if rel not in allowed:
-                    allowed.add(rel)
-                    queue.append(rel)
+        resolved_seed = _resolve_contained_file(
+            resolved_project / spec,
+            resolved_project=resolved_project,
+        )
+        if resolved_seed is not None:
+            _enqueue_spec_path(
+                resolved_seed,
+                visited=visited,
+                discovered=discovered,
+                queue=queue,
+                include_logical_aliases=include_logical_aliases,
+            )
 
     while queue:
         current_rel = queue.popleft()
@@ -679,16 +733,21 @@ def discover_spec_files(
         except (OSError, UnicodeDecodeError):
             continue
         for raw_import in _extract_quint_import_paths(source_text):
-            imp_rel = _resolve_import_candidate(
+            resolved_imp = _resolve_import_candidate(
                 current_file,
                 raw_import,
                 resolved_project=resolved_project,
             )
-            if imp_rel is not None and imp_rel not in allowed:
-                allowed.add(imp_rel)
-                queue.append(imp_rel)
+            if resolved_imp is not None:
+                _enqueue_spec_path(
+                    resolved_imp,
+                    visited=visited,
+                    discovered=discovered,
+                    queue=queue,
+                    include_logical_aliases=include_logical_aliases,
+                )
 
-    return frozenset(allowed)
+    return frozenset(discovered)
 
 
 def _discover_allowed_specs(

@@ -1989,20 +1989,24 @@ rule VerifyPartPassesAndWritesReceipt {
     )
 
     @guidance
-        -- Removes any pre-existing regular receipt at the validated `--receipt`
-        -- path before preflight so a retry that fails preflight never leaves an
-        -- earlier passing receipt behind. Builds the canonical check plan
-        -- across all configured instance, canary, witness, and mutant checks
-        -- sorted deterministically by kind and `check_id`, selects slice `part`
-        -- (`N/M`) by round-robin index (`i % M == N - 1`), runs only those
-        -- checks (allowing empty parts when `N` exceeds the check count without
-        -- downloading tools), records `witness_reached` on every witness check,
-        -- writes the versioned JSON receipt atomically (via a temp file in the
-        -- same directory plus `os.replace`) naming `smolquint_version`, the
-        -- part, platform, effective config + configured spec / instance spec /
-        -- transitive Quint import / mutant patch content SHA-256, full pin-set
-        -- SHA-256 and versions, every check result, and overall outcome, and
-        -- exits 0.
+        -- At the very start of a `--receipt` run — before config loading,
+        -- runtime setup, or import discovery — removes any existing file at
+        -- `--receipt` ONLY if it is a regular file parsing as a `smolquint`
+        -- verify receipt (`format = "smolquint.verify.receipt"` and
+        -- `schema_version`), refusing and leaving untouched any non-receipt
+        -- file, symlink, directory, or non-regular file. Captures the
+        -- pre-run config and source-content identity BEFORE running any check
+        -- (keying each configured spec, instance spec, transitive Quint import
+        -- discovered outside string literals, and mutant patch by its
+        -- normalized relative path to its content SHA-256). Builds the
+        -- canonical check plan across all configured instance, canary,
+        -- witness, and mutant checks sorted deterministically by kind and
+        -- `check_id`, selects slice `part` (`N/M`) by round-robin index
+        -- (`i % M == N - 1`), runs only those checks (allowing empty parts
+        -- when `N` exceeds the check count without downloading tools), records
+        -- `witness_reached` on every witness check, writes the versioned JSON
+        -- receipt atomically (temp file in the same directory plus
+        -- `os.replace`) carrying that pre-run identity, and exits 0.
 }
 
 rule VerifyPartReportsViolationAndWritesReceipt {
@@ -2099,13 +2103,14 @@ rule VerifyPartFailsOnReceiptWriteError {
     )
 
     @guidance
-        -- Fails with exit code 3 (without unlinking protected files or non-
-        -- regular files) when the requested `--receipt` path contains NUL, has
-        -- a symlink final component, points to an existing directory or non-
-        -- regular file (such as a FIFO), has a non-directory parent, resolves
-        -- to `smolquint.toml` or any configured spec, instance spec,
-        -- transitive Quint import, or mutant patch, or cannot be written
-        -- atomically via a temp file in the same directory plus `os.replace`.
+        -- Fails with exit code 3 (leaving the target completely untouched)
+        -- when the requested `--receipt` path contains NUL, has a symlink
+        -- final component, points to an existing directory or non-regular file
+        -- (such as a FIFO), has a non-directory parent, points to an existing
+        -- regular file that does not parse as a `smolquint` verify receipt
+        -- (including any project source, config, patch, or case-variant path),
+        -- or cannot be written atomically via a temp file in the same
+        -- directory plus `os.replace`.
 }
 
 rule VerifyPartInterruptedLeavesNoReceipt {
@@ -2689,13 +2694,21 @@ surface CliCommands {
         -- errors clearly (`tool_error`, exit 3).
 
     @guarantee VerifySplitAndJoin
-        -- `smolquint verify --part N/M --receipt <path>` validates the receipt
-        -- path (refusing NUL, a symlink final component, an existing directory
-        -- or non-regular file such as a FIFO, a non-directory parent, or any
-        -- path resolving to `smolquint.toml`, a configured spec, an instance
-        -- spec, a transitive Quint import, or a mutant patch), removes any
-        -- pre-existing regular receipt at that path before preflight so a
-        -- failing retry never leaves an older passing receipt behind,
+        -- At the very start of `smolquint verify --part N/M --receipt <path>`
+        -- (before config loading, runtime setup, or import discovery),
+        -- `smolquint` validates the receipt path (refusing NUL, a symlink
+        -- final component, an existing directory or non-regular file such as a
+        -- FIFO, or a non-directory parent) and removes any pre-existing file
+        -- at that path ONLY if it is a regular file that parses as a
+        -- `smolquint` verify receipt (`format = "smolquint.verify.receipt"`
+        -- and `schema_version`); otherwise it refuses with exit 3 and leaves
+        -- the file untouched. After config preflight and BEFORE running any
+        -- check, `smolquint` captures the pre-run `config_hash` (SHA-256 of
+        -- the normalized effective verify config plus a mapping from each
+        -- configured or discovered relative path — specs, transitive Quint
+        -- imports discovered while stripping comments only outside string
+        -- literals, and mutant patches — to its content SHA-256) and
+        -- `pin_set_hash` (SHA-256 of the full shipped pin set). It
         -- deterministically partitions all configured instance, canary,
         -- witness, and mutant checks across machines (independent of OS,
         -- checkout path, TOML order, or Python hash seed), runs only the
@@ -2703,15 +2716,13 @@ surface CliCommands {
         -- downloading tools), records `witness_reached` on witnesses, writes a
         -- versioned JSON receipt atomically (temp file in the same directory
         -- plus `os.replace`, removing the receipt if cancellation is pending
-        -- when the deferred write finishes) carrying `smolquint_version`,
-        -- `part`, `platform`, `config_hash` (SHA-256 of the normalized
-        -- effective verify config plus SHA-256 digests of configured specs,
-        -- instance specs and their transitive Quint imports, and mutant
-        -- patches), `pin_set_hash` and `pin_set` versions (SHA-256 of the full
-        -- shipped pin set), every check result, and overall `outcome` (even on
-        -- violation or tool error), and exits 0 (held), 1 (violated), 2 (usage
-        -- error such as bad `--part` or missing `--receipt`), or 3 (tool,
-        -- config, install, interruption, or receipt-write error).
+        -- when the deferred write finishes) carrying `format`,
+        -- `schema_version`, `smolquint_version`, `part`, `platform`, the
+        -- pre-run `config_hash`, `pin_set_hash` and `pin_set` versions, every
+        -- check result, and overall `outcome` (even on violation or tool
+        -- error), and exits 0 (held), 1 (violated), 2 (usage error such as bad
+        -- `--part` or missing `--receipt`), or 3 (tool, config, install,
+        -- interruption, or receipt-write error).
         -- `smolquint verify join <receipt>...` runs offline and read-only
         -- inside the same cancellation scope as `verify` (`SIGINT`, `SIGTERM`,
         -- and `SIGHUP` exit 3), treats deeply nested or malformed JSON
