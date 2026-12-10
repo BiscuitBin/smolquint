@@ -9,10 +9,12 @@
 --   byte-for-byte passthrough (`quint`), typechecking configured Quint specs
 --   followed by running configured `quint test` targets with a pinned,
 --   checksum-verified Quint binary and Rust evaluator stored in a per-user
---   cache (`check`), identically whether invoked as a standalone tool (`uvx`
---   or `pipx`) or as a Python dev dependency, and diagnosing host platform,
---   virtualization availability, pinned tool cache status, and runnable
---   features (`doctor` plus the reusable Studio capability check).
+--   cache (`check`), model-checking explicitly configured verification
+--   instances with pinned Java and Apalache (`verify`), identically whether
+--   invoked as a standalone tool (`uvx` or `pipx`) or as a Python dev
+--   dependency, and diagnosing host platform, virtualization availability,
+--   pinned tool cache status, and runnable features (`doctor` plus the
+--   reusable Studio capability check).
 --
 -- Includes
 --   - Two equally supported installation routes (`standalone_tool` via `uvx`
@@ -22,11 +24,12 @@
 --     files into non-Python projects.
 --   - `--version` flag and `version` subcommand (`smolquint <version>`, exit 0).
 --   - `smolquint init`: writes `smolquint.toml` (with a starter `[[tests]]`
---     target) and a starter spec (`specs/counter.qnt`) that typechecks and has
---     a passing spec test, using exclusive creation (never truncating
---     concurrent files, rolling back only files created by the current run on
---     failure), enforcing project containment on the starter spec path, and
---     refusing to overwrite an existing config or starter spec.
+--     target and a starter `[[verify.instances]]` entry) and a starter spec
+--     (`specs/counter.qnt`) that typechecks, passes its starter spec test, and
+--     holds under `smolquint verify`, using exclusive creation (never
+--     truncating concurrent files, rolling back only files created by the
+--     current run on failure), enforcing project containment on the starter
+--     spec path, and refusing to overwrite an existing config or starter spec.
 --   - `smolquint quint ...`: resolves the project root (nearest ancestor with
 --     `smolquint.toml`, or a global cache key when outside any project), refuses
 --     cache directories inside a discovered project root, resolves the shipped
@@ -50,19 +53,40 @@
 --     and — once all specs typecheck — runs every configured `quint test`
 --     target via exit code plus `--out <file.json>`, naming each failing test
 --     and reporting every per-spec or per-target tool error.
+--   - `smolquint verify`: validates explicit `[[verify.instances]]` config in
+--     `smolquint.toml` (name, spec, main module, init, step, max_steps,
+--     invariants as Quint identifiers with qualified names allowed and literals
+--     or expressions rejected, and optional timeout), checks every instance
+--     spec exists on disk, installs and verifies the pinned Quint binary,
+--     Eclipse Temurin 21 JRE archive, and Apalache archive through the shared
+--     locked `ToolCache.ensure_archive` implementation and links Apalache into
+--     the managed `QUINT_HOME` (`apalache-dist-<version>`) via the generic
+--     `link_into_quint_home` helper, starts the pinned Apalache server directly
+--     (`apalache-mc server --port=<port>`) in its own process group, waits
+--     until that process owns the TCP listener, retries fresh ports on bind
+--     conflicts under one shared monotonic per-instance deadline (keeping
+--     teardown separately bounded), runs `quint verify` against that server in
+--     an isolated temporary directory, converts port-allocation or
+--     temp-workspace setup errors into per-instance tool errors while
+--     continuing remaining instances, tears down Quint and Apalache process
+--     groups with deferred whole-command `SIGINT`/`SIGTERM` cancellation so
+--     registration and `SIGKILL` escalation cannot be interrupted, requires a
+--     non-empty trace for counterexamples, and distinguishes violations
+--     (exit 1) from tool/config/install errors (exit 3).
 --   - `smolquint doctor`: read-only diagnostic command (human-readable or
 --     `--json`) reporting the host platform, hardware virtualization
 --     availability behind a probe seam, each shipped pinned tool's installation
---     and pin-match status in the per-user cache without downloading or
---     mutating files, and whether `check`, `verify`, and `studio` can run on
---     this host.
+--     and pin-match status in the per-user cache (`quint`, `rust-evaluator`,
+--     `jre`, `apalache`) without downloading or mutating files, and whether
+--     `check`, `verify`, and `studio` can run on this host.
 --   - Reusable Studio capability check: allows Studio only on macOS arm64 with
 --     hardware virtualization available, and refuses clearly otherwise so later
 --     Studio commands can reuse it directly.
 --
 -- Excludes
---   Help output, usage errors, argument parsing mechanics, Apalache
---   verification execution, Quint Studio execution, and VM behaviour.
+--   Help output, usage errors (exit 2), argument parsing mechanics,
+--   canary/witness/mutant verification checks, split CI verification receipts,
+--   Quint Studio execution, and VM behaviour.
 --
 -- Vocabulary
 --   operator: the person or script running `smolquint`.
@@ -75,20 +99,26 @@
 --     whether or not it is a Python project (or absent when running
 --     `smolquint quint` outside any project).
 --   pin set: the single release-shipped table mapping each supported platform
---     to its pinned Quint binary and Rust evaluator archive versions, HTTPS
---     URLs, and SHA-256 digests.
+--     to its pinned Quint binary, Rust evaluator archive, Temurin 21 JRE
+--     archive, and Apalache archive versions, HTTPS URLs, and SHA-256 digests.
 --   per-user cache: a user-scoped directory outside any project or worktree,
 --     keyed by tool, version, platform, and SHA-256 checksum.
 --   project QUINT_HOME: a per-project (or global outside-project) directory
 --     inside the per-user cache (never inside a project or worktree)
---     pre-populated with the pinned Rust evaluator so Quint never downloads it
---     at run time and no user-level Quint state leaks in.
+--     pre-populated with pinned tool links (`rust-evaluator-<version>`,
+--     `apalache-dist-<version>`) so Quint never downloads them at run time and
+--     no user-level Quint state leaks in.
+--   verify instance: an explicitly declared model-checking target in
+--     `smolquint.toml` naming its spec, main module, init, step, max steps,
+--     and invariants.
 --   virtualization probe: seam reporting whether host hardware virtualization
 --     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
 --
 -- Black box functions (pure): installed_version, format_version_line,
--- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin, verify_sha256,
--- host_matches_platform, tool_cache_state.
+-- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin,
+-- shipped_jre_pin, shipped_apalache_pin, verify_sha256, host_matches_platform,
+-- tool_cache_state, instance_check_id, allocate_free_port,
+-- classify_instance_outcome.
 -- Their contracts are stated where they are used.
 
 ------------------------------------------------------------
@@ -99,9 +129,11 @@ enum InstallRoute { standalone_tool | python_dev_dependency }
 
 enum VersionTrigger { version_flag | version_command }
 
-enum ExitCode { ok | failed }
+enum ExitCode { ok | failed | violated | tool_error }
 
 enum Platform { linux_x86_64 | darwin_arm64 }
+
+enum ToolKind { quint | rust_evaluator | jre | apalache }
 
 enum InitOutcome { created | refused_existing | path_error }
 
@@ -119,6 +151,33 @@ enum CheckOutcome {
     | download_failed
     | checksum_mismatch
     | archive_error
+}
+
+enum VerifyCheckKind { instance }
+
+enum VerifyRawStatus {
+    ok
+    | observed
+    | violation
+    | deadlock
+    | not_observed
+    | tool_error
+}
+
+enum VerifyCheckOutcome { held | violated | tool_error }
+
+enum VerifyOutcome {
+    held
+    | violated
+    | tool_error
+    | config_error
+    | missing_spec
+    | cache_location_error
+    | unsupported_platform
+    | download_failed
+    | checksum_mismatch
+    | archive_error
+    | interrupted
 }
 
 enum QuintOutcome {
@@ -143,6 +202,7 @@ enum ToolCacheState { missing | valid | corrupt | error }
 ------------------------------------------------------------
 
 value ArtifactPin {
+    tool: ToolKind
     platform: Platform
     version: String
     sha256: String
@@ -171,8 +231,10 @@ entity Project {
     has_starter_spec: Boolean
     starter_path_contained: Boolean
     config_valid: Boolean
+    verify_config_valid: Boolean
     specs: Set<SpecFile>
     test_targets: Set<TestTarget>
+    verify_instances: Set<VerifyInstance>
 }
 
 -- A Quint specification path declared in `smolquint.toml`.
@@ -190,6 +252,19 @@ entity TestTarget {
     spec_exists_on_disk: Boolean
     expected_outcome: TestOutcome
     failed_test_names: Set<String>
+}
+
+-- An explicitly configured Apalache verification instance in `smolquint.toml`.
+entity VerifyInstance {
+    project: Project
+    name: String
+    spec: SpecFile
+    main_module: String
+    init_action: String
+    step_action: String
+    max_steps: Integer
+    invariants: Set<String>
+    expected_raw_status: VerifyRawStatus
 }
 
 -- A per-user cached Quint binary keyed by version, platform, and SHA-256.
@@ -210,6 +285,20 @@ entity CachedEvaluator {
     usable: Boolean
     checksum_valid: Boolean
     archive_valid: Boolean
+    download_count: Integer
+}
+
+-- A per-user cached extracted archive (Temurin 21 JRE or Apalache) installed
+-- through the shared locked `ToolCache.ensure_archive` path with a manifest.
+entity CachedArchive {
+    tool: ToolKind
+    pin: ArtifactPin
+    outside_project: Boolean
+    present: Boolean
+    usable: Boolean
+    checksum_valid: Boolean
+    archive_safe: Boolean
+    manifest_valid: Boolean
     download_count: Integer
 }
 
@@ -269,6 +358,26 @@ entity QuintInvocation {
     project: Project
     outcome: QuintOutcome
     exit_code: ExitCode
+}
+
+-- One `smolquint verify` invocation and its outcome.
+entity VerifyInvocation {
+    operator: Operator
+    project: Project
+    outcome: VerifyOutcome
+    exit_code: ExitCode
+}
+
+-- Uniform per-check result emitted during a `smolquint verify` run.
+entity VerifyCheckResult {
+    invocation: VerifyInvocation
+    check_id: String
+    kind: VerifyCheckKind
+    instance: VerifyInstance
+    outcome: VerifyCheckOutcome
+    raw_status: VerifyRawStatus
+    port: Integer
+    server_stopped: Boolean
 }
 
 -- One `smolquint doctor` invocation and its reported capabilities.
@@ -340,6 +449,7 @@ rule InitProject {
     ensures: project.has_config = true
     ensures: project.has_starter_spec = true
     ensures: project.config_valid = true
+    ensures: project.verify_config_valid = true
     ensures: starter = SpecFile.created(
         project: project,
         relative_path: starter_spec_path(),
@@ -353,8 +463,20 @@ rule InitProject {
         expected_outcome: passed,
         failed_test_names: {}
     )
+    ensures: starter_verify = VerifyInstance.created(
+        project: project,
+        name: "counter_non_negative",
+        spec: starter,
+        main_module: "counter",
+        init_action: "init",
+        step_action: "step",
+        max_steps: 5,
+        invariants: {"non_negative"},
+        expected_raw_status: ok
+    )
     ensures: project.specs = {starter}
     ensures: project.test_targets = {starter_test}
+    ensures: project.verify_instances = {starter_verify}
     ensures: InitInvocation.created(
         operator: operator,
         install_route: operator.install_route,
@@ -364,14 +486,15 @@ rule InitProject {
     )
 
     @guidance
-        -- Writes `specs/counter.qnt` (containing a passing starter test) and
-        -- `smolquint.toml` (declaring `specs` and a starter `[[tests]]` entry)
-        -- using exclusive creation (open mode "x") so concurrent files are
-        -- never truncated, rolling back only files created by this invocation
-        -- if the second write fails. Works identically in Python and
-        -- non-Python projects without creating a Python manifest or virtual
-        -- environment. Prints created paths to stdout, writes nothing to
-        -- stderr, and exits 0.
+        -- Writes `specs/counter.qnt` (containing a passing starter test and
+        -- holding invariant `non_negative`) and `smolquint.toml` (declaring
+        -- `specs`, a starter `[[tests]]` entry, and a starter
+        -- `[[verify.instances]]` entry `counter_non_negative`) using exclusive
+        -- creation (open mode "x") so concurrent files are never truncated,
+        -- rolling back only files created by this invocation if the second
+        -- write fails. Works identically in Python and non-Python projects
+        -- without creating a Python manifest or virtual environment. Prints
+        -- created paths to stdout, writes nothing to stderr, and exits 0.
 }
 
 rule RefuseInitWhenStarterEscapesProject {
@@ -606,6 +729,81 @@ rule DownloadPinnedEvaluatorArchiveInvalid {
         -- leaves nothing usable in the cache.
 }
 
+rule RecoverCorruptCachedArchive {
+    when: EvictCorruptCachedArchive(archive)
+    requires: archive.outside_project
+    requires: archive.present and (not archive.checksum_valid or not archive.archive_safe or not archive.manifest_valid)
+    ensures: archive.present = false
+    ensures: archive.usable = false
+
+    @guidance
+        -- Uses the same shared locked `ToolCache.ensure_archive` recovery path
+        -- as the Rust evaluator: when a cached JRE or Apalache directory is a
+        -- symlink, non-directory, missing or extra directory/file/symlink,
+        -- tampered or escaping symlink, missing its required executable, or
+        -- fails `.smolquint-archive.json` manifest verification, remove it
+        -- under the per-artifact lock without following symlinks and
+        -- re-download cleanly.
+}
+
+rule DownloadPinnedArchiveSucceeds {
+    when: DownloadPinnedArchive(archive, downloaded_sha256, safe_members)
+    requires: archive.outside_project
+    requires: not archive.present
+    requires: verify_sha256(downloaded_sha256, archive.pin.sha256)
+    requires: safe_members
+    ensures: archive.present = true
+    ensures: archive.usable = true
+    ensures: archive.checksum_valid = true
+    ensures: archive.archive_safe = true
+    ensures: archive.manifest_valid = true
+    ensures: archive.download_count = archive.download_count + 1
+
+    @guidance
+        -- Uses the single shared locked `ToolCache.ensure_archive` path:
+        -- downloads the pinned JRE or Apalache archive into private staging,
+        -- verifies its SHA-256 before extraction, extracts rejecting absolute
+        -- paths, `..`, hard links, device/FIFO members, and escaping symlinks
+        -- (`os.path.realpath` containment) while preserving executable bits,
+        -- verifies its required executables, writes `.smolquint-archive.json`
+        -- (directories, file digests, and symlinks), and atomically moves the
+        -- bundle into the per-user cache.
+}
+
+rule DownloadPinnedArchiveChecksumMismatch {
+    when: DownloadPinnedArchive(archive, downloaded_sha256, safe_members)
+    requires: archive.outside_project
+    requires: not archive.present
+    requires: not verify_sha256(downloaded_sha256, archive.pin.sha256)
+    ensures: archive.present = false
+    ensures: archive.usable = false
+    ensures: archive.checksum_valid = false
+    ensures: archive.download_count = archive.download_count + 1
+
+    @guidance
+        -- Deletes the staged archive on SHA-256 mismatch before any extraction
+        -- occurs, leaving no usable or partial files in the cache.
+}
+
+rule DownloadPinnedArchiveUnsafeTree {
+    when: DownloadPinnedArchive(archive, downloaded_sha256, safe_members)
+    requires: archive.outside_project
+    requires: not archive.present
+    requires: verify_sha256(downloaded_sha256, archive.pin.sha256)
+    requires: not safe_members
+    ensures: archive.present = false
+    ensures: archive.usable = false
+    ensures: archive.checksum_valid = true
+    ensures: archive.archive_safe = false
+    ensures: archive.manifest_valid = false
+    ensures: archive.download_count = archive.download_count + 1
+
+    @guidance
+        -- Rejects unsafe archive members or missing required executables
+        -- during private staging extraction and deletes all staged files
+        -- without publishing.
+}
+
 rule PrepareProjectQuintHome {
     when: InstallEvaluatorIntoQuintHome(eval_cache, quint_home)
     requires: eval_cache.outside_project and eval_cache.usable
@@ -614,11 +812,13 @@ rule PrepareProjectQuintHome {
     ensures: quint_home.evaluator_installed = true
 
     @guidance
-        -- Links `$QUINT_HOME/rust-evaluator-<evaluator_version>` inside the
-        -- managed `QUINT_HOME` directory (stored inside the per-user cache,
-        -- keyed per canonical project root when `smolquint.toml` is found or
-        -- a fixed global key outside any project) to the verified cached Rust
-        -- evaluator directory before any Quint process starts.
+        -- Uses the generic `ToolCache.link_into_quint_home` helper to link
+        -- `$QUINT_HOME/rust-evaluator-<evaluator_version>` (and for `verify`,
+        -- `$QUINT_HOME/apalache-dist-<apalache_version>`) inside the managed
+        -- `QUINT_HOME` directory (stored inside the per-user cache, keyed per
+        -- canonical project root when `smolquint.toml` is found or a fixed
+        -- global key outside any project) to the verified cached tool
+        -- directory before any Quint process starts.
 }
 
 rule CheckFailsOnDownloadError {
@@ -1041,6 +1241,261 @@ rule EvaluateStudioCapabilityRefused {
         -- or missing virtualization.
 }
 
+rule VerifyFailsOnInvalidOrEmptyConfig {
+    when: OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: not project.has_config or not project.config_valid or not project.verify_config_valid or project.verify_instances.count = 0
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: config_error,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Fails with exit code 3 before downloading or running any tool when
+        -- `smolquint.toml` is missing/invalid, `[verify]` contains invalid or
+        -- unknown fields, an instance lacks `name`, `spec`, `main`, `init`,
+        -- `step`, `max_steps`, or non-empty `invariants`, any Quint symbol is
+        -- a literal/keyword/expression rather than a Quint identifier (or
+        -- `::`-qualified identifier), or no verify instances are configured.
+}
+
+rule VerifyFailsOnMissingSpec {
+    when: OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: exists inst in project.verify_instances with not inst.spec.exists_on_disk
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: missing_spec,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Fails with exit code 3 before downloading tools when any configured
+        -- verify instance's spec file is absent on disk, naming each missing
+        -- spec on stderr.
+}
+
+rule VerifyFailsOnCacheInsideProject {
+    when: OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: not quint_cache.outside_project or not jre_cache.outside_project or not apalache_cache.outside_project
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: cache_location_error,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Refuses any tool cache directory resolving inside the project root
+        -- before downloading Quint, JRE, or Apalache, exiting 3.
+}
+
+rule VerifyFailsOnUnsupportedPlatform {
+    when: OperatorRunsVerifyUnsupportedPlatform(operator, project)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: unsupported_platform,
+        exit_code: tool_error
+    )
+}
+
+rule VerifyFailsOnDownloadError {
+    when: OperatorVerifyDownloadFails(operator, project, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: not quint_cache.present or not jre_cache.present or not apalache_cache.present
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: download_failed,
+        exit_code: tool_error
+    )
+}
+
+rule VerifyFailsOnChecksumMismatch {
+    when: OperatorVerifyChecksumFails(operator, project, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: not quint_cache.checksum_valid or not jre_cache.checksum_valid or not apalache_cache.checksum_valid
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: checksum_mismatch,
+        exit_code: tool_error
+    )
+}
+
+rule VerifyFailsOnArchiveError {
+    when: OperatorVerifyArchiveFails(operator, project, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: jre_cache.outside_project and apalache_cache.outside_project
+    requires: not jre_cache.archive_safe or not apalache_cache.archive_safe
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: archive_error,
+        exit_code: tool_error
+    )
+}
+
+rule VerifyStopsServerOnInterruption {
+    when: OperatorInterruptsVerify(operator, project)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: interrupted,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Cancellation handling (`SIGINT`, `SIGTERM`, and `SIGHUP`) spans the
+        -- entire `smolquint verify` command. Signal-triggered cancellation is
+        -- deferred during process registration and process-group teardown so
+        -- `SIGTERM`-to-`SIGKILL` escalation always finishes for both Quint and
+        -- Apalache process groups before unwinding temporary directories,
+        -- reporting cancellation to stderr, and exiting with exit code 3.
+}
+
+rule VerifyPassesWhenAllInstancesHold {
+    when: OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: for inst in project.verify_instances: classify_instance_outcome(inst.expected_raw_status) = held
+    ensures: inv = VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: held,
+        exit_code: ok
+    )
+    ensures:
+        for inst in project.verify_instances:
+            VerifyCheckResult.created(
+                invocation: inv,
+                check_id: instance_check_id(inst.name),
+                kind: instance,
+                instance: inst,
+                outcome: held,
+                raw_status: inst.expected_raw_status,
+                port: allocate_free_port(inst),
+                server_stopped: true
+            )
+
+    @guidance
+        -- For each configured instance, computes one shared monotonic deadline
+        -- (`timeout_seconds`), allocates a fresh loopback port, starts the
+        -- pinned `apalache-mc server --port=<port>` directly (JRE first on
+        -- `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`, and the project's
+        -- managed `QUINT_HOME` in the per-user cache with
+        -- `apalache-dist-<version>` linked via `link_into_quint_home`), waits
+        -- until that server process group owns the TCP listener (probing Linux
+        -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
+        -- instance budget, surfacing probe launch failures directly as tool
+        -- errors), retries bounded fresh ports on bind conflict while the
+        -- shared deadline has time remaining, runs
+        -- `quint verify --server-endpoint=127.0.0.1:<port>` while supervising
+        -- the owned Apalache server (if the server exits or loses ownership of
+        -- the port during Quint's run, stops Quint immediately and classifies
+        -- the attempt as `tool_error`), stops both Quint and Apalache process
+        -- groups under separately bounded teardown, and exits 0 when every
+        -- instance reports `stage == "verifying"` and `status == "ok"`.
+}
+
+rule VerifyReportsViolationWithDistinctExitCode {
+    when: OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: for inst in project.verify_instances: classify_instance_outcome(inst.expected_raw_status) != tool_error
+    requires: exists inst in project.verify_instances with classify_instance_outcome(inst.expected_raw_status) = violated
+    ensures: inv = VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: violated,
+        exit_code: violated
+    )
+    ensures:
+        for inst in project.verify_instances:
+            VerifyCheckResult.created(
+                invocation: inv,
+                check_id: instance_check_id(inst.name),
+                kind: instance,
+                instance: inst,
+                outcome: classify_instance_outcome(inst.expected_raw_status),
+                raw_status: inst.expected_raw_status,
+                port: allocate_free_port(inst),
+                server_stopped: true
+            )
+
+    @guidance
+        -- Runs every configured instance without aborting early, requires a
+        -- non-empty `trace` for counterexample violations, reports each
+        -- holding and violated instance (distinguishing counterexamples from
+        -- deadlocks in `raw_status` and diagnostics), stops each Apalache
+        -- server process group, and exits 1 (distinct from exit 3 for tool
+        -- errors).
+}
+
+rule VerifyReportsToolErrorWithDistinctExitCode {
+    when: OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: exists inst in project.verify_instances with classify_instance_outcome(inst.expected_raw_status) = tool_error
+    ensures: inv = VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: tool_error,
+        exit_code: tool_error
+    )
+    ensures:
+        for inst in project.verify_instances:
+            VerifyCheckResult.created(
+                invocation: inv,
+                check_id: instance_check_id(inst.name),
+                kind: instance,
+                instance: inst,
+                outcome: classify_instance_outcome(inst.expected_raw_status),
+                raw_status: inst.expected_raw_status,
+                port: allocate_free_port(inst),
+                server_stopped: true
+            )
+
+    @guidance
+        -- Runs every configured instance without aborting early, reports each
+        -- instance's held, violated, or tool-error result distinctly (covering
+        -- per-instance port-allocation or temp-workspace setup errors, spec
+        -- load/parse/typecheck errors, Apalache backend or server startup
+        -- failures, counterexample reports lacking a non-empty trace,
+        -- unexpected `--out` statuses such as `observed`, missing/malformed
+        -- `--out`, shared-deadline timeouts, signal exits, launch errors, and
+        -- exhausted port retries), stops every Apalache server process group,
+        -- and exits 3 so tool errors are never masked as clean violations.
+}
+
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
@@ -1068,6 +1523,13 @@ invariant QuintOutcomeMatchesExitCode {
         or (q.outcome != completed_ok and q.exit_code = failed)
 }
 
+invariant VerifyOutcomeMatchesExitCode {
+    for v in VerifyInvocations:
+        (v.outcome = held and v.exit_code = ok)
+        or (v.outcome = violated and v.exit_code = violated)
+        or (v.outcome != held and v.outcome != violated and v.exit_code = tool_error)
+}
+
 invariant UsableCacheRequiresValidChecksum {
     for c in CachedQuints:
         c.usable implies (c.outside_project and c.present and c.checksum_valid)
@@ -1078,9 +1540,24 @@ invariant UsableEvaluatorRequiresValidChecksumAndArchive {
         e.usable implies (e.outside_project and e.present and e.checksum_valid and e.archive_valid)
 }
 
+invariant UsableArchiveRequiresValidChecksumSafeTreeAndManifest {
+    for a in CachedArchives:
+        a.usable implies (a.outside_project and a.present and a.checksum_valid and a.archive_safe and a.manifest_valid)
+}
+
 invariant InstalledQuintHomeRequiresOutsideProject {
     for qh in ProjectQuintHomes:
         qh.evaluator_installed implies qh.outside_project
+}
+
+invariant VerifyResultsAlwaysStopServer {
+    for r in VerifyCheckResults:
+        r.server_stopped
+}
+
+invariant VerifyInstancesExplicitlyConfigured {
+    for inst in VerifyInstances:
+        inst.max_steps >= 0 and inst.invariants.count > 0
 }
 
 invariant SupportedInstallRoutes {
@@ -1138,6 +1615,8 @@ surface CliCommands {
         DownloadPinnedQuint(cache, downloaded_sha256)
         EvictCorruptCachedEvaluator(eval_cache)
         DownloadPinnedEvaluator(eval_cache, downloaded_sha256, archive_safe)
+        EvictCorruptCachedArchive(archive)
+        DownloadPinnedArchive(archive, downloaded_sha256, safe_members)
         InstallEvaluatorIntoQuintHome(eval_cache, quint_home)
         OperatorCheckDownloadFails(operator, project, cache)
         OperatorCheckChecksumFails(operator, project, cache)
@@ -1146,6 +1625,12 @@ surface CliCommands {
         OperatorQuintChecksumFails(operator, project, cache)
         OperatorQuintArchiveFails(operator, project, eval_cache)
         OperatorQuintLaunchFails(operator, project, cache, eval_cache, quint_home)
+        OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+        OperatorRunsVerifyUnsupportedPlatform(operator, project)
+        OperatorVerifyDownloadFails(operator, project, quint_cache, jre_cache, apalache_cache)
+        OperatorVerifyChecksumFails(operator, project, quint_cache, jre_cache, apalache_cache)
+        OperatorVerifyArchiveFails(operator, project, jre_cache, apalache_cache)
+        OperatorInterruptsVerify(operator, project)
         OperatorRunsDoctor(operator, host, platform, cache, output_format)
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
@@ -1155,10 +1640,10 @@ surface CliCommands {
         -- Invoking `smolquint` as a standalone tool (`uvx` or `pipx`,
         -- including in a non-Python project with no `pyproject.toml`) or as
         -- a Python project dev dependency exposes the same commands
-        -- (`--version`, `version`, `init`, `check`), produces the same
-        -- config/spec files and exit codes, never creates a Python manifest
-        -- or virtual environment in a non-Python project, and shares the
-        -- per-user tool cache outside the project.
+        -- (`--version`, `version`, `init`, `check`, `quint`, `verify`,
+        -- `doctor`), produces the same config/spec files and exit codes, never
+        -- creates a Python manifest or virtual environment in a non-Python
+        -- project, and shares the per-user tool cache outside the project.
 
     @guarantee VersionLineFormat
         -- Both `smolquint --version` and `smolquint version` print
@@ -1174,25 +1659,33 @@ surface CliCommands {
         -- path, creates files exclusively without truncating concurrent files,
         -- rolls back only its own files on partial failure, never overwrites
         -- an existing `smolquint.toml` or starter spec, and creates a starter
-        -- spec that passes `quint typecheck` and a starter spec test.
+        -- spec and config (`specs`, `[[tests]]`, and `[[verify.instances]]`)
+        -- that pass `quint typecheck`, the starter spec test, and
+        -- `smolquint verify`.
 
     @guarantee PinnedCacheIsolation
-        -- `smolquint check` and `smolquint quint` refuse cache directories
-        -- resolving inside the project root, use only the single
-        -- release-shipped Quint and Rust evaluator pin set (macOS arm64 and
-        -- Linux x86_64), verify downloads by SHA-256 and safe archive
-        -- extraction before use without leaving a usable file on mismatch or
-        -- invalid archive, recover corrupt or non-regular cached entries by
-        -- removing and re-downloading, reuse valid cached (or concurrently
-        -- published) entries, and store downloads and project `QUINT_HOME`
+        -- `smolquint check`, `smolquint quint`, and `smolquint verify` refuse
+        -- cache directories resolving inside the project root, use only the
+        -- single release-shipped pin set (Quint, Rust evaluator, Temurin 21
+        -- JRE, and Apalache for macOS arm64 and Linux x86_64), verify
+        -- downloads by SHA-256 and safe archive extraction (through the single
+        -- locked `ToolCache.ensure_archive` path) before use without leaving a
+        -- usable file on mismatch or invalid archive, recover corrupt or
+        -- non-regular cached entries by removing and re-downloading, reuse
+        -- valid cached (or concurrently published) entries, wrap cache
+        -- filesystem errors (staging, locks, `QUINT_HOME` linking, path
+        -- resolution) in `CacheError` so `verify` exits 3 and `check`/`quint`
+        -- report them cleanly, and store downloads and managed `QUINT_HOME`
         -- only in the per-user cache.
 
     @guarantee EvaluatorPreinstalledInQuintHome
         -- Before every managed or passthrough Quint invocation, the pinned
         -- Rust evaluator is installed into the project's isolated `QUINT_HOME`
-        -- and Quint runs with a cleared child environment (`PATH`, `HOME`,
-        -- `TMPDIR`, `QUINT_HOME`), so no user-level Quint state leaks in and
-        -- Quint never downloads the evaluator at run time.
+        -- (and Apalache is linked into the same managed `QUINT_HOME` via
+        -- `link_into_quint_home` for `verify`), and Quint runs with a cleared
+        -- child environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`), so no
+        -- user-level Quint state leaks in and Quint never downloads the
+        -- evaluator or Apalache at run time.
 
     @guarantee QuintPassthroughUnchanged
         -- `smolquint quint ...` passes its arguments, stdin/stdout/stderr
@@ -1209,6 +1702,37 @@ surface CliCommands {
         -- every failing test and reporting every target error without stopping
         -- early.
 
+    @guarantee VerifyExplicitConfig
+        -- `smolquint verify` reads verification instances exclusively from
+        -- explicit `[[verify.instances]]` entries in `smolquint.toml` (each
+        -- naming its `name`, `spec`, `main`, `init`, `step`, `max_steps`, and
+        -- `invariants` as valid Quint identifiers or qualified names, rejecting
+        -- literals and expressions) without relying on naming conventions.
+
+    @guarantee VerifyPerRunPortAndTeardown
+        -- Each verify instance uses one shared monotonic deadline, opens child
+        -- capture files inside its guarded startup block, starts the pinned
+        -- `apalache-mc server --port=<port>` directly in its own process
+        -- group, verifies that process owns the TCP listener (using Linux
+        -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
+        -- budget, reporting probe launch errors directly), supervises the
+        -- owned server while `quint verify` runs (stopping Quint and
+        -- classifying as `tool_error` if the server exits or loses port
+        -- ownership), retries bounded fresh ports on bind conflict while
+        -- deadline remains, turns setup failures into per-instance tool
+        -- errors, and stops both Quint and Apalache process groups under
+        -- separately bounded teardown with whole-command deferred
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` cancellation so registration and
+        -- `SIGKILL` escalation cannot be interrupted.
+
+    @guarantee VerifyDistinctViolationAndToolError
+        -- `smolquint verify` classifies results from Quint's exit code paired
+        -- with `--out` JSON (requiring a non-empty trace for counterexamples),
+        -- reports every check through a uniform check-kind result model, and
+        -- exits 0 when all checks hold, 1 when violations occur with no tool
+        -- errors, and 3 on any tool, config, install, setup, or interruption
+        -- error (reserving 2 for CLI usage errors).
+
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,
         -- and never blocks on a FIFO at a cache path), works outside a
@@ -1216,9 +1740,9 @@ surface CliCommands {
         -- output, always prints a report (best-effort cache resolution on
         -- unsupported hosts; tool state `error` with reason and exit 1 on
         -- supported hosts with cache errors), and reports platform,
-        -- virtualization availability, each pinned tool's installation and
-        -- pin-match status, and whether `check`, `verify`, and `studio` can
-        -- run here.
+        -- virtualization availability, each pinned tool's (Quint, Rust
+        -- evaluator, JRE, Apalache) installation and pin-match status, and
+        -- whether `check`, `verify`, and `studio` can run here.
 
     @guarantee StudioCapabilityPolicy
         -- The reusable Studio capability check allows Studio only on macOS
@@ -1303,6 +1827,46 @@ surface QuintOutput {
         invocation.exit_code
 }
 
+surface VerifyOutput {
+    facing operator: Operator
+    context invocation: VerifyInvocation where operator = operator
+
+    exposes:
+        invocation.project
+        invocation.outcome
+        invocation.exit_code
+}
+
+surface VerifyCheckOutput {
+    facing operator: Operator
+    context result: VerifyCheckResult where invocation.operator = operator
+
+    exposes:
+        result.invocation
+        result.check_id
+        result.kind
+        result.instance
+        result.outcome
+        result.raw_status
+        result.port
+        result.server_stopped
+}
+
+surface VerifyInstanceView {
+    facing operator: Operator
+    context instance: VerifyInstance
+
+    exposes:
+        instance.project
+        instance.name
+        instance.spec
+        instance.main_module
+        instance.init_action
+        instance.step_action
+        instance.max_steps
+        instance.invariants
+}
+
 surface CacheStatus {
     facing operator: Operator
     context cache: CachedQuint
@@ -1328,6 +1892,22 @@ surface EvaluatorCacheStatus {
         eval_cache.checksum_valid
         eval_cache.archive_valid
         eval_cache.download_count
+}
+
+surface ArchiveCacheStatus {
+    facing operator: Operator
+    context archive: CachedArchive
+
+    exposes:
+        archive.tool
+        archive.pin
+        archive.outside_project
+        archive.present
+        archive.usable
+        archive.checksum_valid
+        archive.archive_safe
+        archive.manifest_valid
+        archive.download_count
 }
 
 surface ProjectQuintHomeStatus {

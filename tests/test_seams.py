@@ -4,6 +4,7 @@
 import io
 import os
 import signal
+import socket
 import sys
 import time
 import urllib.error
@@ -16,8 +17,20 @@ import pytest
 
 from smolquint.download import HttpsOnlyRedirectHandler, UrllibDownloader
 from smolquint.errors import DownloadError, ToolExecutionError
-from smolquint.fakes import FakeDownloader, FakeProcessRunner
-from smolquint.process import ProcessRequest, ProcessResult, StdioMode, SubprocessRunner
+from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner
+from smolquint.process import (
+    CancellationError,
+    LoopbackPortAllocator,
+    ProcessRequest,
+    ProcessResult,
+    StdioMode,
+    SubprocessRunner,
+    _linux_pgid_owns_tcp_port,
+    _lsof_pgid_owns_tcp_port,
+    _pgid_owns_tcp_port,
+    cancellation_scope,
+    defer_cancellation,
+)
 
 EXPECTED_NONZERO_RC = 7
 REDIRECT_CODE = 302
@@ -673,6 +686,7 @@ def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) ->
     default_runner = FakeProcessRunner()
     res = default_runner.run(ProcessRequest(argv=("quint", "--version")))
     assert res == ProcessResult(returncode=0, stdout="", stderr="")
+    assert len(default_runner.calls) == 1
     assert default_runner.calls[0].stdio is StdioMode.CAPTURE
 
     res_inherit = default_runner.run(
@@ -680,3 +694,477 @@ def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) ->
     )
     assert res_inherit == ProcessResult(returncode=0, stdout="", stderr="")
     assert default_runner.calls[1].stdio is StdioMode.INHERIT
+
+
+def test_loopback_port_allocator_returns_bindable_ports() -> None:
+    """LoopbackPortAllocator yields ephemeral ports on 127.0.0.1 that are free to bind."""
+    allocator = LoopbackPortAllocator()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        occupied_port = occupied.getsockname()[1]
+
+        port = allocator.allocate()
+        max_tcp_port = 65_535
+        assert 1 <= port <= max_tcp_port
+        assert port != occupied_port
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", port))
+
+
+def test_fake_port_allocator_returns_scripted_and_sequential_ports() -> None:
+    """FakePortAllocator returns scripted ports first and then increments sequentially."""
+    expected_scripted = (45_001, 45_002)
+    expected_next = 49_000
+    allocator = FakePortAllocator(expected_scripted, start=expected_next)
+
+    assert allocator.allocate() == expected_scripted[0]
+    assert allocator.allocate() == expected_scripted[1]
+    assert allocator.allocate() == expected_next
+    assert allocator.allocate() == expected_next + 1
+    assert allocator.allocated == [
+        expected_scripted[0],
+        expected_scripted[1],
+        expected_next,
+        expected_next + 1,
+    ]
+
+
+def test_subprocess_runner_start_verifies_tcp_port_ownership_and_terminates() -> None:
+    """`SubprocessRunner.start` proves listener ownership by pgid and tears down the group."""
+    allocator = LoopbackPortAllocator()
+    port = allocator.allocate()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competing:
+        competing.bind(("127.0.0.1", 0))
+        competing.listen(1)
+        competing_port = competing.getsockname()[1]
+
+        listener_code = (
+            "import socket, time; "
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); "
+            f"s.bind(('127.0.0.1', {port})); "
+            "s.listen(5); "
+            "time.sleep(60)"
+        )
+        runner = SubprocessRunner(terminate_grace_seconds=0.3)
+        handle = runner.start(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", listener_code),
+                env={"PATH": "/usr/bin:/bin"},
+            )
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            owned = False
+            while time.monotonic() < deadline:
+                if handle.owns_tcp_port(port):
+                    owned = True
+                    break
+                time.sleep(0.02)
+            assert owned is True
+            assert handle.owns_tcp_port(competing_port) is False
+            pid = handle.pid
+        finally:
+            result = handle.terminate()
+
+        assert result.returncode != 0
+        assert handle.poll() == result.returncode
+        assert handle.owns_tcp_port(port) is False
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_linux_proc_port_ownership_probe_works_on_any_host(tmp_path: Path) -> None:
+    """Linux `/proc` ownership probe is testable on any host via injected `proc_root`."""
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "net").mkdir(parents=True)
+    port = 43_210
+    port_hex = f"{port:04X}"
+    other_hex = f"{port + 1:04X}"
+    # Include header, short line, non-LISTEN (01), wrong port, zero inode, and valid inode.
+    (fake_proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr "
+        "tm->when retrnsmt uid timeout inode\n"
+        "short line\n"
+        f"   0: 0100007F:{port_hex} 00000000:0000 01 0:0 0:0 0 1000 0 11111 1\n"
+        f"   1: 0100007F:{other_hex} 00000000:0000 0A 0:0 0:0 0 1000 0 22222 1\n"
+        f"   2: 0100007F:{port_hex} 00000000:0000 0A 0:0 0:0 0 1000 0 0 1\n"
+        f"   3: 0100007F:{port_hex} 00000000:0000 0A 0:0 0:0 0 1000 0 54321 1\n",
+        encoding="utf-8",
+    )
+    # Intentionally omit `net/tcp6` to exercise `OSError` continuation on missing proc table.
+
+    (fake_proc / "self").mkdir()  # Non-digit entry skipped.
+    # PID 101: wrong process group.
+    (fake_proc / "101" / "fd").mkdir(parents=True)
+    (fake_proc / "101" / "fd" / "3").symlink_to("socket:[54321]")
+    # PID 102: matching pgid, but missing `fd/` directory -> OSError handled cleanly.
+    (fake_proc / "102").mkdir()
+    # PID 103: matching pgid, regular file in `fd/` (readlink OSError) + non-matching socket.
+    (fake_proc / "103" / "fd").mkdir(parents=True)
+    (fake_proc / "103" / "fd" / "3").write_text("not-a-symlink", encoding="utf-8")
+    (fake_proc / "103" / "fd" / "4").symlink_to("socket:[99999]")
+    # PID 104: matching pgid and holds the listening socket inode!
+    (fake_proc / "104" / "fd").mkdir(parents=True)
+    (fake_proc / "104" / "fd" / "5").symlink_to("socket:[54321]")
+
+    pgids = {101: 999, 102: 42, 103: 42, 104: 42}
+
+    assert _pgid_owns_tcp_port(42, port, proc_root=fake_proc, getpgid_fn=pgids.__getitem__) is True
+    assert (
+        _pgid_owns_tcp_port(777, port, proc_root=fake_proc, getpgid_fn=pgids.__getitem__) is False
+    )
+    # Port with no listening inodes returns False before walking proc_root.
+    assert (
+        _linux_pgid_owns_tcp_port(42, port + 99, proc_root=fake_proc, getpgid_fn=pgids.__getitem__)
+        is False
+    )
+    # Unreadable/missing `proc_root` returns False gracefully when `net/tcp` has an inode.
+    assert (
+        _linux_pgid_owns_tcp_port(
+            42,
+            port,
+            proc_root=tmp_path / "missing-proc",
+            proc_net_files=(fake_proc / "net" / "tcp",),
+            getpgid_fn=pgids.__getitem__,
+        )
+        is False
+    )
+
+
+def test_lsof_port_ownership_fallback_uses_abs_path_capped_timeout_and_reports_errors() -> None:
+    """MacOS `lsof` fallback uses `/usr/sbin/lsof`, caps timeout, and raises on launch failure."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess error types.
+
+    recorded_calls: list[tuple[object, object]] = []
+
+    def fake_lsof_match(
+        argv: object,
+        **_kwargs: object,
+    ) -> _subprocess.CompletedProcess[str]:
+        recorded_calls.append((argv, _kwargs.get("timeout")))
+        return _subprocess.CompletedProcess(
+            args=["/usr/sbin/lsof"],
+            returncode=0,
+            stdout="n127.0.0.1:8822\npnotanumber\np500\np600\n",
+            stderr="",
+        )
+
+    def fake_getpgid(pid: int) -> int:
+        if pid == 500:  # noqa: PLR2004  Synthetic vanished PID in lsof output.
+            raise ProcessLookupError
+        return 42
+
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=0.35,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is True
+    )
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            999,
+            8822,
+            timeout_seconds=50.0,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is False
+    )
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=None,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is True
+    )
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=0.0,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is False
+    )
+
+    expected_three_calls = 3
+    assert len(recorded_calls) == expected_three_calls
+    assert recorded_calls[0][0] == [
+        "/usr/sbin/lsof",
+        "-nP",
+        "-iTCP:8822",
+        "-sTCP:LISTEN",
+        "-Fp",
+    ]
+    assert recorded_calls[0][1] == pytest.approx(0.35)
+    assert recorded_calls[1][1] == pytest.approx(2.0)
+    assert recorded_calls[2][1] == pytest.approx(2.0)
+
+    def fake_lsof_timeout(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+        raise _subprocess.TimeoutExpired(cmd=["/usr/sbin/lsof"], timeout=0.35)
+
+    assert (
+        _lsof_pgid_owns_tcp_port(42, 8822, timeout_seconds=0.35, run_fn=fake_lsof_timeout) is False
+    )
+
+    def fake_lsof_fail(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+        msg = "No such file or directory"
+        raise FileNotFoundError(msg)
+
+    with pytest.raises(ToolExecutionError, match="/usr/sbin/lsof"):
+        _lsof_pgid_owns_tcp_port(42, 8822, timeout_seconds=1.0, run_fn=fake_lsof_fail)
+
+    def fake_lsof_subproc_err(
+        *_args: object,
+        **_kwargs: object,
+    ) -> _subprocess.CompletedProcess[str]:
+        raise _subprocess.CalledProcessError(returncode=2, cmd=["/usr/sbin/lsof"])
+
+    with pytest.raises(ToolExecutionError, match="/usr/sbin/lsof"):
+        _lsof_pgid_owns_tcp_port(42, 8822, timeout_seconds=1.0, run_fn=fake_lsof_subproc_err)
+
+
+def test_sigterm_during_teardown_grace_period_still_escalates_to_sigkill(tmp_path: Path) -> None:
+    """SIGTERM delivered during the teardown grace period is deferred until SIGKILL completes."""
+    pid_file = tmp_path / "stubborn.pid"
+    parent_pid = os.getpid()
+    # Child installs a SIGTERM handler that immediately SIGTERMs the parent during the grace
+    # period and refuses to exit, forcing SubprocessRunner to complete SIGKILL escalation.
+    stubborn_code = (
+        "import os, pathlib, signal, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        f"signal.signal(signal.SIGTERM, lambda _s, _f: os.kill({parent_pid}, signal.SIGTERM)); "
+        "time.sleep(60)"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.35, drain_timeout_seconds=1.0)
+
+    with pytest.raises(CancellationError, match="SIGTERM"), cancellation_scope():
+        runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", stubborn_code),
+                env={"PATH": "/usr/bin:/bin"},
+                timeout_seconds=0.4,
+            )
+        )
+
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_sigterm_during_managed_process_terminate_grace_period_still_sigkills(
+    tmp_path: Path,
+) -> None:
+    """SIGTERM during ManagedProcess.terminate() grace period cannot skip SIGKILL."""
+    pid_file = tmp_path / "server.pid"
+    parent_pid = os.getpid()
+    stubborn_code = (
+        "import os, pathlib, signal, time; "
+        f"signal.signal(signal.SIGTERM, lambda _s, _f: os.kill({parent_pid}, signal.SIGTERM)); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.35, drain_timeout_seconds=1.0)
+    with cancellation_scope():
+        handle = runner.start(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", stubborn_code),
+                env={"PATH": "/usr/bin:/bin"},
+            )
+        )
+        deadline = time.monotonic() + 5.0
+        while not pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pid_file.is_file()
+
+        with pytest.raises(CancellationError, match="SIGTERM"):
+            handle.terminate()
+
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_sighup_is_deferred_during_defer_cancellation_and_raises_cancellation_error() -> None:
+    """SIGHUP is handled by `cancellation_scope` and deferred during `defer_cancellation`."""
+    reached_after_sighup = False
+
+    def _trigger() -> None:
+        nonlocal reached_after_sighup
+        with defer_cancellation():
+            os.kill(os.getpid(), signal.SIGHUP)
+            reached_after_sighup = True
+
+    with cancellation_scope(), pytest.raises(CancellationError, match="SIGHUP"):
+        _trigger()
+    assert reached_after_sighup is True
+
+
+def test_sigterm_deferred_during_defer_cancellation_block_raises_on_exit() -> None:
+    """Nested `defer_cancellation` blocks delay raising CancellationError until outermost exit."""
+    import threading  # noqa: PLC0415  Local import for worker-thread no-op check.
+
+    reached_after_signal = False
+
+    def _trigger() -> None:
+        nonlocal reached_after_signal
+        with defer_cancellation():
+            with defer_cancellation():
+                os.kill(os.getpid(), signal.SIGTERM)
+                os.kill(os.getpid(), signal.SIGINT)
+            reached_after_signal = True
+
+    with cancellation_scope(), pytest.raises(CancellationError, match="SIGTERM"):
+        _trigger()
+    assert reached_after_signal is True
+
+    worker_ok = False
+
+    def _worker() -> None:
+        nonlocal worker_ok
+        with defer_cancellation():
+            worker_ok = True
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert worker_ok is True
+
+
+def test_subprocess_runner_start_rejects_empty_argv_and_missing_executable() -> None:
+    """`SubprocessRunner.start` rejects empty argv and missing executables consistently."""
+    runner = SubprocessRunner()
+
+    with pytest.raises(ToolExecutionError, match="empty"):
+        runner.start(ProcessRequest(argv=()))
+
+    with pytest.raises(ToolExecutionError, match="Failed to start"):
+        runner.start(ProcessRequest(argv=("/nonexistent/smolquint-missing-server",)))
+
+
+def test_subprocess_runner_start_wraps_emfile_on_capture_files_and_closes_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EMFILE when opening stdout/stderr capture files closes open handles & raises ToolError."""
+    import errno  # noqa: PLC0415  Local import for EMFILE errno simulation.
+    import tempfile as _tempfile  # noqa: PLC0415  Local alias for TemporaryFile monkeypatch.
+
+    runner = SubprocessRunner()
+    req = ProcessRequest(argv=(sys.executable, "-I", "-c", "pass"))
+    real_temp_file = _tempfile.TemporaryFile
+
+    # Case 1: first TemporaryFile fails with EMFILE.
+    def fail_first(*_args: object, **_kwargs: object) -> object:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(_tempfile, "TemporaryFile", fail_first)
+    with pytest.raises(ToolExecutionError, match="Too many open files"):
+        runner.start(req)
+
+    # Case 2: first TemporaryFile succeeds, second fails with EMFILE -> first MUST be closed.
+    opened_files: list[object] = []
+
+    def fail_second(*, mode: str = "w+b") -> object:
+        if not opened_files:
+            fh = real_temp_file(mode=mode)
+            opened_files.append(fh)
+            return fh
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(_tempfile, "TemporaryFile", fail_second)
+    with pytest.raises(ToolExecutionError, match="Too many open files"):
+        runner.start(req)
+
+    assert len(opened_files) == 1
+    first_fh = opened_files[0]
+    assert getattr(first_fh, "closed", False) is True
+
+
+def test_sigterm_during_process_registration_still_tears_down_child_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM delivered during `Popen` registration defers and cleans up the spawned child."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for Popen monkeypatch.
+
+    spawned_pids: list[int] = []
+    real_popen = _subprocess.Popen
+
+    class _SigtermDuringInitPopen(_subprocess.Popen[str]):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[call-overload]
+            spawned_pids.append(self.pid)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    runner = SubprocessRunner(terminate_grace_seconds=0.3)
+    req = ProcessRequest(
+        argv=(sys.executable, "-I", "-c", "import time; time.sleep(60)"),
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    monkeypatch.setattr(_subprocess, "Popen", _SigtermDuringInitPopen)
+    try:
+        with cancellation_scope(), pytest.raises(CancellationError, match="SIGTERM"):
+            runner.run(req)
+        with cancellation_scope(), pytest.raises(CancellationError, match="SIGTERM"):
+            runner.start(req)
+    finally:
+        monkeypatch.setattr(_subprocess, "Popen", real_popen)
+
+    expected_two_spawns = 2
+    assert len(spawned_pids) == expected_two_spawns
+    for pid in spawned_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_pgid_owns_tcp_port_dispatches_to_lsof_when_proc_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `/proc/net/tcp` does not exist (macOS), `_pgid_owns_tcp_port` uses `/usr/sbin/lsof`."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess monkeypatch.
+
+    import smolquint.process as process_module  # noqa: PLC0415  Local alias for proc constant.
+
+    my_pid = os.getpid()
+    my_pgid = os.getpgid(my_pid)
+    monkeypatch.setattr(process_module, "_PROC_NET_FILES", (tmp_path / "missing-proc-tcp",))
+    monkeypatch.setattr(
+        _subprocess,
+        "run",
+        lambda *_a, **_kw: _subprocess.CompletedProcess(
+            args=["/usr/sbin/lsof"],
+            returncode=0,
+            stdout=f"p{my_pid}\n",
+            stderr="",
+        ),
+    )
+    assert _pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=1.5) is True
+
+
+def test_fake_process_runner_default_start_tracks_port_and_terminates() -> None:
+    """Default `FakeProcessRunner.start` extracts `--port=<N>` and tracks lifecycle."""
+    runner = FakeProcessRunner()
+    handle = runner.start(ProcessRequest(argv=("apalache-mc", "server", "--port=41234")))
+    expected_port = 41_234
+    assert handle.pid > 0
+    assert handle.poll() is None
+    assert handle.owns_tcp_port(expected_port) is True
+    assert handle.owns_tcp_port(expected_port + 1) is False
+    result = handle.terminate()
+    assert result.returncode == -signal.SIGTERM
+    assert handle.poll() == -signal.SIGTERM
+    assert handle.owns_tcp_port(expected_port) is False
+
+    no_port = runner.start(ProcessRequest(argv=("quint", "verify")))
+    assert no_port.owns_tcp_port(expected_port) is False

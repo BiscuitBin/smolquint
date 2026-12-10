@@ -1,7 +1,9 @@
 # Copyright 2026 Steven Cutting
-"""Project configuration (`smolquint.toml`) initialization and validation (decision 0012)."""
+"""Project configuration (`smolquint.toml`) init and validation (decisions 0012, 0019)."""
 
 import contextlib
+import math
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,9 +13,56 @@ from smolquint.errors import ConfigError, ConfigExistsError
 CONFIG_FILENAME = "smolquint.toml"
 SCHEMA_VERSION = 1
 STARTER_SPEC_RELPATH = Path("specs/counter.qnt")
+DEFAULT_VERIFY_TIMEOUT_SECONDS = 300.0
 
-ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs", "tests"})
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs", "tests", "verify"})
 ALLOWED_TEST_KEYS = frozenset({"spec", "main", "match", "name", "max_samples"})
+ALLOWED_VERIFY_KEYS = frozenset({"instances", "timeout_seconds"})
+ALLOWED_VERIFY_INSTANCE_KEYS = frozenset(
+    {"name", "spec", "main", "init", "step", "max_steps", "invariants", "timeout_seconds"}
+)
+
+_INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_QUINT_IDENTIFIER_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_QUINT_RESERVED_WORDS = frozenset(
+    {
+        "true",
+        "false",
+        "module",
+        "import",
+        "export",
+        "from",
+        "as",
+        "const",
+        "var",
+        "val",
+        "def",
+        "pure",
+        "action",
+        "temporal",
+        "run",
+        "type",
+        "assume",
+        "nondet",
+        "if",
+        "else",
+        "match",
+        "all",
+        "any",
+        "and",
+        "or",
+        "iff",
+        "implies",
+        "not",
+        "in",
+        "int",
+        "str",
+        "bool",
+        "Int",
+        "Nat",
+        "Bool",
+    }
+)
 
 STARTER_CONFIG_TEMPLATE = (
     f"schema_version = {SCHEMA_VERSION}\n"
@@ -21,6 +70,15 @@ STARTER_CONFIG_TEMPLATE = (
     "\n"
     "[[tests]]\n"
     f'spec = "{STARTER_SPEC_RELPATH.as_posix()}"\n'
+    "\n"
+    "[[verify.instances]]\n"
+    'name = "counter_non_negative"\n'
+    f'spec = "{STARTER_SPEC_RELPATH.as_posix()}"\n'
+    'main = "counter"\n'
+    'init = "init"\n'
+    'step = "step"\n'
+    "max_steps = 5\n"
+    'invariants = ["non_negative"]\n'
 )
 
 STARTER_SPEC_TEMPLATE = (
@@ -68,6 +126,28 @@ class SpecTestTarget:
 
 
 @dataclass(frozen=True)
+class VerifyInstanceConfig:
+    """One explicitly configured Apalache verification instance from `smolquint.toml`."""
+
+    name: str
+    spec: Path
+    main: str
+    init: str
+    step: str
+    max_steps: int
+    invariants: tuple[str, ...]
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class VerifyConfig:
+    """Validated `[verify]` configuration from `smolquint.toml`."""
+
+    instances: tuple[VerifyInstanceConfig, ...] = ()
+    timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     """Validated project configuration loaded from `smolquint.toml`."""
 
@@ -76,6 +156,7 @@ class ProjectConfig:
     schema_version: int
     specs: tuple[Path, ...]
     tests: tuple[SpecTestTarget, ...] = ()
+    verify: VerifyConfig = VerifyConfig()
 
 
 @dataclass(frozen=True)
@@ -359,6 +440,186 @@ def _validate_tests(
     return tuple(targets)
 
 
+def _validate_timeout(raw: object, *, default: float, location: str) -> float:
+    """Validate an optional positive finite timeout in seconds."""
+    if raw is None:
+        return default
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw <= 0
+    ):
+        msg = f"`timeout_seconds` in {location} must be a positive finite number, got {raw!r}."
+        raise ConfigError(msg)
+    return float(raw)
+
+
+def _is_valid_quint_identifier(value: str) -> bool:
+    """Return True if `value` is a valid simple or `::`-qualified Quint identifier."""
+    segments = value.split("::")
+    return all(
+        _QUINT_IDENTIFIER_PART_RE.fullmatch(seg) is not None
+        and seg != "_"
+        and seg not in _QUINT_RESERVED_WORDS
+        for seg in segments
+    )
+
+
+def _validate_quint_symbol(
+    raw: object,
+    *,
+    field_name: str,
+    location: str,
+) -> str:
+    """Validate a required Quint module, action, or invariant identifier (qualified allowed)."""
+    if not isinstance(raw, str) or not _is_valid_quint_identifier(raw):
+        msg = (
+            f"`{field_name}` in {location} must be a valid Quint identifier "
+            f"(qualified `::` names allowed; literals and expressions are not), got {raw!r}."
+        )
+        raise ConfigError(msg)
+    return raw
+
+
+def _validate_max_steps(raw: object, *, location: str) -> int:
+    """Validate required non-negative integer `max_steps` (rejecting booleans)."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        msg = f"`max_steps` in {location} must be a non-negative integer, got {raw!r}."
+        raise ConfigError(msg)
+    return raw
+
+
+def _validate_invariants(raw: object, *, location: str) -> tuple[str, ...]:
+    """Validate a required non-empty list of distinct Quint invariant identifiers."""
+    if not isinstance(raw, list) or not raw:
+        msg = f"`invariants` in {location} must be a non-empty list of invariant names."
+        raise ConfigError(msg)
+
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        symbol = _validate_quint_symbol(
+            entry,
+            field_name="invariants",
+            location=location,
+        )
+        if symbol in seen:
+            msg = f"Duplicate invariant {symbol!r} in {location}."
+            raise ConfigError(msg)
+        seen.add(symbol)
+        parsed.append(symbol)
+    return tuple(parsed)
+
+
+def _validate_verify_instance(
+    raw: object,
+    *,
+    index: int,
+    default_timeout: float,
+    project_root: Path,
+    config_path: Path,
+) -> VerifyInstanceConfig:
+    """Validate one `[[verify.instances]]` table."""
+    location = f"`verify.instances[{index}]` in {config_path}"
+    if not isinstance(raw, dict):
+        msg = f"{location} must be a TOML table."
+        raise ConfigError(msg)
+
+    unknown = sorted(set(raw) - ALLOWED_VERIFY_INSTANCE_KEYS)
+    if unknown:
+        joined = ", ".join(unknown)
+        msg = f"Unknown key(s) in {location}: {joined}."
+        raise ConfigError(msg)
+
+    raw_name = raw.get("name")
+    if not isinstance(raw_name, str) or not _INSTANCE_NAME_RE.fullmatch(raw_name):
+        msg = f"`name` in {location} must match {_INSTANCE_NAME_RE.pattern!r}, got {raw_name!r}."
+        raise ConfigError(msg)
+
+    spec_rel, _resolved = _validate_spec_entry(
+        raw.get("spec"),
+        project_root=project_root,
+        config_path=config_path,
+    )
+    main = _validate_quint_symbol(raw.get("main"), field_name="main", location=location)
+    init = _validate_quint_symbol(raw.get("init"), field_name="init", location=location)
+    step = _validate_quint_symbol(raw.get("step"), field_name="step", location=location)
+    max_steps = _validate_max_steps(raw.get("max_steps"), location=location)
+    invariants = _validate_invariants(raw.get("invariants"), location=location)
+    timeout = _validate_timeout(
+        raw.get("timeout_seconds"),
+        default=default_timeout,
+        location=location,
+    )
+    return VerifyInstanceConfig(
+        name=raw_name,
+        spec=spec_rel,
+        main=main,
+        init=init,
+        step=step,
+        max_steps=max_steps,
+        invariants=invariants,
+        timeout_seconds=timeout,
+    )
+
+
+def _validate_verify(
+    raw: object,
+    *,
+    project_root: Path,
+    config_path: Path,
+) -> VerifyConfig:
+    """Validate the optional `[verify]` section of `smolquint.toml`."""
+    if raw is None:
+        return VerifyConfig()
+
+    location = f"`verify` in {config_path}"
+    if not isinstance(raw, dict):
+        msg = f"{location} must be a TOML table."
+        raise ConfigError(msg)
+
+    unknown = sorted(set(raw) - ALLOWED_VERIFY_KEYS)
+    if unknown:
+        joined = ", ".join(unknown)
+        msg = f"Unknown key(s) in {location}: {joined}."
+        raise ConfigError(msg)
+
+    default_timeout = _validate_timeout(
+        raw.get("timeout_seconds"),
+        default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        location=location,
+    )
+
+    raw_instances = raw.get("instances")
+    if raw_instances is None:
+        return VerifyConfig(instances=(), timeout_seconds=default_timeout)
+    if not isinstance(raw_instances, list):
+        msg = f"`verify.instances` in {config_path} must be a list of tables."
+        raise ConfigError(msg)
+    if not raw_instances:
+        msg = f"`verify.instances` in {config_path} must not be empty."
+        raise ConfigError(msg)
+
+    parsed: list[VerifyInstanceConfig] = []
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(raw_instances):
+        instance = _validate_verify_instance(
+            entry,
+            index=idx,
+            default_timeout=default_timeout,
+            project_root=project_root,
+            config_path=config_path,
+        )
+        if instance.name in seen_names:
+            msg = f"Duplicate verify instance name {instance.name!r} in {config_path}."
+            raise ConfigError(msg)
+        seen_names.add(instance.name)
+        parsed.append(instance)
+
+    return VerifyConfig(instances=tuple(parsed), timeout_seconds=default_timeout)
+
+
 def load_config(project_dir: Path) -> ProjectConfig:
     """Load and validate `smolquint.toml` from `project_dir`."""
     root = project_dir.resolve()
@@ -391,10 +652,12 @@ def load_config(project_dir: Path) -> ProjectConfig:
     schema_version = _validate_schema_version(data.get("schema_version"), config_path)
     specs = _validate_specs(data.get("specs"), project_root=root, config_path=config_path)
     tests = _validate_tests(data.get("tests"), project_root=root, config_path=config_path)
+    verify = _validate_verify(data.get("verify"), project_root=root, config_path=config_path)
     return ProjectConfig(
         root=root,
         config_path=config_path,
         schema_version=schema_version,
         specs=specs,
         tests=tests,
+        verify=verify,
     )

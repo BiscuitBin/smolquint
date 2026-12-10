@@ -96,7 +96,7 @@ def build_quint_env(
     return env
 
 
-def _describe_signal(signum: int) -> str:
+def describe_signal(signum: int) -> str:
     """Format a POSIX signal number with its symbolic name when known."""
     try:
         return f"{signal.Signals(signum).name} ({signum})"
@@ -268,7 +268,7 @@ def typecheck_spec(
         )
 
     if result.returncode < 0:
-        sig_desc = _describe_signal(-result.returncode)
+        sig_desc = describe_signal(-result.returncode)
         return TypecheckSpecResult(
             spec=spec_relpath,
             passed=False,
@@ -359,7 +359,7 @@ def run_spec_test(
             )
 
         if result.returncode < 0:
-            sig_desc = _describe_signal(-result.returncode)
+            sig_desc = describe_signal(-result.returncode)
             return SpecTestResult(
                 target=target,
                 passed=False,

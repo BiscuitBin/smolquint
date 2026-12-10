@@ -8,9 +8,9 @@
 
 **Status:** ready-for-agent
 
-- [ ] The pinned Java runtime and Apalache install into the user cache with verified checksums
-- [ ] Each instance names its main module, init, step, max steps and the invariants to check
-- [ ] Every run gets its own free port, and its Apalache server is stopped even when the run fails or is interrupted
-- [ ] A violation is reported distinctly from a tool error, with its own exit code
-- [ ] The live recipe verifies a fixture with one holding and one violated instance
-- [ ] A decision record for explicit verify config over naming conventions
+- [x] The pinned Java runtime and Apalache install into the user cache with verified checksums
+- [x] Each instance names its main module, init, step, max steps and the invariants to check
+- [x] Every run gets its own free port, and its Apalache server is stopped even when the run fails or is interrupted
+- [x] A violation is reported distinctly from a tool error, with its own exit code
+- [x] The live recipe verifies a fixture with one holding and one violated instance
+- [x] A decision record for explicit verify config over naming conventions

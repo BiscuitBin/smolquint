@@ -2,15 +2,21 @@
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from smolquint.cache import ToolCache, resolve_cache_dir
 from smolquint.config import find_project_root, load_config
 from smolquint.download import Downloader, UrllibDownloader
-from smolquint.errors import MissingSpecsError
+from smolquint.errors import ArchiveError, ConfigError, MissingSpecsError
 from smolquint.pins import SHIPPED_PINS, PinSet, Platform, detect_platform
-from smolquint.process import ProcessRunner, SubprocessRunner
+from smolquint.process import (
+    LoopbackPortAllocator,
+    PortAllocator,
+    ProcessRunner,
+    SubprocessRunner,
+    cancellation_scope,
+)
 from smolquint.quint import (
     QuintToolchain,
     SpecTestResult,
@@ -19,17 +25,19 @@ from smolquint.quint import (
     run_spec_test,
     typecheck_spec,
 )
+from smolquint.verify import VerifyReport, VerifyToolchain, verify_instance
 
 
 @dataclass(frozen=True)
 class Runtime:
-    """Injected platform, cache, pin set, and process/download seams."""
+    """Injected platform, cache, pin set, port allocator, and process/download seams."""
 
     platform: Platform
     cache_dir: Path
     downloader: Downloader
     process_runner: ProcessRunner
     pins: PinSet = SHIPPED_PINS
+    port_allocator: PortAllocator = field(default_factory=LoopbackPortAllocator)
 
 
 def default_runtime() -> Runtime:
@@ -40,6 +48,7 @@ def default_runtime() -> Runtime:
         downloader=UrllibDownloader(),
         process_runner=SubprocessRunner(),
         pins=SHIPPED_PINS,
+        port_allocator=LoopbackPortAllocator(),
     )
 
 
@@ -142,3 +151,77 @@ def run_quint(cwd: Path, args: Sequence[str], runtime: Runtime) -> int:
         args=args,
         runner=runtime.process_runner,
     )
+
+
+def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
+    """Validate verify config, cache Quint/JRE/Apalache, and verify every configured instance."""
+    with cancellation_scope():
+        config = load_config(project_dir)
+        if not config.verify.instances:
+            msg = (
+                f"No verify instances configured in {config.config_path}: "
+                "add one or more `[[verify.instances]]` tables."
+            )
+            raise ConfigError(msg)
+
+        missing: list[Path] = []
+        seen_missing: set[Path] = set()
+        for inst in config.verify.instances:
+            if not (config.root / inst.spec).is_file() and inst.spec not in seen_missing:
+                seen_missing.add(inst.spec)
+                missing.append(inst.spec)
+        if missing:
+            raise MissingSpecsError(tuple(missing))
+
+        cache = ToolCache(
+            cache_dir=runtime.cache_dir,
+            downloader=runtime.downloader,
+            project_root=config.root,
+        )
+        quint_pin = runtime.pins.quint_for(runtime.platform)
+        jre_pin = runtime.pins.jre_for(runtime.platform)
+        apalache_pin = runtime.pins.apalache
+
+        if not jre_pin.required_executables:
+            msg = f"Pinned JRE artifact {jre_pin.version!r} is missing its required executable."
+            raise ArchiveError(msg)
+        if not apalache_pin.required_executables:
+            msg = (
+                f"Pinned Apalache artifact {apalache_pin.version!r} "
+                "is missing its required executable."
+            )
+            raise ArchiveError(msg)
+
+        quint_binary = cache.ensure_binary(quint_pin)
+        jre_dir = cache.ensure_archive(jre_pin, required_executables=jre_pin.required_executables)
+        apalache_dir = cache.ensure_archive(
+            apalache_pin,
+            required_executables=apalache_pin.required_executables,
+        )
+        quint_home = cache.link_into_quint_home(
+            config.root,
+            entry_name=f"apalache-dist-{apalache_pin.version}",
+            target_dir=apalache_dir,
+        )
+        java_bin_dir = (jre_dir / jre_pin.required_executables[0]).parent
+        apalache_mc = apalache_dir / apalache_pin.required_executables[0]
+
+        toolchain = VerifyToolchain(
+            quint_binary=quint_binary,
+            quint_home=quint_home,
+            java_bin_dir=java_bin_dir,
+            apalache_mc=apalache_mc,
+            apalache_version=runtime.pins.apalache_version,
+        )
+
+        results = tuple(
+            verify_instance(
+                toolchain=toolchain,
+                project_root=config.root,
+                instance=inst,
+                runner=runtime.process_runner,
+                port_allocator=runtime.port_allocator,
+            )
+            for inst in config.verify.instances
+        )
+        return VerifyReport(checks=results)

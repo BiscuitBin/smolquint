@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from smolquint.cache import (
+    ARCHIVE_MANIFEST_NAME,
     CacheInspection,
     CacheState,
     ToolCache,
@@ -932,3 +933,289 @@ def test_open_regular_nofollow_handles_open_error_and_toctou_non_regular(
     monkeypatch.setattr(os, "lstat", lambda _p: reg_stat)
     opened = cache_module._open_regular_nofollow(fifo_path)  # noqa: SLF001  TOCTOU unit test.
     assert opened is None
+
+
+def test_cache_filesystem_errors_wrapped_in_cache_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cache path, staging, eviction, and QUINT_HOME filesystem errors raise CacheError."""
+    import tempfile as _tempfile  # noqa: PLC0415  Local alias for staging failure injection.
+
+    # 1. Unexpandable `~nonexistent` in resolve_cache_dir raises CacheError (SmolquintError).
+    with pytest.raises(CacheError, match="Failed to resolve cache path"):
+        resolve_cache_dir(env={"SMOLQUINT_CACHE_DIR": "~smolquint-no-such-user-999999"})
+
+    # 2. Permission error creating QUINT_HOME link raises CacheError.
+    project = tmp_path / "project"
+    project.mkdir()
+    target_dir = tmp_path / "apalache-dir"
+    target_dir.mkdir()
+    cache = ToolCache(cache_dir=tmp_path / "qh-cache", downloader=FakeDownloader())
+    qh = cache.quint_home_dir(project)
+    qh.mkdir(parents=True)
+    qh.chmod(0o555)
+    try:
+        with pytest.raises(CacheError, match="QUINT_HOME"):
+            cache.link_into_quint_home(
+                project,
+                entry_name="apalache-dist-0.62.4",
+                target_dir=target_dir,
+            )
+    finally:
+        qh.chmod(0o755)
+
+    # 3. Staging failure (mkstemp / mkdtemp) in ensure_binary and ensure_archive raises CacheError.
+    bin_payload = b"#!/bin/sh\necho ok\n"
+    bin_pin = _sample_pin(bin_payload)
+    bin_cache = ToolCache(
+        cache_dir=tmp_path / "bin-stage-cache",
+        downloader=FakeDownloader({bin_pin.url: bin_payload}),
+    )
+
+    def fail_mkstemp(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        msg = "permission denied in staging"
+        raise PermissionError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_tempfile, "mkstemp", fail_mkstemp)
+        with pytest.raises(CacheError, match="staging"):
+            bin_cache.ensure_binary(bin_pin)
+
+    archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho ok\n")
+    arch_pin = _sample_archive_pin(archive_bytes)
+    arch_cache = ToolCache(
+        cache_dir=tmp_path / "arch-stage-cache",
+        downloader=FakeDownloader({arch_pin.url: archive_bytes}),
+    )
+
+    def fail_mkdtemp(*_args: object, **_kwargs: object) -> str:
+        msg = "permission denied creating extract dir"
+        raise PermissionError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_tempfile, "mkdtemp", fail_mkdtemp)
+        with pytest.raises(CacheError, match="staging"):
+            arch_cache.ensure_archive(arch_pin, required_executables=(Path("quint_evaluator"),))
+    # Staged .part file created before mkdtemp failed must be cleaned up.
+    assert list((tmp_path / "arch-stage-cache" / "staging").iterdir()) == []
+
+    # 4. Corrupt-entry removal failure raises CacheError instead of raw PermissionError.
+    corrupt_target = arch_cache.archive_dir(arch_pin)
+    corrupt_target.mkdir(parents=True)
+    (corrupt_target / "bad.txt").write_text("corrupt\n", encoding="utf-8")
+    corrupt_target.chmod(0o555)
+    try:
+        with pytest.raises(CacheError, match="corrupt"):
+            arch_cache.ensure_archive(arch_pin, required_executables=(Path("quint_evaluator"),))
+    finally:
+        corrupt_target.chmod(0o755)
+
+
+def test_cache_lock_and_corrupt_lstat_oserrors_raise_cache_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock open/flock failures and corrupt-entry lstat errors raise CacheError."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Direct internal helper access.
+
+    payload = b"#!/bin/sh\necho ok\n"
+    pin = _sample_pin(payload)
+
+    # 1. `_artifact_lock` open failure (`locks` path is a regular file).
+    bad_lock_root = tmp_path / "bad-lock-cache"
+    bad_lock_root.mkdir()
+    (bad_lock_root / "locks").write_text("not a dir\n", encoding="utf-8")
+    bad_lock_cache = ToolCache(cache_dir=bad_lock_root, downloader=FakeDownloader())
+    with pytest.raises(CacheError, match="Failed to open cache lock"):
+        bad_lock_cache.ensure_binary(pin)
+
+    # 2. `_artifact_lock` flock failure closes fd and raises CacheError.
+    flock_cache = ToolCache(
+        cache_dir=tmp_path / "flock-cache",
+        downloader=FakeDownloader({pin.url: payload}),
+    )
+
+    def fail_flock(_fd: int, _op: int) -> None:
+        msg = "flock unsupported"
+        raise OSError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fcntl, "flock", fail_flock)
+        with pytest.raises(CacheError, match="Failed to acquire cache lock"):
+            flock_cache.ensure_binary(pin)
+
+    # 3. `_remove_corrupt_entry` non-ENOENT lstat error raises CacheError.
+    def fail_lstat(_path: Path) -> os.stat_result:
+        msg = "stat permission denied"
+        raise PermissionError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", fail_lstat)
+        with pytest.raises(CacheError, match="Failed to inspect corrupt cache entry"):
+            cache_module._remove_corrupt_entry(tmp_path / "any")  # noqa: SLF001  Direct check.
+
+
+def test_cache_staging_prepare_and_inspect_oserrors_raise_cache_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Staging chmod, archive inspect, and staged-archive digest OSErrors raise CacheError."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Direct internal helper access.
+
+    payload = b"#!/bin/sh\necho ok\n"
+    pin = _sample_pin(payload)
+    bin_cache = ToolCache(
+        cache_dir=tmp_path / "chmod-cache",
+        downloader=FakeDownloader({pin.url: payload}),
+    )
+
+    def fail_chmod(self: Path, _mode: int) -> None:
+        if self.suffix == ".part":
+            msg = "chmod denied"
+            raise PermissionError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "chmod", fail_chmod)
+        with pytest.raises(CacheError, match="Failed to prepare cached"):
+            bin_cache.ensure_binary(pin)
+
+    archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho ok\n")
+    arch_pin = _sample_archive_pin(archive_bytes)
+    arch_cache = ToolCache(
+        cache_dir=tmp_path / "arch-oserr-cache",
+        downloader=FakeDownloader({arch_pin.url: archive_bytes}),
+    )
+    assert arch_cache.project_quint_home(tmp_path / "proj") == arch_cache.quint_home_dir(
+        tmp_path / "proj"
+    )
+
+    def fail_inspect(*_args: object, **_kwargs: object) -> CacheInspection:
+        msg = "unreadable cache tree"
+        raise PermissionError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cache_module, "_inspect_archive_dir", fail_inspect)
+        with pytest.raises(CacheError, match="Failed to inspect cached"):
+            arch_cache.ensure_archive(arch_pin, required_executables=(Path("quint_evaluator"),))
+
+    def fail_digest(_path: Path, _pin: object) -> None:
+        msg = "i/o error reading staging"
+        raise OSError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cache_module, "_verify_digest", fail_digest)
+        with pytest.raises(CacheError, match="Failed to read staged archive"):
+            arch_cache.ensure_archive(arch_pin, required_executables=(Path("quint_evaluator"),))
+
+
+def test_cache_archive_extraction_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover NUL member, `.` root entry, symlink overwrite, and None stream extraction."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Direct internal helper access.
+
+    # 1. NUL byte in member name raises ArchiveError.
+    with pytest.raises(ArchiveError, match="NUL byte"):
+        cache_module._validate_archive_member_path(  # noqa: SLF001  Direct edge check.
+            "bad\x00name",
+            archive_name="bad.tgz",
+        )
+
+    # 2. Archive containing `.` root member extracts cleanly (skips `.`).
+    dot_buf = io.BytesIO()
+    with tarfile.open(fileobj=dot_buf, mode="w:gz") as tf:
+        dot_info = tarfile.TarInfo(name=".")
+        dot_info.type = tarfile.DIRTYPE
+        tf.addfile(dot_info)
+        exe_bytes = b"#!/bin/sh\necho ok\n"
+        exe_info = tarfile.TarInfo(name="./quint_evaluator")
+        exe_info.type = tarfile.REGTYPE
+        exe_info.size = len(exe_bytes)
+        exe_info.mode = 0o755
+        tf.addfile(exe_info, io.BytesIO(exe_bytes))
+    dot_bytes = dot_buf.getvalue()
+    dot_pin = _sample_archive_pin(dot_bytes)
+    cache = ToolCache(
+        cache_dir=tmp_path / "dot-cache",
+        downloader=FakeDownloader({dot_pin.url: dot_bytes}),
+    )
+    extracted = cache.ensure_archive(dot_pin, required_executables=(Path("quint_evaluator"),))
+    assert (extracted / "quint_evaluator").is_file()
+
+    # 3. Archive overwriting an extracted symlink entry with a regular file raises ArchiveError.
+    sym_buf = io.BytesIO()
+    with tarfile.open(fileobj=sym_buf, mode="w:gz") as tf:
+        sym_info = tarfile.TarInfo(name="alias")
+        sym_info.type = tarfile.SYMTYPE
+        sym_info.linkname = "quint_evaluator"
+        tf.addfile(sym_info)
+        overwrite = tarfile.TarInfo(name="alias")
+        overwrite.type = tarfile.REGTYPE
+        overwrite.size = 4
+        overwrite.mode = 0o644
+        tf.addfile(overwrite, io.BytesIO(b"data"))
+    sym_bytes = sym_buf.getvalue()
+    sym_pin = _sample_archive_pin(sym_bytes)
+    sym_cache = ToolCache(
+        cache_dir=tmp_path / "sym-cache",
+        downloader=FakeDownloader({sym_pin.url: sym_bytes}),
+    )
+    with pytest.raises(ArchiveError, match="overwrites symlink entry"):
+        sym_cache.ensure_archive(sym_pin)
+
+    # 4. `tf.extractfile` returning None raises ArchiveError.
+    with monkeypatch.context() as mp:
+        mp.setattr(tarfile.TarFile, "extractfile", lambda _self, _member: None)
+        with pytest.raises(ArchiveError, match="failed to read regular file"):
+            ToolCache(
+                cache_dir=tmp_path / "none-stream-cache",
+                downloader=FakeDownloader({dot_pin.url: dot_bytes}),
+            ).ensure_archive(dot_pin)
+
+
+def test_cache_archive_manifest_write_and_load_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manifest write OSError raises CacheError; bad manifests report CORRUPT with reasons."""
+    archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho ok\n")
+    pin = _sample_archive_pin(archive_bytes)
+    real_write_text = Path.write_text
+
+    def fail_manifest_write(self: Path, data: str, encoding: str | None = None) -> int:
+        if self.name == ARCHIVE_MANIFEST_NAME:
+            msg = "no space for manifest"
+            raise OSError(msg)
+        return real_write_text(self, data, encoding=encoding)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "write_text", fail_manifest_write)
+        with pytest.raises(CacheError, match="Failed to write archive manifest"):
+            ToolCache(
+                cache_dir=tmp_path / "manifest-write-cache",
+                downloader=FakeDownloader({pin.url: archive_bytes}),
+            ).ensure_archive(pin)
+
+    cache = ToolCache(
+        cache_dir=tmp_path / "manifest-load-cache",
+        downloader=FakeDownloader({pin.url: archive_bytes}),
+    )
+    extracted = cache.ensure_archive(pin, required_executables=(Path("quint_evaluator"),))
+    manifest_file = extracted / ARCHIVE_MANIFEST_NAME
+    incomplete_manifest = (
+        f'{{"archive_sha256": "{pin.sha256}", "directories": "bad", '
+        '"files": {}, "symlinks": {}}'
+    )
+    for bad_content, expected_fragment in (
+        ("{not-json", "malformed archive manifest"),
+        ("[]", "invalid archive manifest"),
+        ('{"archive_sha256": "0000", "directories": [], "files": {}, "symlinks": {}}', "SHA-256"),
+        (incomplete_manifest, "incomplete or malformed"),
+    ):
+        manifest_file.write_text(bad_content, encoding="utf-8")
+        inspected = cache.inspect(pin)
+        assert inspected.state is CacheState.CORRUPT
+        assert inspected.reason is not None
+        assert expected_fragment in inspected.reason

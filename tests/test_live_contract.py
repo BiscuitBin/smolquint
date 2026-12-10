@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 JUSTFILE = REPO_ROOT / "Justfile"
 LIVE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "live.yml"
 LIVE_FIXTURE_DIR = REPO_ROOT / "fixtures" / "basic"
+LIVE_VERIFY_FIXTURE_DIR = REPO_ROOT / "fixtures" / "verify"
 DECISIONS_DIR = REPO_ROOT / "docs" / "decisions"
 
 USES_PIN_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$")
@@ -151,5 +152,33 @@ def test_live_smoke_offline_env_clears_proxies_case_insensitively_and_poisons(
     script_text = script_path.read_text(encoding="utf-8")
     assert "cold-cache-" in script_text
     assert "empty-offline-cache" in script_text
+    assert "fixtures" in script_text
+    assert "verify" in script_text
     assert "quint_evaluator" in script_text
     assert "brokenTest" in script_text
+
+
+def test_live_verify_fixture_has_holding_and_violated_instances() -> None:
+    """The verify fixture loads cleanly with both a holding and a violated instance."""
+    cfg = load_config(LIVE_VERIFY_FIXTURE_DIR)
+    assert cfg.specs
+    for spec in cfg.specs:
+        assert (cfg.root / spec).is_file(), f"missing verify fixture spec: {spec}"
+
+    names = [inst.name for inst in cfg.verify.instances]
+    assert names == ["counter_holds", "counter_violated"]
+    for inst in cfg.verify.instances:
+        assert (cfg.root / inst.spec).is_file(), f"missing instance spec: {inst.spec}"
+        assert inst.invariants
+
+
+def test_ticket_07_decision_records_exist_and_are_indexed() -> None:
+    """Decision records 0019 and 0020 exist and appear in docs/decisions/README.md."""
+    index = (DECISIONS_DIR / "README.md").read_text(encoding="utf-8")
+    expected_records = (
+        "0019-explicit-verify-config.md",
+        "0020-verify-lifecycle-and-exit-codes.md",
+    )
+    for filename in expected_records:
+        assert (DECISIONS_DIR / filename).is_file(), f"missing decision record {filename}"
+        assert filename in index, f"{filename} missing from docs/decisions/README.md"

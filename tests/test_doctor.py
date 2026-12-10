@@ -2,9 +2,11 @@
 """Offline tests for `smolquint doctor`, virtualization probing, and Studio capability checks."""
 
 import hashlib
+import io
 import json
 import os
 import stat
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -31,8 +33,58 @@ from smolquint.process import ProcessRequest, ProcessResult
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
 NON_EXEC_FILE_MODE = 0o644
-EXPECTED_PINNED_TOOL_COUNT = 2
+EXPECTED_PINNED_TOOL_COUNT = 4
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _build_tar_gz(
+    files: dict[str, tuple[bytes, int]],
+    *,
+    symlinks: dict[str, str] | None = None,
+) -> bytes:
+    """Create a `.tar.gz` archive containing regular files and optional relative symlinks."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel, (content, mode) in files.items():
+            info = tarfile.TarInfo(name=rel)
+            info.type = tarfile.REGTYPE
+            info.size = len(content)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(content))
+        for rel, target in (symlinks or {}).items():
+            info = tarfile.TarInfo(name=rel)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            tf.addfile(info)
+    return buf.getvalue()
+
+
+FAKE_LINUX_JRE_TAR = _build_tar_gz(
+    {
+        "jdk-21.0.13.1+2-jre/bin/java": (b"#!/bin/sh\nexit 0\n", 0o755),
+        "jdk-21.0.13.1+2-jre/legal/java.base/LICENSE": (b"GPLv2+CE\n", 0o644),
+    },
+    symlinks={
+        "jdk-21.0.13.1+2-jre/legal/java.compiler/LICENSE": "../java.base/LICENSE",
+    },
+)
+FAKE_LINUX_JRE_SHA256 = hashlib.sha256(FAKE_LINUX_JRE_TAR).hexdigest()
+
+FAKE_DARWIN_JRE_TAR = _build_tar_gz(
+    {
+        "jdk-21.0.13.1+2-jre/Contents/Home/bin/java": (b"#!/bin/sh\nexit 0\n", 0o755),
+        "jdk-21.0.13.1+2-jre/Contents/Home/release": (b'JAVA_VERSION="21.0.13.1"\n', 0o644),
+    }
+)
+FAKE_DARWIN_JRE_SHA256 = hashlib.sha256(FAKE_DARWIN_JRE_TAR).hexdigest()
+
+FAKE_APALACHE_TAR = _build_tar_gz(
+    {
+        "apalache/bin/apalache-mc": (b"#!/bin/sh\nexit 0\n", 0o755),
+        "apalache/lib/apalache.jar": (b"fake-apalache-jar-bytes", 0o644),
+    }
+)
+FAKE_APALACHE_SHA256 = hashlib.sha256(FAKE_APALACHE_TAR).hexdigest()
 
 
 @pytest.fixture(autouse=True)
@@ -82,11 +134,43 @@ def _test_pin_set() -> PinSet:
         kind=ArtifactKind.ARCHIVE,
         required_executables=(Path("quint_evaluator"),),
     )
+    jre_linux = ArtifactPin(
+        name="jre",
+        version="jdk-21.0.13.1+2",
+        platform=Platform.LINUX_X86_64,
+        url="https://example.invalid/jre/jdk-21.0.13.1+2/jre-linux.tar.gz",
+        sha256=FAKE_LINUX_JRE_SHA256,
+        filename="jre-linux.tar.gz",
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=(Path("jdk-21.0.13.1+2-jre/bin/java"),),
+    )
+    jre_darwin = ArtifactPin(
+        name="jre",
+        version="jdk-21.0.13.1+2",
+        platform=Platform.DARWIN_ARM64,
+        url="https://example.invalid/jre/jdk-21.0.13.1+2/jre-darwin.tar.gz",
+        sha256=FAKE_DARWIN_JRE_SHA256,
+        filename="jre-darwin.tar.gz",
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=(Path("jdk-21.0.13.1+2-jre/Contents/Home/bin/java"),),
+    )
+    apalache = ArtifactPin(
+        name="apalache",
+        version="0.62.4",
+        platform=None,
+        url="https://example.invalid/apalache/0.62.4/apalache.tgz",
+        sha256=FAKE_APALACHE_SHA256,
+        filename="apalache.tgz",
+        kind=ArtifactKind.ARCHIVE,
+        required_executables=(Path("apalache/bin/apalache-mc"),),
+    )
     return PinSet.create(
         quint_version="0.35.0",
         quint={Platform.LINUX_X86_64: linux_pin, Platform.DARWIN_ARM64: darwin_pin},
         evaluator_version="v0.8.0",
         evaluator={Platform.LINUX_X86_64: eval_linux, Platform.DARWIN_ARM64: eval_darwin},
+        jre={Platform.LINUX_X86_64: jre_linux, Platform.DARWIN_ARM64: jre_darwin},
+        apalache=apalache,
     )
 
 
@@ -111,6 +195,11 @@ def _install_fake_quint(cache_dir: Path, pins: PinSet, platform: Platform) -> Pa
     pin = pins.quint_for(platform)
     cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader({pin.url: FAKE_QUINT_BYTES}))
     return cache.ensure_binary(pin)
+
+
+def _install_fake_archive(cache_dir: Path, pin: ArtifactPin, archive_bytes: bytes) -> Path:
+    cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader({pin.url: archive_bytes}))
+    return cache.ensure_archive(pin, required_executables=pin.required_executables)
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +586,38 @@ def test_doctor_macos_arm64_with_virtualization_and_installed_valid_tool(
                 "reason": None,
                 "error": None,
             },
+            {
+                "name": "jre",
+                "pinned_version": "jdk-21.0.13.1+2",
+                "pinned_sha256": FAKE_DARWIN_JRE_SHA256,
+                "path": str(
+                    ToolCache(
+                        cache_dir=runtime.cache_dir,
+                        downloader=FakeDownloader(),
+                    ).artifact_path(runtime.pins.jre_for(Platform.DARWIN_ARM64))
+                ),
+                "installed": False,
+                "matches_pin": False,
+                "state": "missing",
+                "reason": None,
+                "error": None,
+            },
+            {
+                "name": "apalache",
+                "pinned_version": "0.62.4",
+                "pinned_sha256": FAKE_APALACHE_SHA256,
+                "path": str(
+                    ToolCache(
+                        cache_dir=runtime.cache_dir,
+                        downloader=FakeDownloader(),
+                    ).artifact_path(runtime.pins.apalache)
+                ),
+                "installed": False,
+                "matches_pin": False,
+                "state": "missing",
+                "reason": None,
+                "error": None,
+            },
         ],
         "features": {
             "check": {
@@ -779,12 +900,181 @@ def test_doctor_routes_inspection_through_tool_cache_inspect(
 
     report = run_doctor(runtime)
 
-    assert observed == ["quint", "rust-evaluator"]
+    assert observed == ["quint", "rust-evaluator", "jre", "apalache"]
     assert report.tools[0].state is ToolState.VALID
     assert report.tools[0].reason is None
     assert report.tools[1].state is ToolState.CORRUPT
     assert report.tools[1].reason == "unexpected file in archive: stray.txt"
+    assert report.tools[2].state is ToolState.VALID
+    assert report.tools[3].state is ToolState.VALID
     assert report.has_errors is False
+
+
+def _doctor_json_tools_by_name() -> dict[str, dict[str, object]]:
+    """Invoke `smolquint doctor --json`, validate schema v1, and index tools by name."""
+    result = _cli_runner().invoke(cli_module.app, ["doctor", "--json"], prog_name="smolquint")
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    _assert_doctor_json_v1_shape(payload)
+    tools = payload["tools"]
+    assert isinstance(tools, list)
+    return {str(entry["name"]): entry for entry in tools}
+
+
+@pytest.mark.parametrize(
+    ("platform", "jre_archive"),
+    [
+        (Platform.LINUX_X86_64, FAKE_LINUX_JRE_TAR),
+        (Platform.DARWIN_ARM64, FAKE_DARWIN_JRE_TAR),
+    ],
+)
+def test_doctor_reports_jre_and_apalache_missing_and_valid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: Platform,
+    jre_archive: bytes,
+) -> None:
+    """`ToolCache.inspect` and `smolquint doctor` report JRE and Apalache missing and valid."""
+    host = HostPlatform.from_platform(platform)
+    runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
+    assert runtime.cache_dir is not None
+    monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
+
+    jre_pin = runtime.pins.jre_for(platform)
+    apalache_pin = runtime.pins.apalache
+    readonly_cache = ToolCache(cache_dir=runtime.cache_dir, downloader=FakeDownloader())
+
+    # 1. Missing: fresh cache reports both JRE and Apalache missing without creating cache_dir.
+    assert readonly_cache.inspect(jre_pin) == CacheInspection(state=CacheState.MISSING)
+    assert readonly_cache.inspect(apalache_pin) == CacheInspection(state=CacheState.MISSING)
+
+    missing_by_name = _doctor_json_tools_by_name()
+    for name in ("jre", "apalache"):
+        assert missing_by_name[name]["state"] == "missing"
+        assert missing_by_name[name]["installed"] is False
+        assert missing_by_name[name]["matches_pin"] is False
+        assert missing_by_name[name]["reason"] is None
+        assert missing_by_name[name]["error"] is None
+    assert not runtime.cache_dir.exists()
+
+    # 2. Valid: install JRE and Apalache via shared ToolCache.ensure_archive -> valid in doctor.
+    jre_dir = _install_fake_archive(runtime.cache_dir, jre_pin, jre_archive)
+    apalache_dir = _install_fake_archive(runtime.cache_dir, apalache_pin, FAKE_APALACHE_TAR)
+    assert readonly_cache.inspect(jre_pin) == CacheInspection(state=CacheState.VALID)
+    assert readonly_cache.inspect(apalache_pin) == CacheInspection(state=CacheState.VALID)
+
+    valid_human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
+    assert valid_human.exit_code == 0, valid_human.output
+    assert valid_human.stderr == ""
+    assert "jre" in valid_human.stdout
+    assert "apalache" in valid_human.stdout
+
+    valid_by_name = _doctor_json_tools_by_name()
+    assert valid_by_name["jre"]["state"] == "valid"
+    assert valid_by_name["jre"]["installed"] is True
+    assert valid_by_name["jre"]["matches_pin"] is True
+    assert valid_by_name["jre"]["path"] == str(jre_dir)
+    assert valid_by_name["apalache"]["state"] == "valid"
+    assert valid_by_name["apalache"]["installed"] is True
+    assert valid_by_name["apalache"]["matches_pin"] is True
+    assert valid_by_name["apalache"]["path"] == str(apalache_dir)
+
+
+@pytest.mark.parametrize(
+    ("platform", "jre_archive"),
+    [
+        (Platform.LINUX_X86_64, FAKE_LINUX_JRE_TAR),
+        (Platform.DARWIN_ARM64, FAKE_DARWIN_JRE_TAR),
+    ],
+)
+def test_doctor_reports_jre_and_apalache_corrupt_without_mutating_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: Platform,
+    jre_archive: bytes,
+) -> None:
+    """`ToolCache.inspect` and `smolquint doctor` flag corrupt JRE and Apalache read-only."""
+    host = HostPlatform.from_platform(platform)
+    runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
+    assert runtime.cache_dir is not None
+    monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
+
+    jre_pin = runtime.pins.jre_for(platform)
+    apalache_pin = runtime.pins.apalache
+    readonly_cache = ToolCache(cache_dir=runtime.cache_dir, downloader=FakeDownloader())
+    jre_dir = _install_fake_archive(runtime.cache_dir, jre_pin, jre_archive)
+    apalache_dir = _install_fake_archive(runtime.cache_dir, apalache_pin, FAKE_APALACHE_TAR)
+
+    java_exe = jre_dir / jre_pin.required_executables[0]
+    java_exe.chmod(NON_EXEC_FILE_MODE)
+    jar_path = apalache_dir / "apalache" / "lib" / "apalache.jar"
+    jar_path.write_bytes(b"corrupted-jar")
+
+    jre_corrupt = readonly_cache.inspect(jre_pin)
+    assert jre_corrupt.state is CacheState.CORRUPT
+    assert jre_corrupt.reason is not None
+    assert "not executable" in jre_corrupt.reason
+
+    ap_corrupt = readonly_cache.inspect(apalache_pin)
+    assert ap_corrupt.state is CacheState.CORRUPT
+    assert ap_corrupt.reason is not None
+    assert "checksum" in ap_corrupt.reason.lower()
+
+    corrupt_human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
+    assert corrupt_human.exit_code == 0, corrupt_human.output
+    assert corrupt_human.stderr == ""
+    assert "corrupt:" in corrupt_human.stdout
+
+    corrupt_by_name = _doctor_json_tools_by_name()
+    assert corrupt_by_name["jre"]["state"] == "corrupt"
+    assert corrupt_by_name["jre"]["installed"] is True
+    assert corrupt_by_name["jre"]["matches_pin"] is False
+    assert isinstance(corrupt_by_name["jre"]["reason"], str)
+    assert "not executable" in corrupt_by_name["jre"]["reason"]
+    assert corrupt_by_name["apalache"]["state"] == "corrupt"
+    assert corrupt_by_name["apalache"]["installed"] is True
+    assert corrupt_by_name["apalache"]["matches_pin"] is False
+    assert isinstance(corrupt_by_name["apalache"]["reason"], str)
+    assert "checksum" in corrupt_by_name["apalache"]["reason"].lower()
+    # Read-only guarantee: doctor never chmods or repairs corrupt archive trees.
+    assert stat.S_IMODE(java_exe.stat().st_mode) == NON_EXEC_FILE_MODE
+    assert jar_path.read_bytes() == b"corrupted-jar"
+
+
+def test_doctor_reports_corrupt_jre_symlink_and_stray_apalache_file(tmp_path: Path) -> None:
+    """`ToolCache.inspect` and `run_doctor` flag tampered JRE symlinks and stray Apalache files."""
+    host = HostPlatform.from_platform(Platform.LINUX_X86_64)
+    runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
+    assert runtime.cache_dir is not None
+
+    jre_pin = runtime.pins.jre_for(Platform.LINUX_X86_64)
+    apalache_pin = runtime.pins.apalache
+    jre_dir = _install_fake_archive(runtime.cache_dir, jre_pin, FAKE_LINUX_JRE_TAR)
+    apalache_dir = _install_fake_archive(runtime.cache_dir, apalache_pin, FAKE_APALACHE_TAR)
+
+    # Retarget the Linux JRE relative symlink to an unexpected target.
+    license_link = jre_dir / "jdk-21.0.13.1+2-jre" / "legal" / "java.compiler" / "LICENSE"
+    license_link.unlink()
+    license_link.symlink_to("../../bin/java")
+
+    # Drop an unexpected stray file into the Apalache archive directory.
+    stray = apalache_dir / "apalache" / "unexpected.txt"
+    stray.write_text("stray\n", encoding="utf-8")
+
+    report = run_doctor(runtime)
+    by_name = {tool.name: tool for tool in report.tools}
+    assert by_name["jre"].state is ToolState.CORRUPT
+    assert by_name["jre"].installed is True
+    assert by_name["jre"].matches_pin is False
+    assert by_name["jre"].reason is not None
+    assert "symlink" in by_name["jre"].reason
+    assert by_name["apalache"].state is ToolState.CORRUPT
+    assert by_name["apalache"].installed is True
+    assert by_name["apalache"].matches_pin is False
+    assert by_name["apalache"].reason is not None
+    assert "unexpected file" in by_name["apalache"].reason
+    assert stray.is_file()
 
 
 def test_doctor_cli_unresolvable_cache_dir_reports_error_and_exits_nonzero_on_supported_host(
@@ -925,12 +1215,12 @@ def test_doctor_reports_every_tool_in_multi_tool_pin_set(tmp_path: Path) -> None
     """`run_doctor` inspects and reports every tool returned by `PinSet.tools_for(platform)`."""
     base_pins = _test_pin_set()
     extra_pin = ArtifactPin(
-        name="apalache",
-        version="0.62.4",
+        name="studio-runtime",
+        version="0.1.0",
         platform=None,
-        url="https://example.invalid/v0.62.4/apalache.tgz",
+        url="https://example.invalid/v0.1.0/studio-runtime",
         sha256=FAKE_QUINT_SHA256,
-        filename="apalache.tgz",
+        filename="studio-runtime",
     )
 
     class _MultiToolPinSet(PinSet):
@@ -942,6 +1232,8 @@ def test_doctor_reports_every_tool_in_multi_tool_pin_set(tmp_path: Path) -> None
         quint=base_pins.quint,
         evaluator_version=base_pins.evaluator_version,
         evaluator=base_pins.evaluator,
+        jre=base_pins.jre,
+        apalache=base_pins.apalache,
     )
     cache_dir = tmp_path / "multi-cache"
     _install_fake_quint(cache_dir, multi_pins, Platform.LINUX_X86_64)
@@ -957,7 +1249,9 @@ def test_doctor_reports_every_tool_in_multi_tool_pin_set(tmp_path: Path) -> None
     assert [(t.name, t.installed, t.matches_pin, t.state) for t in report.tools] == [
         ("quint", True, True, ToolState.VALID),
         ("rust-evaluator", False, False, ToolState.MISSING),
+        ("jre", False, False, ToolState.MISSING),
         ("apalache", False, False, ToolState.MISSING),
+        ("studio-runtime", False, False, ToolState.MISSING),
     ]
 
 
