@@ -27,15 +27,23 @@
 --     timeout, or signal exit) against its spec.
 --   - `smolquint verify`: validates explicit `[[verify.instances]]` config in
 --     `smolquint.toml` (name, spec, main module, init, step, max_steps,
---     invariants, and optional timeout), checks every instance spec exists on
---     disk, installs and verifies the pinned Quint binary, Eclipse Temurin 21
---     JRE archive, and Apalache archive in the per-user cache with safe archive
---     extraction and manifest integrity checks, runs each instance in an
---     isolated temporary directory on its own free loopback port with bounded
---     bind-failure retries, tears down the Quint and Apalache process group on
---     completion, failure, timeout, or interruption (`SIGINT` / `SIGTERM`),
---     interprets Quint exit codes plus `--out` JSON, and distinguishes
---     violations (exit 1) from tool/config/install errors (exit 3).
+--     invariants as Quint identifiers with qualified names allowed and literals
+--     or expressions rejected, and optional timeout), checks every instance
+--     spec exists on disk, installs and verifies the pinned Quint binary,
+--     Eclipse Temurin 21 JRE archive, and Apalache archive in the per-user
+--     cache with safe archive extraction and manifest integrity checks, starts
+--     the pinned Apalache server directly (`apalache-mc server --port=<port>`)
+--     in its own process group, waits until that process owns the TCP listener,
+--     retries fresh ports on bind conflicts under one shared monotonic
+--     per-instance deadline (keeping teardown separately bounded), runs
+--     `quint verify` against that server in an isolated temporary directory,
+--     converts port-allocation or temp-workspace setup errors into per-instance
+--     tool errors while continuing remaining instances, tears down Quint and
+--     Apalache process groups with deferred whole-command `SIGINT`/`SIGTERM`
+--     cancellation so registration and `SIGKILL` escalation cannot be
+--     interrupted, requires a non-empty trace for counterexamples, and
+--     distinguishes violations (exit 1) from tool/config/install errors
+--     (exit 3).
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics, `quint`
@@ -626,8 +634,9 @@ rule VerifyFailsOnInvalidOrEmptyConfig {
         -- Fails with exit code 3 before downloading or running any tool when
         -- `smolquint.toml` is missing/invalid, `[verify]` contains invalid or
         -- unknown fields, an instance lacks `name`, `spec`, `main`, `init`,
-        -- `step`, `max_steps`, or non-empty `invariants`, or no verify
-        -- instances are configured.
+        -- `step`, `max_steps`, or non-empty `invariants`, any Quint symbol is
+        -- a literal/keyword/expression rather than a Quint identifier (or
+        -- `::`-qualified identifier), or no verify instances are configured.
 }
 
 rule VerifyFailsOnMissingSpec {
@@ -729,9 +738,11 @@ rule VerifyStopsServerOnInterruption {
     )
 
     @guidance
-        -- On `SIGINT` or `SIGTERM`, terminates the active Quint and Apalache
-        -- process group via `SIGTERM` escalating to `SIGKILL`, removes
-        -- temporary run directories, reports cancellation to stderr, and exits
+        -- Cancellation handling (`SIGINT` and `SIGTERM`) spans the entire
+        -- `smolquint verify` command. Signal-triggered cancellation is
+        -- deferred during process registration and process-group teardown so
+        -- `SIGTERM`-to-`SIGKILL` escalation always finishes before unwinding
+        -- temporary directories, reporting cancellation to stderr, and exiting
         -- with exit code 3.
 }
 
@@ -765,13 +776,15 @@ rule VerifyPassesWhenAllInstancesHold {
             )
 
     @guidance
-        -- Runs each configured instance with a fresh free loopback port
-        -- (`--server-endpoint=127.0.0.1:<port>`), pinned Apalache version,
-        -- cleared environment (`PATH` starting with pinned JRE `bin/`,
-        -- normalized `HOME`, dedicated temporary `TMPDIR`, read-only
-        -- `QUINT_HOME`), dedicated temporary working directory, and fresh
-        -- `--out` JSON path. Retries bounded fresh ports if Apalache fails to
-        -- bind before writing `--out`, stops the process group after each run,
+        -- For each configured instance, computes one shared monotonic deadline
+        -- (`timeout_seconds`), allocates a fresh loopback port, starts the
+        -- pinned `apalache-mc server --port=<port>` directly (JRE first on
+        -- `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`/read-only `QUINT_HOME`),
+        -- waits until that server process group owns the TCP listener, retries
+        -- bounded fresh ports on bind conflict while the shared deadline has
+        -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
+        -- with the remaining deadline and fresh `--out` JSON path, stops both
+        -- Quint and Apalache process groups under separately bounded teardown,
         -- and exits 0 when every instance reports `stage == "verifying"` and
         -- `status == "ok"`.
 }
@@ -807,7 +820,8 @@ rule VerifyReportsViolationWithDistinctExitCode {
             )
 
     @guidance
-        -- Runs every configured instance without aborting early, reports each
+        -- Runs every configured instance without aborting early, requires a
+        -- non-empty `trace` for counterexample violations, reports each
         -- holding and violated instance (distinguishing counterexamples from
         -- deadlocks in `raw_status` and diagnostics), stops each Apalache
         -- server process group, and exits 1 (distinct from exit 3 for tool
@@ -846,11 +860,13 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
     @guidance
         -- Runs every configured instance without aborting early, reports each
         -- instance's held, violated, or tool-error result distinctly (covering
-        -- spec load/parse/typecheck errors, Apalache backend failures,
+        -- per-instance port-allocation or temp-workspace setup errors, spec
+        -- load/parse/typecheck errors, Apalache backend or server startup
+        -- failures, counterexample reports lacking a non-empty trace,
         -- unexpected `--out` statuses such as `observed`, missing/malformed
-        -- `--out`, timeouts, signal exits, launch errors, and exhausted port
-        -- retries), stops every Apalache server process group, and exits 3 so
-        -- tool errors are never masked as clean violations.
+        -- `--out`, shared-deadline timeouts, signal exits, launch errors, and
+        -- exhausted port retries), stops every Apalache server process group,
+        -- and exits 3 so tool errors are never masked as clean violations.
 }
 
 ------------------------------------------------------------
@@ -963,21 +979,27 @@ surface CliCommands {
         -- `smolquint verify` reads verification instances exclusively from
         -- explicit `[[verify.instances]]` entries in `smolquint.toml` (each
         -- naming its `name`, `spec`, `main`, `init`, `step`, `max_steps`, and
-        -- `invariants`) without relying on Quint symbol naming conventions.
+        -- `invariants` as valid Quint identifiers or qualified names, rejecting
+        -- literals and expressions) without relying on naming conventions.
 
     @guarantee VerifyPerRunPortAndTeardown
-        -- Each verify run allocates its own free loopback port with bounded
-        -- retries on pre-gRPC port-bind failures, runs in an isolated temporary
-        -- directory with pinned JRE and Apalache so the project tree stays
-        -- clean, and stops its Quint and Apalache process group on pass,
-        -- violation, tool error, timeout, `SIGINT`, and `SIGTERM`.
+        -- Each verify instance uses one shared monotonic deadline, starts the
+        -- pinned `apalache-mc server --port=<port>` directly in its own
+        -- process group, verifies that process owns the TCP listener before
+        -- invoking `quint verify` against it, retries bounded fresh ports on
+        -- bind conflict while deadline remains, turns setup failures into
+        -- per-instance tool errors, and stops both Quint and Apalache process
+        -- groups under separately bounded teardown with whole-command deferred
+        -- `SIGINT`/`SIGTERM` cancellation so registration and `SIGKILL`
+        -- escalation cannot be interrupted.
 
     @guarantee VerifyDistinctViolationAndToolError
         -- `smolquint verify` classifies results from Quint's exit code paired
-        -- with `--out` JSON, reports every check through a uniform check-kind
-        -- result model, and exits 0 when all checks hold, 1 when violations
-        -- occur with no tool errors, and 3 on any tool, config, install, or
-        -- interruption error (reserving 2 for CLI usage errors).
+        -- with `--out` JSON (requiring a non-empty trace for counterexamples),
+        -- reports every check through a uniform check-kind result model, and
+        -- exits 0 when all checks hold, 1 when violations occur with no tool
+        -- errors, and 3 on any tool, config, install, setup, or interruption
+        -- error (reserving 2 for CLI usage errors).
 }
 
 surface VersionOutput {

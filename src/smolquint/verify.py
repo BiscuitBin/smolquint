@@ -3,18 +3,23 @@
 
 import contextlib
 import json
-import signal
 import tempfile
-import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from types import FrameType
 
 from smolquint.config import VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
-from smolquint.process import PortAllocator, ProcessRequest, ProcessResult, ProcessRunner
+from smolquint.process import (
+    ManagedProcess,
+    PortAllocator,
+    ProcessRequest,
+    ProcessResult,
+    ProcessRunner,
+    defer_cancellation,
+)
 from smolquint.quint import build_quint_env, describe_signal, normalize_path
 
 VERIFY_EXIT_OK = 0
@@ -22,9 +27,17 @@ VERIFY_EXIT_VIOLATION = 1
 VERIFY_EXIT_TOOL_ERROR = 3
 
 DEFAULT_MAX_PORT_ATTEMPTS = 3
+DEFAULT_APALACHE_ENTRYPOINT = "apalache/bin/apalache-mc"
 APALACHE_BACKEND = "apalache"
 _QUINT_HOME_RO_MODE = 0o555
 _QUINT_HOME_RW_MODE = 0o755
+_SERVER_POLL_INTERVAL_SECONDS = 0.02
+_BIND_CONFLICT_MARKERS = (
+    "address already in use",
+    "bindexception",
+    "failed to bind",
+    "eaddrinuse",
+)
 
 
 class VerifyCheckKind(StrEnum):
@@ -56,34 +69,6 @@ class VerifyOutcome(StrEnum):
     TOOL_ERROR = "tool_error"
 
 
-class VerifyInterruptedError(BaseException):
-    """Internal signal-triggered interruption allowing clean process-group teardown."""
-
-    def __init__(self, signal_name: str) -> None:
-        """Record the interrupting signal name."""
-        self.signal_name = signal_name
-        super().__init__(f"Verification interrupted by {signal_name}.")
-
-
-@contextlib.contextmanager
-def handle_sigterm_as_interrupt() -> Iterator[None]:
-    """Convert SIGTERM on the main thread into VerifyInterruptedError so cleanup unwinds."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def _on_sigterm(_signum: int, _frame: FrameType | None) -> None:
-        sig_name = "SIGTERM"
-        raise VerifyInterruptedError(sig_name)
-
-    previous = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, _on_sigterm)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
 @dataclass(frozen=True)
 class VerifyToolchain:
     """Resolved, verified Quint, Temurin JRE, and Apalache locations for verification runs."""
@@ -92,7 +77,13 @@ class VerifyToolchain:
     java_bin_dir: Path
     apalache_tree: Path
     apalache_version: str
+    apalache_entrypoint: str = DEFAULT_APALACHE_ENTRYPOINT
     max_port_attempts: int = DEFAULT_MAX_PORT_ATTEMPTS
+
+    @property
+    def apalache_mc(self) -> Path:
+        """Return the pinned `apalache-mc` executable path inside `apalache_tree`."""
+        return self.apalache_tree / self.apalache_entrypoint
 
 
 @dataclass(frozen=True)
@@ -193,6 +184,11 @@ def instance_check_id(instance_name: str) -> str:
     return f"{VerifyCheckKind.INSTANCE.value}:{instance_name}"
 
 
+def _has_non_empty_trace(raw_trace: object) -> bool:
+    """Return True iff Quint's `--out` JSON `trace` field is a non-empty list of states."""
+    return isinstance(raw_trace, list) and len(raw_trace) > 0
+
+
 def _format_report_error(data: dict[str, object]) -> str:
     """Build a concise tool-error message from a non-success Quint `--out` JSON payload."""
     parts: list[str] = []
@@ -238,10 +234,16 @@ def _parse_exit_one_report(data: dict[str, object], *, has_trace: bool) -> Parse
     message = data.get("message")
     if stage == "verifying" and status == "violation":
         if message == "found a counterexample":
+            if not has_trace:
+                return ParsedQuintVerify(
+                    status=QuintVerifyStatus.TOOL_ERROR,
+                    detail="quint verify reported a counterexample without a non-empty trace",
+                    has_trace=False,
+                )
             return ParsedQuintVerify(
                 status=QuintVerifyStatus.VIOLATION,
                 detail=message,
-                has_trace=has_trace,
+                has_trace=True,
             )
         if message == "reached a deadlock":
             return ParsedQuintVerify(
@@ -286,7 +288,7 @@ def parse_quint_verify_output(returncode: int, out_path: Path) -> ParsedQuintVer
             detail="quint verify wrote a non-object JSON report",
         )
 
-    has_trace = raw.get("trace") is not None
+    has_trace = _has_non_empty_trace(raw.get("trace"))
     if returncode == 0:
         return _parse_exit_zero_report(raw, has_trace=has_trace)
     if returncode == 1:
@@ -337,64 +339,164 @@ def _build_verify_argv(
     )
 
 
-def _run_verify_attempt(
-    *,
-    toolchain: VerifyToolchain,
-    port: int,
-    instance: VerifyInstanceConfig,
-    spec_abs: str,
-    runner: ProcessRunner,
-) -> tuple[ProcessResult, ParsedQuintVerify | None]:
-    """Run one isolated `quint verify` attempt and parse its `--out` file before cleanup."""
-    with tempfile.TemporaryDirectory(prefix="smolquint-verify-") as scratch:
-        scratch_root = Path(scratch)
-        home_dir = scratch_root / "home"
-        tmp_dir = scratch_root / "tmp"
-        cwd_dir = scratch_root / "cwd"
-        quint_home = scratch_root / "quint_home"
-        home_dir.mkdir()
-        tmp_dir.mkdir()
-        cwd_dir.mkdir()
-        quint_home.mkdir()
-        (quint_home / f"apalache-dist-{toolchain.apalache_version}").symlink_to(
-            toolchain.apalache_tree.resolve()
-        )
-        quint_home.chmod(_QUINT_HOME_RO_MODE)
+class _WorkspaceSetupError(Exception):
+    """Internal error distinguishing temporary scratch-workspace setup OSErrors."""
 
-        out_path = scratch_root / "report.json"
-        env = build_quint_env(
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
-            quint_home=quint_home,
-            extra_path_entries=(toolchain.java_bin_dir,),
-        )
-        request = ProcessRequest(
-            argv=_build_verify_argv(
-                toolchain=toolchain,
-                port=port,
-                out_path=out_path,
-                instance=instance,
-                spec_abs=spec_abs,
-            ),
-            cwd=cwd_dir.resolve(),
-            env=env,
-            timeout_seconds=instance.timeout_seconds,
-        )
+
+@dataclass(frozen=True)
+class _ScratchWorkspace:
+    """Isolated per-attempt scratch workspace directories, env, and `--out` report path."""
+
+    cwd_dir: Path
+    out_path: Path
+    env: dict[str, str]
+
+
+@contextlib.contextmanager
+def _verify_workspace(toolchain: VerifyToolchain) -> Iterator[_ScratchWorkspace]:
+    """Create an isolated scratch workspace with read-only `QUINT_HOME` and clean it up."""
+    try:
+        temp_dir = tempfile.TemporaryDirectory(prefix="smolquint-verify-")
+    except OSError as exc:
+        raise _WorkspaceSetupError(str(exc)) from exc
+
+    scratch_root = Path(temp_dir.name)
+    quint_home = scratch_root / "quint_home"
+    try:
         try:
-            proc_result = runner.run(request)
+            home_dir = scratch_root / "home"
+            tmp_dir = scratch_root / "tmp"
+            cwd_dir = scratch_root / "cwd"
+            home_dir.mkdir()
+            tmp_dir.mkdir()
+            cwd_dir.mkdir()
+            quint_home.mkdir()
+            (quint_home / f"apalache-dist-{toolchain.apalache_version}").symlink_to(
+                toolchain.apalache_tree.resolve()
+            )
+            quint_home.chmod(_QUINT_HOME_RO_MODE)
+            env = build_quint_env(
+                home_dir=home_dir,
+                tmp_dir=tmp_dir,
+                quint_home=quint_home,
+                extra_path_entries=(toolchain.java_bin_dir,),
+            )
+            workspace = _ScratchWorkspace(
+                cwd_dir=cwd_dir.resolve(),
+                out_path=scratch_root / "report.json",
+                env=env,
+            )
+        except OSError as exc:
+            raise _WorkspaceSetupError(str(exc)) from exc
+        yield workspace
+    finally:
+        with contextlib.suppress(OSError):
+            quint_home.chmod(_QUINT_HOME_RW_MODE)
+        with contextlib.suppress(OSError):
+            temp_dir.cleanup()
+
+
+def _is_bind_conflict(result: ProcessResult) -> bool:
+    """Return True if a failed Apalache server exited because the requested port was in use."""
+    combined = f"{result.stdout}\n{result.stderr}".lower()
+    return any(marker in combined for marker in _BIND_CONFLICT_MARKERS)
+
+
+def _wait_for_server_ready(
+    *,
+    server: ManagedProcess,
+    port: int,
+    deadline: float,
+) -> tuple[bool, ProcessResult | None]:
+    """Wait until `server` owns TCP `port`, exits early, or `deadline` expires."""
+    while True:
+        if server.owns_tcp_port(port):
+            return True, None
+        if server.poll() is not None:
+            return False, server.terminate()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, None
+        time.sleep(min(_SERVER_POLL_INTERVAL_SECONDS, remaining))
+
+
+@dataclass(frozen=True)
+class _InstanceContext:
+    """Immutable parameters shared across port-retry attempts for one verify instance."""
+
+    toolchain: VerifyToolchain
+    instance: VerifyInstanceConfig
+    spec_abs: str
+    deadline: float
+    runner: ProcessRunner
+
+
+@dataclass(frozen=True)
+class _AttemptOutcome:
+    """Result of one isolated Apalache-server + `quint verify` attempt."""
+
+    proc: ProcessResult | None = None
+    parsed: ParsedQuintVerify | None = None
+    bind_conflict: bool = False
+    server_timed_out: bool = False
+    server_failed: bool = False
+
+
+def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
+    """Start our pinned Apalache server, verify ownership, run `quint verify`, and tear down."""
+    with _verify_workspace(ctx.toolchain) as workspace:
+        server_request = ProcessRequest(
+            argv=(normalize_path(ctx.toolchain.apalache_mc), "server", f"--port={port}"),
+            cwd=workspace.cwd_dir,
+            env=workspace.env,
+        )
+        server: ManagedProcess | None = None
+        try:
+            with defer_cancellation():
+                server = ctx.runner.start(server_request)
+            ready, early_exit = _wait_for_server_ready(
+                server=server,
+                port=port,
+                deadline=ctx.deadline,
+            )
+            if not ready:
+                if early_exit is None:
+                    return _AttemptOutcome(server_timed_out=True)
+                if _is_bind_conflict(early_exit):
+                    return _AttemptOutcome(proc=early_exit, bind_conflict=True)
+                return _AttemptOutcome(proc=early_exit, server_failed=True)
+
+            remaining = ctx.deadline - time.monotonic()
+            if remaining <= 0:
+                return _AttemptOutcome(server_timed_out=True)
+
+            quint_request = ProcessRequest(
+                argv=_build_verify_argv(
+                    toolchain=ctx.toolchain,
+                    port=port,
+                    out_path=workspace.out_path,
+                    instance=ctx.instance,
+                    spec_abs=ctx.spec_abs,
+                ),
+                cwd=workspace.cwd_dir,
+                env=workspace.env,
+                timeout_seconds=remaining,
+            )
+            proc_result = ctx.runner.run(quint_request)
             if proc_result.timed_out or proc_result.returncode < 0:
-                return proc_result, None
-            return proc_result, parse_quint_verify_output(proc_result.returncode, out_path)
+                return _AttemptOutcome(proc=proc_result)
+            parsed = parse_quint_verify_output(proc_result.returncode, workspace.out_path)
+            return _AttemptOutcome(proc=proc_result, parsed=parsed)
         finally:
-            with contextlib.suppress(OSError):
-                quint_home.chmod(_QUINT_HOME_RW_MODE)
+            if server is not None:
+                server.terminate()
 
 
 @dataclass(frozen=True)
 class _AttemptMeta:
     """Per-attempt execution context for constructing a `VerifyCheckResult`."""
 
-    port: int
+    port: int | None
     attempts: int
     proc: ProcessResult | None = None
     has_trace: bool = False
@@ -429,6 +531,68 @@ def _make_check_result(
     )
 
 
+def _interpret_attempt(
+    *,
+    instance: VerifyInstanceConfig,
+    port: int,
+    attempt: int,
+    attempt_outcome: _AttemptOutcome,
+) -> VerifyCheckResult:
+    """Convert a non-retrying `_AttemptOutcome` into a uniform `VerifyCheckResult`."""
+    if attempt_outcome.server_timed_out:
+        return _make_check_result(
+            instance=instance,
+            outcome=VerifyOutcome.TOOL_ERROR,
+            raw_status=QuintVerifyStatus.TOOL_ERROR,
+            detail=f"tool error: Apalache server timed out after {instance.timeout_seconds:g}s",
+            meta=_AttemptMeta(port=port, attempts=attempt),
+        )
+
+    proc = attempt_outcome.proc
+    assert proc is not None  # noqa: S101  Non-server-timeout paths always carry a ProcessResult.
+    if attempt_outcome.server_failed:
+        return _make_check_result(
+            instance=instance,
+            outcome=VerifyOutcome.TOOL_ERROR,
+            raw_status=QuintVerifyStatus.TOOL_ERROR,
+            detail=(
+                f"tool error: Apalache server exited {proc.returncode} "
+                f"before listening on port {port}"
+            ),
+            meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
+        )
+
+    if proc.timed_out:
+        return _make_check_result(
+            instance=instance,
+            outcome=VerifyOutcome.TOOL_ERROR,
+            raw_status=QuintVerifyStatus.TOOL_ERROR,
+            detail=f"tool error: quint verify timed out after {instance.timeout_seconds:g}s",
+            meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
+        )
+
+    if proc.returncode < 0:
+        sig_desc = describe_signal(-proc.returncode)
+        return _make_check_result(
+            instance=instance,
+            outcome=VerifyOutcome.TOOL_ERROR,
+            raw_status=QuintVerifyStatus.TOOL_ERROR,
+            detail=f"tool error: quint terminated by {sig_desc}",
+            meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
+        )
+
+    parsed = attempt_outcome.parsed
+    assert parsed is not None  # noqa: S101  Completed quint run always parses `--out`.
+    outcome, detail = classify_instance_outcome(parsed)
+    return _make_check_result(
+        instance=instance,
+        outcome=outcome,
+        raw_status=parsed.status,
+        detail=detail,
+        meta=_AttemptMeta(port=port, attempts=attempt, proc=proc, has_trace=parsed.has_trace),
+    )
+
+
 def verify_instance(
     *,
     toolchain: VerifyToolchain,
@@ -437,19 +601,38 @@ def verify_instance(
     runner: ProcessRunner,
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
-    """Run Apalache verification for one configured instance with fresh ports and retries."""
-    spec_abs = normalize_path(project_root / instance.spec)
+    """Run Apalache verification for one configured instance with owned server and deadline."""
+    deadline = time.monotonic() + instance.timeout_seconds
+    ctx = _InstanceContext(
+        toolchain=toolchain,
+        instance=instance,
+        spec_abs=normalize_path(project_root / instance.spec),
+        deadline=deadline,
+        runner=runner,
+    )
     max_attempts = max(1, toolchain.max_port_attempts)
 
     for attempt in range(1, max_attempts + 1):
-        port = port_allocator.allocate()
         try:
-            proc, parsed = _run_verify_attempt(
-                toolchain=toolchain,
-                port=port,
+            port = port_allocator.allocate()
+        except OSError as exc:
+            return _make_check_result(
                 instance=instance,
-                spec_abs=spec_abs,
-                runner=runner,
+                outcome=VerifyOutcome.TOOL_ERROR,
+                raw_status=QuintVerifyStatus.TOOL_ERROR,
+                detail=f"tool error: port allocation failed: {exc}",
+                meta=_AttemptMeta(port=None, attempts=attempt),
+            )
+
+        try:
+            attempt_outcome = _run_verify_attempt(ctx, port=port)
+        except _WorkspaceSetupError as exc:
+            return _make_check_result(
+                instance=instance,
+                outcome=VerifyOutcome.TOOL_ERROR,
+                raw_status=QuintVerifyStatus.TOOL_ERROR,
+                detail=f"tool error: temporary workspace setup failed: {exc}",
+                meta=_AttemptMeta(port=port, attempts=attempt),
             )
         except ToolExecutionError as exc:
             return _make_check_result(
@@ -460,48 +643,34 @@ def verify_instance(
                 meta=_AttemptMeta(port=port, attempts=attempt),
             )
 
-        if proc.timed_out:
-            return _make_check_result(
-                instance=instance,
-                outcome=VerifyOutcome.TOOL_ERROR,
-                raw_status=QuintVerifyStatus.TOOL_ERROR,
-                detail=f"tool error: quint verify timed out after {instance.timeout_seconds:g}s",
-                meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
-            )
-
-        if proc.returncode < 0:
-            sig_desc = describe_signal(-proc.returncode)
-            return _make_check_result(
-                instance=instance,
-                outcome=VerifyOutcome.TOOL_ERROR,
-                raw_status=QuintVerifyStatus.TOOL_ERROR,
-                detail=f"tool error: quint terminated by {sig_desc}",
-                meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
-            )
-
-        assert parsed is not None  # noqa: S101  Non-timeout non-signal path always parses `--out`.
-        if parsed.out_file_missing and proc.returncode > 0:
+        if attempt_outcome.bind_conflict:
+            if deadline - time.monotonic() <= 0:
+                return _make_check_result(
+                    instance=instance,
+                    outcome=VerifyOutcome.TOOL_ERROR,
+                    raw_status=QuintVerifyStatus.TOOL_ERROR,
+                    detail=(
+                        f"tool error: verification timed out after {instance.timeout_seconds:g}s"
+                    ),
+                    meta=_AttemptMeta(port=port, attempts=attempt, proc=attempt_outcome.proc),
+                )
             if attempt < max_attempts:
                 continue
-            exhausted_detail = (
-                f"tool error: Apalache failed to start or bind port after {attempt} attempt(s) "
-                f"(quint exited {proc.returncode} without writing a JSON report)"
-            )
             return _make_check_result(
                 instance=instance,
                 outcome=VerifyOutcome.TOOL_ERROR,
                 raw_status=QuintVerifyStatus.TOOL_ERROR,
-                detail=exhausted_detail,
-                meta=_AttemptMeta(port=port, attempts=attempt, proc=proc),
+                detail=(
+                    f"tool error: Apalache server failed to bind a port after {attempt} attempt(s)"
+                ),
+                meta=_AttemptMeta(port=port, attempts=attempt, proc=attempt_outcome.proc),
             )
 
-        outcome, detail = classify_instance_outcome(parsed)
-        return _make_check_result(
+        return _interpret_attempt(
             instance=instance,
-            outcome=outcome,
-            raw_status=parsed.status,
-            detail=detail,
-            meta=_AttemptMeta(port=port, attempts=attempt, proc=proc, has_trace=parsed.has_trace),
+            port=port,
+            attempt=attempt,
+            attempt_outcome=attempt_outcome,
         )
 
     msg = "unreachable: verify_instance loop exited without returning"  # pragma: no cover

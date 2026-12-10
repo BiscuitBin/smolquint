@@ -9,6 +9,7 @@ import signal
 import socket
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -18,19 +19,28 @@ from typer.testing import CliRunner
 import smolquint.cli as cli_module
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig
 from smolquint.errors import DownloadError, ToolExecutionError, UnsupportedPlatformError
-from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner
+from smolquint.fakes import (
+    FakeDownloader,
+    FakeManagedProcess,
+    FakePortAllocator,
+    FakeProcessRunner,
+)
 from smolquint.pins import ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult, SubprocessRunner
+from smolquint.process import (
+    CancellationError,
+    ProcessRequest,
+    ProcessResult,
+    SubprocessRunner,
+    cancellation_scope,
+)
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
     VERIFY_EXIT_VIOLATION,
     QuintVerifyStatus,
     VerifyCheckKind,
-    VerifyInterruptedError,
     VerifyOutcome,
     VerifyToolchain,
-    handle_sigterm_as_interrupt,
     parse_quint_verify_output,
     verify_instance,
 )
@@ -38,6 +48,7 @@ from smolquint.workflows import Runtime
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
+NON_EMPTY_TRACE: list[dict[str, object]] = [{"id": 0, "kind": "app", "opcode": "Rec", "args": []}]
 EXPECTED_TWO_CHECKS = 2
 EXPECTED_THREE_DOWNLOADS = 3
 EXPECTED_THREE_ATTEMPTS = 3
@@ -204,6 +215,15 @@ def _make_runtime(
     return runtime, active_downloader, runner, ports
 
 
+def _make_fake_apalache_tree(tmp_path: Path, script_body: str) -> Path:
+    ap_tree = tmp_path / "ap-tree"
+    launcher = ap_tree / "apalache" / "bin" / "apalache-mc"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(script_body, encoding="utf-8")
+    launcher.chmod(0o755)
+    return ap_tree
+
+
 def test_cli_help_lists_verify() -> None:
     """`smolquint --help` documents the `verify` subcommand."""
     result = _cli_runner().invoke(cli_module.app, ["--help"], prog_name="smolquint")
@@ -245,7 +265,7 @@ class _ParseCase:
                     "stage": "verifying",
                     "status": "observed",
                     "reached": ["obs_hit"],
-                    "trace": {"states": []},
+                    "trace": NON_EMPTY_TRACE,
                 }
             ),
             status=QuintVerifyStatus.OBSERVED,
@@ -258,11 +278,59 @@ class _ParseCase:
                     "stage": "verifying",
                     "status": "violation",
                     "message": "found a counterexample",
-                    "trace": {"states": [{}]},
+                    "trace": NON_EMPTY_TRACE,
                 }
             ),
             status=QuintVerifyStatus.VIOLATION,
             has_trace=True,
+        ),
+        # Finding 4: counterexample without a non-empty trace MUST classify as TOOL_ERROR.
+        _ParseCase(
+            returncode=1,
+            content=json.dumps(
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                }
+            ),
+            status=QuintVerifyStatus.TOOL_ERROR,
+        ),
+        _ParseCase(
+            returncode=1,
+            content=json.dumps(
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": None,
+                }
+            ),
+            status=QuintVerifyStatus.TOOL_ERROR,
+        ),
+        _ParseCase(
+            returncode=1,
+            content=json.dumps(
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": [],
+                }
+            ),
+            status=QuintVerifyStatus.TOOL_ERROR,
+        ),
+        _ParseCase(
+            returncode=1,
+            content=json.dumps(
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": {},
+                }
+            ),
+            status=QuintVerifyStatus.TOOL_ERROR,
         ),
         _ParseCase(
             returncode=1,
@@ -271,7 +339,7 @@ class _ParseCase:
                     "stage": "verifying",
                     "status": "violation",
                     "message": "reached a deadlock",
-                    "trace": {"states": [{}]},
+                    "trace": NON_EMPTY_TRACE,
                 }
             ),
             status=QuintVerifyStatus.DEADLOCK,
@@ -340,11 +408,47 @@ def test_parse_quint_verify_output_matches_decision_0011(
     assert parsed.has_trace is case.has_trace
 
 
-def test_cli_verify_installs_tools_reuses_cache_and_passes_isolated_env(
+def _assert_owned_server_and_quint_invocation(
+    *,
+    project: Path,
+    srv_call: ProcessRequest,
+    quint_call: ProcessRequest,
+    port: int,
+) -> None:
+    """Assert that Apalache server and Quint share isolated env/cwd and explicit verify flags."""
+    assert srv_call.argv[0].endswith("apalache/bin/apalache-mc")
+    assert srv_call.argv[1:] == ("server", f"--port={port}")
+    assert srv_call.cwd is not None
+    assert not srv_call.cwd.is_relative_to(project.resolve())
+    assert srv_call.env is not None
+    assert set(srv_call.env) == {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
+    assert srv_call.env["PATH"].split(os.pathsep)[0].endswith("jdk-21.0.13.1+2-jre/bin")
+
+    assert quint_call.argv[1] == "verify"
+    for expected_flag in (
+        "--backend=apalache",
+        "--apalache-version=0.62.4",
+        f"--server-endpoint=127.0.0.1:{port}",
+        "--main=counter",
+        "--init=my_init",
+        "--step=my_step",
+        "--max-steps=5",
+        "--invariant=inv_a,inv_b",
+    ):
+        assert expected_flag in quint_call.argv
+    assert quint_call.argv[-1] == str((project / "specs" / "counter.qnt").resolve())
+    assert quint_call.cwd == srv_call.cwd
+    assert quint_call.env is not None
+    assert set(quint_call.env) == {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
+    for key in ("HOME", "TMPDIR", "QUINT_HOME"):
+        assert "//" not in quint_call.env[key]
+
+
+def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`smolquint verify` installs Quint/JRE/Apalache, isolates env/cwd/ports, and reuses cache."""
+    """`smolquint verify` installs tools, starts pinned Apalache itself, and reuses cache."""
     project = _make_project(
         tmp_path,
         (
@@ -370,6 +474,13 @@ def test_cli_verify_installs_tools_reuses_cache_and_passes_isolated_env(
     monkeypatch.chdir(project)
 
     observed_quint_homes: list[bool] = []
+    started_handles: list[FakeManagedProcess] = []
+
+    def start_server(request: ProcessRequest) -> FakeManagedProcess:
+        port = int(_extract_flag(request.argv, "--port="))
+        handle = FakeManagedProcess(owned_ports={port})
+        started_handles.append(handle)
+        return handle
 
     def handle(request: ProcessRequest) -> ProcessResult:
         assert request.env is not None
@@ -382,7 +493,7 @@ def test_cli_verify_installs_tools_reuses_cache_and_passes_isolated_env(
 
     runtime, downloader, proc_runner, ports = _make_runtime(
         tmp_path,
-        process_runner=FakeProcessRunner(handle),
+        process_runner=FakeProcessRunner(handle, start_handler=start_server),
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
     before_entries = sorted(p.relative_to(project) for p in project.rglob("*"))
@@ -395,33 +506,20 @@ def test_cli_verify_installs_tools_reuses_cache_and_passes_isolated_env(
     assert "2 held, 0 violated, 0 tool error(s)" in first.stdout
     assert first.stderr == ""
     assert len(downloader.calls) == EXPECTED_THREE_DOWNLOADS
+    assert len(proc_runner.started_calls) == EXPECTED_TWO_CHECKS
     assert len(proc_runner.calls) == EXPECTED_TWO_CHECKS
     assert observed_quint_homes == [True, True]
+    assert all(h.terminated for h in started_handles)
     assert sorted(p.relative_to(project) for p in project.rglob("*")) == before_entries
 
-    # Distinct ports allocated per run.
     assert len(ports.allocated) == EXPECTED_TWO_CHECKS
     assert len(set(ports.allocated)) == EXPECTED_TWO_CHECKS
-
-    call = proc_runner.calls[0]
-    assert call.argv[1] == "verify"
-    assert "--backend=apalache" in call.argv
-    assert "--apalache-version=0.62.4" in call.argv
-    assert f"--server-endpoint=127.0.0.1:{ports.allocated[0]}" in call.argv
-    assert "--main=counter" in call.argv
-    assert "--init=my_init" in call.argv
-    assert "--step=my_step" in call.argv
-    assert "--max-steps=5" in call.argv
-    assert "--invariant=inv_a,inv_b" in call.argv
-    assert call.argv[-1] == str((project / "specs" / "counter.qnt").resolve())
-    assert call.cwd is not None
-    assert not call.cwd.is_relative_to(project.resolve())
-    assert call.env is not None
-    assert set(call.env) == {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
-    path_head = call.env["PATH"].split(os.pathsep)[0]
-    assert path_head.endswith("jdk-21.0.13.1+2-jre/bin")
-    for key in ("HOME", "TMPDIR", "QUINT_HOME"):
-        assert "//" not in call.env[key]
+    _assert_owned_server_and_quint_invocation(
+        project=project,
+        srv_call=proc_runner.started_calls[0],
+        quint_call=proc_runner.calls[0],
+        port=ports.allocated[0],
+    )
 
     # Second run reuses all three cached tools with zero downloads.
     second = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
@@ -433,7 +531,7 @@ def test_cli_verify_darwin_arm64_uses_macos_jre_bundle_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """On macOS arm64, PATH starts with `<jre>/Contents/Home/bin`."""
+    """On macOS arm64, PATH starts with `<jre>/Contents/Home/bin` for both server and quint."""
     project = _make_project(
         tmp_path,
         (
@@ -463,16 +561,19 @@ def test_cli_verify_darwin_arm64_uses_macos_jre_bundle_path(
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
     assert res.exit_code == VERIFY_EXIT_OK, res.output
+    assert proc_runner.started_calls[0].env is not None
+    srv_path_head = proc_runner.started_calls[0].env["PATH"].split(os.pathsep)[0]
+    assert srv_path_head.endswith("jdk-21.0.13.1+2-jre/Contents/Home/bin")
     assert proc_runner.calls[0].env is not None
-    path_head = proc_runner.calls[0].env["PATH"].split(os.pathsep)[0]
-    assert path_head.endswith("jdk-21.0.13.1+2-jre/Contents/Home/bin")
+    quint_path_head = proc_runner.calls[0].env["PATH"].split(os.pathsep)[0]
+    assert quint_path_head.endswith("jdk-21.0.13.1+2-jre/Contents/Home/bin")
 
 
 def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Violations and deadlocks report VIOLATED and exit 1 (distinct from exit 3 tool errors)."""
+    """Violations (with trace) and deadlocks report VIOLATED and exit 1."""
     project = _make_project(
         tmp_path,
         (
@@ -516,7 +617,7 @@ def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
                     "stage": "verifying",
                     "status": "violation",
                     "message": "reached a deadlock",
-                    "trace": {"states": []},
+                    "trace": NON_EMPTY_TRACE,
                 },
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
@@ -527,7 +628,7 @@ def test_cli_verify_violation_and_deadlock_exit_1_distinct_from_tool_error(
                     "stage": "verifying",
                     "status": "violation",
                     "message": "found a counterexample",
-                    "trace": {"states": []},
+                    "trace": NON_EMPTY_TRACE,
                 },
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
@@ -555,63 +656,48 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Backend/type/timeout/signal/launch/status errors exit 3 even alongside a violation."""
+    """Backend/type/timeout/signal/launch/status/no-trace errors exit 3 even with a violation."""
     project = _make_project(
         tmp_path,
         (
             "[[verify.instances]]\n"
             'name = "viol"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_viol"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 2\n"
-            'invariants = ["ok"]\n'
+            'main = "m_viol"\ninit = "init"\nstep = "step"\nmax_steps = 2\ninvariants = ["ok"]\n'
+            "\n"
+            "[[verify.instances]]\n"
+            'name = "no_trace"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "m_notrace"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 2\ninvariants = ["ok"]\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "backend_err"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_backend"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 2\n"
-            'invariants = ["ok"]\n'
+            'main = "m_backend"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 2\ninvariants = ["ok"]\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "wrong_status"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_observed"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 2\n"
-            'invariants = ["ok"]\n'
+            'main = "m_observed"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 2\ninvariants = ["ok"]\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "timed_out"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_timeout"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 2\n"
-            'invariants = ["ok"]\n'
+            'main = "m_timeout"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 2\ninvariants = ["ok"]\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "signaled"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_signal"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 2\n"
-            'invariants = ["ok"]\n'
+            'main = "m_signal"\ninit = "init"\nstep = "step"\nmax_steps = 2\ninvariants = ["ok"]\n'
             "\n"
             "[[verify.instances]]\n"
             'name = "launch_err"\n'
             'spec = "specs/counter.qnt"\n'
-            'main = "m_launch"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 2\n"
-            'invariants = ["ok"]\n'
+            'main = "m_launch"\ninit = "init"\nstep = "step"\nmax_steps = 2\ninvariants = ["ok"]\n'
         ),
     )
     monkeypatch.chdir(project)
@@ -621,7 +707,22 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
         if main == "m_viol":
             _write_json_out(
                 request,
-                {"stage": "verifying", "status": "violation", "message": "found a counterexample"},
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
+        if main == "m_notrace":
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                },
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
         if main == "m_backend":
@@ -651,10 +752,12 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
 
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
-    expected_six_checks = 6
+    expected_seven_checks = 7
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert len(proc_runner.calls) == expected_six_checks
+    assert len(proc_runner.calls) == expected_seven_checks
     assert "VIOLATED instance:viol" in res.stderr
+    assert "TOOL_ERROR instance:no_trace" in res.stderr
+    assert "trace" in res.stderr
     assert "TOOL_ERROR instance:backend_err" in res.stderr
     assert "unsupported InfSet" in res.stderr
     assert "TOOL_ERROR instance:wrong_status" in res.stderr
@@ -665,78 +768,106 @@ def test_cli_verify_tool_errors_exit_3_and_are_not_masked_by_violations(
     assert "SIGKILL" in res.stderr
     assert "TOOL_ERROR instance:launch_err" in res.stderr
     assert "exec format error" in res.stderr
-    assert "0 held, 1 violated, 5 tool error(s)" in res.stderr
+    assert "0 held, 1 violated, 6 tool error(s)" in res.stderr
 
 
-def test_verify_occupied_port_retries_with_fresh_port_and_bounds_retries(tmp_path: Path) -> None:
-    """A pre-gRPC bind failure on an occupied port retries with a fresh port up to the bound."""
+def test_verify_competing_listener_triggers_port_retry_and_real_server_ownership(
+    tmp_path: Path,
+) -> None:
+    """With a competing listener already on the chosen port, server bind fails and retries."""
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
-    ap_tree = tmp_path / "ap-tree"
-    ap_tree.mkdir()
-    quint_bin = tmp_path / "quint"
-    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+    server_pid_file = tmp_path / "owned-server.pid"
+
+    # Real fake `apalache-mc` script: tries to bind 127.0.0.1:<port> without SO_REUSEADDR,
+    # prints the real Apalache bind-conflict line on EADDRINUSE, or serves until terminated.
+    ap_tree = _make_fake_apalache_tree(
+        tmp_path,
+        (
+            f"#!{sys.executable}\n"
+            "import os, pathlib, socket, sys, time\n"
+            "port = int(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--port=')))\n"
+            "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "try:\n"
+            "    sock.bind(('127.0.0.1', port))\n"
+            "    sock.listen(5)\n"
+            "except OSError as exc:\n"
+            "    print(f'Failed to bind to address 0.0.0.0/0.0.0.0:{port}: {exc}', flush=True)\n"
+            "    sys.exit(1)\n"
+            f"pathlib.Path({str(server_pid_file)!r}).write_text(str(os.getpid()), "
+            "encoding='utf-8')\n"
+            "time.sleep(60)\n"
+        ),
+    )
+
+    # Real fake `quint` script: verifies the endpoint is reachable, writes `--out` ok JSON.
+    quint_bin = tmp_path / "fake-quint"
+    quint_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, socket, sys\n"
+        "ep = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--server-endpoint='))\n"
+        "host, raw_port = ep.rsplit(':', 1)\n"
+        "with socket.create_connection((host, int(raw_port)), timeout=2.0):\n"
+        "    pass\n"
+        "out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--out='))\n"
+        "pathlib.Path(out).write_text(json.dumps({'stage': 'verifying', 'status': 'ok'}), "
+        "encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    quint_bin.chmod(0o755)
+
     inst = VerifyInstanceConfig(
-        name="retry_test",
+        name="retry_real",
         spec=Path("specs/counter.qnt"),
         main="counter",
         init="init",
         step="step",
         max_steps=3,
         invariants=("ok",),
-        timeout_seconds=30.0,
+        timeout_seconds=15.0,
     )
+    toolchain = VerifyToolchain(
+        quint_binary=quint_bin,
+        java_bin_dir=jre_bin,
+        apalache_tree=ap_tree,
+        apalache_version="0.62.4",
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.3)
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
-        occupied.bind(("127.0.0.1", 0))
-        occupied.listen(1)
-        occupied_port = occupied.getsockname()[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competing:
+        competing.bind(("127.0.0.1", 0))
+        competing.listen(5)
+        occupied_port = competing.getsockname()[1]
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind(("127.0.0.1", 0))
             free_port = probe.getsockname()[1]
 
-        def bind_check_handler(request: ProcessRequest) -> ProcessResult:
-            endpoint = _extract_flag(request.argv, "--server-endpoint=")
-            port = int(endpoint.rsplit(":", 1)[1])
-            if port == occupied_port:
-                # Simulates Apalache failing to bind while Quint suppresses output under `--out`.
-                return ProcessResult(returncode=1, stdout="", stderr="")
-            _write_json_out(request, {"stage": "verifying", "status": "ok"})
-            return ProcessResult(returncode=0, stdout="", stderr="")
-
-        toolchain = VerifyToolchain(
-            quint_binary=quint_bin,
-            java_bin_dir=jre_bin,
-            apalache_tree=ap_tree,
-            apalache_version="0.62.4",
-        )
-        ports = FakePortAllocator([occupied_port, free_port])
-        runner = FakeProcessRunner(bind_check_handler)
         result = verify_instance(
             toolchain=toolchain,
             project_root=project,
             instance=inst,
             runner=runner,
-            port_allocator=ports,
+            port_allocator=FakePortAllocator([occupied_port, free_port]),
         )
 
         assert result.outcome is VerifyOutcome.HELD
         assert result.raw_status is QuintVerifyStatus.OK
         assert result.attempts == EXPECTED_TWO_CHECKS
         assert result.port == free_port
-        assert len(runner.calls) == EXPECTED_TWO_CHECKS
+        assert server_pid_file.is_file()
+        owned_pid = int(server_pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(owned_pid, 0)
 
-        # Exhausting every port attempt yields TOOL_ERROR (never VIOLATED).
-        always_occupied_ports = FakePortAllocator([occupied_port, occupied_port, occupied_port])
-        exhausted_runner = FakeProcessRunner(bind_check_handler)
+        # Exhausting all 3 attempts on occupied ports yields TOOL_ERROR (never VIOLATED).
         exhausted = verify_instance(
             toolchain=toolchain,
             project_root=project,
             instance=inst,
-            runner=exhausted_runner,
-            port_allocator=always_occupied_ports,
+            runner=runner,
+            port_allocator=FakePortAllocator([occupied_port, occupied_port, occupied_port]),
         )
         assert exhausted.outcome is VerifyOutcome.TOOL_ERROR
         assert exhausted.raw_status is QuintVerifyStatus.TOOL_ERROR
@@ -745,16 +876,232 @@ def test_verify_occupied_port_retries_with_fresh_port_and_bounds_retries(tmp_pat
         assert "3 attempt(s)" in exhausted.detail
 
 
-def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path: Path) -> None:
-    """Real SubprocessRunner kills lingering Apalache descendants on failure and SIGTERM."""
+def test_verify_non_bind_apalache_server_crash_fails_immediately_without_retry(
+    tmp_path: Path,
+) -> None:
+    """A non-bind Apalache server startup error fails on attempt 1 with server diagnostics."""
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
-    ap_tree = tmp_path / "ap-tree"
-    ap_tree.mkdir()
-    pid_file = tmp_path / "server.pid"
+    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 1\n")
+    quint_bin = tmp_path / "quint"
+    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+    inst = VerifyInstanceConfig(
+        name="server_crash",
+        spec=Path("specs/counter.qnt"),
+        main="counter",
+        init="init",
+        step="step",
+        max_steps=2,
+        invariants=("ok",),
+        timeout_seconds=10.0,
+    )
 
-    # Fake quint script that spawns a descendant simulating Apalache, then exits with a violation.
+    def crashing_server(_request: ProcessRequest) -> FakeManagedProcess:
+        return FakeManagedProcess(
+            owned_ports=set(),
+            exit_result=ProcessResult(returncode=1, stdout="", stderr="Error: corrupt jar"),
+        )
+
+    runner = FakeProcessRunner(start_handler=crashing_server)
+    res = verify_instance(
+        toolchain=VerifyToolchain(
+            quint_binary=quint_bin,
+            java_bin_dir=jre_bin,
+            apalache_tree=ap_tree,
+            apalache_version="0.62.4",
+        ),
+        project_root=project,
+        instance=inst,
+        runner=runner,
+        port_allocator=FakePortAllocator([44_201, 44_202]),
+    )
+    assert res.outcome is VerifyOutcome.TOOL_ERROR
+    assert res.attempts == 1
+    assert len(runner.started_calls) == 1
+    assert len(runner.calls) == 0
+    assert "corrupt jar" in res.stderr
+
+
+def test_verify_single_monotonic_deadline_shared_across_port_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Port retries share one monotonic deadline: remaining time shrinks and retries stop."""
+    project = _make_project(tmp_path, "")
+    jre_bin = tmp_path / "jre-bin"
+    jre_bin.mkdir()
+    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_bin = tmp_path / "quint"
+    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+    inst = VerifyInstanceConfig(
+        name="deadline_test",
+        spec=Path("specs/counter.qnt"),
+        main="counter",
+        init="init",
+        step="step",
+        max_steps=2,
+        invariants=("ok",),
+        timeout_seconds=10.0,
+    )
+    toolchain = VerifyToolchain(
+        quint_binary=quint_bin,
+        java_bin_dir=jre_bin,
+        apalache_tree=ap_tree,
+        apalache_version="0.62.4",
+    )
+
+    # Case 1: Attempt 1 bind conflict takes 4.0s -> Attempt 2 passes remaining 5.0s to quint.
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    attempt_idx = [0]
+
+    def start_bind_then_ok(request: ProcessRequest) -> FakeManagedProcess:
+        attempt_idx[0] += 1
+        port = int(_extract_flag(request.argv, "--port="))
+        if attempt_idx[0] == 1:
+            now[0] += 4.0
+            return FakeManagedProcess(
+                owned_ports=set(),
+                exit_result=ProcessResult(
+                    returncode=1,
+                    stdout="Failed to bind: Address already in use\n",
+                    stderr="",
+                ),
+            )
+        now[0] += 1.0
+        return FakeManagedProcess(owned_ports={port})
+
+    def ok_quint(request: ProcessRequest) -> ProcessResult:
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runner = FakeProcessRunner(ok_quint, start_handler=start_bind_then_ok)
+    res = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=runner,
+        port_allocator=FakePortAllocator([45_001, 45_002]),
+    )
+    assert res.outcome is VerifyOutcome.HELD
+    assert res.attempts == EXPECTED_TWO_CHECKS
+    assert len(runner.calls) == 1
+    expected_remaining = 5.0
+    assert runner.calls[0].timeout_seconds == pytest.approx(expected_remaining)
+
+    # Case 2: Attempt 1 bind conflict consumes full 10.0s budget -> stops retrying immediately.
+    now[0] = 200.0
+
+    def start_slow_bind_conflict(_request: ProcessRequest) -> FakeManagedProcess:
+        now[0] += 11.0
+        return FakeManagedProcess(
+            owned_ports=set(),
+            exit_result=ProcessResult(
+                returncode=1,
+                stdout="Failed to bind: Address already in use\n",
+                stderr="",
+            ),
+        )
+
+    expired_runner = FakeProcessRunner(ok_quint, start_handler=start_slow_bind_conflict)
+    expired_res = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=expired_runner,
+        port_allocator=FakePortAllocator([45_011, 45_012, 45_013]),
+    )
+    assert expired_res.outcome is VerifyOutcome.TOOL_ERROR
+    assert expired_res.attempts == 1
+    assert len(expired_runner.started_calls) == 1
+    assert expired_res.detail is not None
+    assert "timed out" in expired_res.detail
+
+
+def test_verify_hung_server_is_terminated_when_deadline_expires(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that hangs without binding stops at the deadline and is still terminated."""
+    project = _make_project(tmp_path, "")
+    jre_bin = tmp_path / "jre-bin"
+    jre_bin.mkdir()
+    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_bin = tmp_path / "quint"
+    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+    inst = VerifyInstanceConfig(
+        name="hung_server",
+        spec=Path("specs/counter.qnt"),
+        main="counter",
+        init="init",
+        step="step",
+        max_steps=2,
+        invariants=("ok",),
+        timeout_seconds=10.0,
+    )
+    now = [300.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    hung_handles: list[FakeManagedProcess] = []
+
+    class _AdvancingNeverReadyServer(FakeManagedProcess):
+        def owns_tcp_port(self, port: int) -> bool:
+            del port
+            now[0] += 6.0
+            return False
+
+    def start_hung(_request: ProcessRequest) -> FakeManagedProcess:
+        handle = _AdvancingNeverReadyServer(owned_ports=set())
+        hung_handles.append(handle)
+        return handle
+
+    hung_runner = FakeProcessRunner(start_handler=start_hung)
+    hung_res = verify_instance(
+        toolchain=VerifyToolchain(
+            quint_binary=quint_bin,
+            java_bin_dir=jre_bin,
+            apalache_tree=ap_tree,
+            apalache_version="0.62.4",
+        ),
+        project_root=project,
+        instance=inst,
+        runner=hung_runner,
+        port_allocator=FakePortAllocator([45_021, 45_022]),
+    )
+    assert hung_res.outcome is VerifyOutcome.TOOL_ERROR
+    assert hung_res.attempts == 1
+    assert len(hung_handles) == 1
+    assert hung_handles[0].terminated is True
+    assert hung_res.detail is not None
+    assert "timed out" in hung_res.detail
+
+
+def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path: Path) -> None:
+    """Real SubprocessRunner kills Apalache server and Quint descendants on failure and SIGTERM."""
+    project = _make_project(tmp_path, "")
+    jre_bin = tmp_path / "jre-bin"
+    jre_bin.mkdir()
+    server_pid_file = tmp_path / "apalache-server.pid"
+    quint_desc_pid_file = tmp_path / "quint-desc.pid"
+
+    # Fake Apalache server: binds port and ignores SIGTERM so SIGKILL escalation is exercised.
+    ap_tree = _make_fake_apalache_tree(
+        tmp_path,
+        (
+            f"#!{sys.executable}\n"
+            "import os, pathlib, signal, socket, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "port = int(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--port=')))\n"
+            "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "sock.bind(('127.0.0.1', port))\n"
+            "sock.listen(5)\n"
+            f"pathlib.Path({str(server_pid_file)!r}).write_text(str(os.getpid()), "
+            "encoding='utf-8')\n"
+            "time.sleep(60)\n"
+        ),
+    )
+
     fail_script = tmp_path / "fake-quint-fail"
     fail_script.write_text(
         f"#!{sys.executable}\n"
@@ -763,10 +1110,11 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
         "time.sleep(60)'\n"
         "child = subprocess.Popen([sys.executable, '-I', '-c', desc], "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+        f"pathlib.Path({str(quint_desc_pid_file)!r}).write_text(str(child.pid), "
+        "encoding='utf-8')\n"
         "out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--out='))\n"
         "pathlib.Path(out).write_text(json.dumps({'stage': 'verifying', 'status': 'violation', "
-        "'message': 'found a counterexample'}), encoding='utf-8')\n"
+        "'message': 'found a counterexample', 'trace': [{'id': 0}]}), encoding='utf-8')\n"
         "sys.exit(1)\n",
         encoding="utf-8",
     )
@@ -783,6 +1131,10 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
         timeout_seconds=10.0,
     )
     runner = SubprocessRunner(terminate_grace_seconds=0.15)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as p1:
+        p1.bind(("127.0.0.1", 0))
+        port1 = p1.getsockname()[1]
+
     result = verify_instance(
         toolchain=VerifyToolchain(
             quint_binary=fail_script,
@@ -793,30 +1145,36 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
         project_root=project,
         instance=inst,
         runner=runner,
-        port_allocator=FakePortAllocator([43_111]),
+        port_allocator=FakePortAllocator([port1]),
     )
     assert result.outcome is VerifyOutcome.VIOLATED
-    assert pid_file.is_file()
-    desc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(desc_pid, 0)
+    for pid_path in (server_pid_file, quint_desc_pid_file):
+        assert pid_path.is_file()
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
-    # Now verify SIGTERM delivered during a running verify unwinds and kills the descendant too.
-    pid_file.unlink()
+    # SIGTERM delivered while quint is running stops BOTH quint descendant AND Apalache server.
+    server_pid_file.unlink()
+    quint_desc_pid_file.unlink()
     parent_pid = os.getpid()
     sigterm_script = tmp_path / "fake-quint-sigterm"
     sigterm_script.write_text(
         f"#!{sys.executable}\n"
         "import os, pathlib, signal, subprocess, sys, time\n"
         "child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'])\n"
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+        f"pathlib.Path({str(quint_desc_pid_file)!r}).write_text(str(child.pid), "
+        "encoding='utf-8')\n"
         f"os.kill({parent_pid}, signal.SIGTERM)\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
     sigterm_script.chmod(0o755)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as p2:
+        p2.bind(("127.0.0.1", 0))
+        port2 = p2.getsockname()[1]
 
-    with pytest.raises(VerifyInterruptedError, match="SIGTERM"), handle_sigterm_as_interrupt():
+    with pytest.raises(CancellationError, match="SIGTERM"), cancellation_scope():
         verify_instance(
             toolchain=VerifyToolchain(
                 quint_binary=sigterm_script,
@@ -827,13 +1185,143 @@ def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(tmp_path
             project_root=project,
             instance=inst,
             runner=runner,
-            port_allocator=FakePortAllocator([43_112]),
+            port_allocator=FakePortAllocator([port2]),
         )
 
-    assert pid_file.is_file()
-    desc_pid_2 = int(pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(desc_pid_2, 0)
+    for pid_path in (server_pid_file, quint_desc_pid_file):
+        assert pid_path.is_file()
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_cli_verify_cancellation_during_tool_preparation_exits_3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM delivered during tool download is caught by whole-command handler and exits 3."""
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "ok_inst"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 1\ninvariants = ["ok"]\n'
+        ),
+    )
+    monkeypatch.chdir(project)
+
+    class _SigtermDownloader:
+        def download(self, url: str, destination: Path) -> None:
+            del url, destination
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    pins, _payloads = _test_verify_pin_set()
+    runtime = Runtime(
+        platform=Platform.LINUX_X86_64,
+        cache_dir=tmp_path / "cache",
+        downloader=_SigtermDownloader(),
+        process_runner=FakeProcessRunner(),
+        pins=pins,
+        port_allocator=FakePortAllocator(),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "interrupted" in res.stderr.lower()
+
+
+def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Port allocation and temp-workspace OSErrors become per-instance TOOL_ERROR results."""
+    import tempfile as _tempfile  # noqa: PLC0415  Local alias for TemporaryDirectory monkeypatch.
+
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "port_err"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\ninvariants = ["ok"]\n'
+            "\n"
+            "[[verify.instances]]\n"
+            'name = "tempdir_err"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\ninvariants = ["ok"]\n'
+            "\n"
+            "[[verify.instances]]\n"
+            'name = "still_runs_ok"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\nmax_steps = 1\ninvariants = ["ok"]\n'
+        ),
+    )
+    monkeypatch.chdir(project)
+
+    class _FlakyPortAllocator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def allocate(self) -> int:
+            self.calls += 1
+            if self.calls == 1:
+                msg = "ephemeral ports exhausted"
+                raise OSError(msg)
+            return 46_000 + self.calls
+
+    real_tempdir = _tempfile.TemporaryDirectory
+    tempdir_calls = [0]
+
+    def flaky_tempdir(
+        suffix: str | None = None,
+        prefix: str | None = None,
+        dir: str | os.PathLike[str] | None = None,  # noqa: A002  Matches TemporaryDirectory.
+        *,
+        ignore_cleanup_errors: bool = False,
+    ) -> _tempfile.TemporaryDirectory[str]:
+        if prefix is not None and prefix.startswith("smolquint-verify-"):
+            tempdir_calls[0] += 1
+            if tempdir_calls[0] == 1:
+                msg = "no space left on device"
+                raise OSError(msg)
+        return real_tempdir(
+            suffix=suffix,
+            prefix=prefix,
+            dir=dir,
+            ignore_cleanup_errors=ignore_cleanup_errors,
+        )
+
+    monkeypatch.setattr(_tempfile, "TemporaryDirectory", flaky_tempdir)
+
+    def ok_quint(request: ProcessRequest) -> ProcessResult:
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    pins, payloads = _test_verify_pin_set()
+    runtime = Runtime(
+        platform=Platform.LINUX_X86_64,
+        cache_dir=tmp_path / "cache",
+        downloader=FakeDownloader(payloads=payloads),
+        process_runner=FakeProcessRunner(ok_quint),
+        pins=pins,
+        port_allocator=_FlakyPortAllocator(),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+
+    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert "TOOL_ERROR instance:port_err" in res.stderr
+    assert "port allocation" in res.stderr
+    assert "ephemeral ports exhausted" in res.stderr
+    assert "TOOL_ERROR instance:tempdir_err" in res.stderr
+    assert "temporary workspace" in res.stderr
+    assert "no space left on device" in res.stderr
+    assert "HELD instance:still_runs_ok" in res.stdout
+    assert "1 held, 0 violated, 2 tool error(s)" in res.stderr
 
 
 def test_cli_verify_preflight_and_interruption_errors_exit_3(
@@ -934,8 +1422,7 @@ def test_verify_result_model_supports_receipt_serialization(tmp_path: Path) -> N
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
-    ap_tree = tmp_path / "ap-tree"
-    ap_tree.mkdir()
+    ap_tree = _make_fake_apalache_tree(tmp_path, "#!/bin/sh\nexit 0\n")
     quint_bin = tmp_path / "quint"
     quint_bin.write_bytes(FAKE_QUINT_BYTES)
     inst = VerifyInstanceConfig(
@@ -990,14 +1477,14 @@ def test_verify_edge_cases_thread_json_diagnostics_and_missing_jre_entrypoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cover non-main-thread SIGTERM guard, non-object/empty JSON, stdio details, and JRE pin."""
+    """Cover non-main-thread cancellation guard, non-object/empty JSON, stdio, and JRE pin."""
     import threading  # noqa: PLC0415  Local import for worker-thread guard check.
 
     ran_in_thread = False
 
     def worker() -> None:
         nonlocal ran_in_thread
-        with handle_sigterm_as_interrupt():
+        with cancellation_scope():
             ran_in_thread = True
 
     thread = threading.Thread(target=worker)

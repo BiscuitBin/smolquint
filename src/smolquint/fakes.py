@@ -1,12 +1,13 @@
 # Copyright 2026 Steven Cutting
 """In-memory fakes for Downloader, ProcessRunner, and PortAllocator seams (decision 0015)."""
 
+import signal
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from smolquint.errors import DownloadError
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
 
 
 @dataclass(frozen=True)
@@ -42,16 +43,73 @@ class FakeDownloader:
         destination.write_bytes(self._payloads[url])
 
 
+class FakeManagedProcess:
+    """In-memory ManagedProcess fake simulating owned TCP ports and teardown."""
+
+    def __init__(
+        self,
+        *,
+        owned_ports: set[int] | None = None,
+        exit_result: ProcessResult | None = None,
+        pid: int = 10_000,
+    ) -> None:
+        """Configure owned listener ports, optional immediate exit result, and synthetic PID."""
+        self._owned_ports: set[int] = set() if owned_ports is None else set(owned_ports)
+        self._exit_result = exit_result
+        self._pid = pid
+        self.terminated = False
+
+    @property
+    def pid(self) -> int:
+        """Return the synthetic PID for this fake managed process."""
+        return self._pid
+
+    def poll(self) -> int | None:
+        """Return the exit code once exited or terminated, otherwise None."""
+        if self._exit_result is not None:
+            return self._exit_result.returncode
+        if self.terminated:
+            return -signal.SIGTERM
+        return None
+
+    def owns_tcp_port(self, port: int) -> bool:
+        """Return True iff this live fake process owns `port`."""
+        if self.terminated or self._exit_result is not None:
+            return False
+        return port in self._owned_ports
+
+    def terminate(self) -> ProcessResult:
+        """Mark the fake process terminated and return its exit result."""
+        self.terminated = True
+        if self._exit_result is not None:
+            return self._exit_result
+        return ProcessResult(returncode=-signal.SIGTERM, stdout="", stderr="")
+
+
+def _extract_port_flag(argv: tuple[str, ...]) -> set[int]:
+    """Extract `--port=<N>` from a fake server command line when present."""
+    for arg in argv:
+        if arg.startswith("--port="):
+            raw = arg.removeprefix("--port=")
+            if raw.isdigit():
+                return {int(raw)}
+    return set()
+
+
 class FakeProcessRunner:
-    """In-memory ProcessRunner fake that records requests and delegates to a handler."""
+    """In-memory ProcessRunner fake that records requests and delegates to handlers."""
 
     def __init__(
         self,
         handler: Callable[[ProcessRequest], ProcessResult] | None = None,
+        *,
+        start_handler: Callable[[ProcessRequest], ManagedProcess] | None = None,
     ) -> None:
-        """Configure an optional request handler; defaults to exit 0 with empty stdio."""
+        """Configure optional run/start handlers; defaults succeed and own `--port=<N>`."""
         self._handler = handler
+        self._start_handler = start_handler
         self.calls: list[ProcessRequest] = []
+        self.started_calls: list[ProcessRequest] = []
 
     def run(self, request: ProcessRequest) -> ProcessResult:
         """Record `request` and return the handler's ProcessResult."""
@@ -59,6 +117,13 @@ class FakeProcessRunner:
         if self._handler is None:
             return ProcessResult(returncode=0, stdout="", stderr="")
         return self._handler(request)
+
+    def start(self, request: ProcessRequest) -> ManagedProcess:
+        """Record `request` and return a ManagedProcess handle."""
+        self.started_calls.append(request)
+        if self._start_handler is not None:
+            return self._start_handler(request)
+        return FakeManagedProcess(owned_ports=_extract_port_flag(request.argv))
 
 
 class FakePortAllocator:

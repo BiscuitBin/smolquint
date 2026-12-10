@@ -18,10 +18,15 @@ from smolquint.download import HttpsOnlyRedirectHandler, UrllibDownloader
 from smolquint.errors import DownloadError, ToolExecutionError
 from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner
 from smolquint.process import (
+    CancellationError,
     LoopbackPortAllocator,
     ProcessRequest,
     ProcessResult,
     SubprocessRunner,
+    _lsof_pgid_owns_tcp_port,
+    _pgid_owns_tcp_port,
+    cancellation_scope,
+    defer_cancellation,
 )
 
 EXPECTED_NONZERO_RC = 7
@@ -417,3 +422,241 @@ def test_fake_port_allocator_returns_scripted_and_sequential_ports() -> None:
         expected_next,
         expected_next + 1,
     ]
+
+
+def test_subprocess_runner_start_verifies_tcp_port_ownership_and_terminates() -> None:
+    """`SubprocessRunner.start` proves listener ownership by pgid and tears down the group."""
+    import time  # noqa: PLC0415  Local import for bounded wait loop.
+
+    allocator = LoopbackPortAllocator()
+    port = allocator.allocate()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competing:
+        competing.bind(("127.0.0.1", 0))
+        competing.listen(1)
+        competing_port = competing.getsockname()[1]
+
+        listener_code = (
+            "import socket, time; "
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); "
+            f"s.bind(('127.0.0.1', {port})); "
+            "s.listen(5); "
+            "time.sleep(60)"
+        )
+        runner = SubprocessRunner(terminate_grace_seconds=0.3)
+        handle = runner.start(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", listener_code),
+                env={"PATH": "/usr/bin:/bin"},
+            )
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            owned = False
+            while time.monotonic() < deadline:
+                if handle.owns_tcp_port(port):
+                    owned = True
+                    break
+                time.sleep(0.02)
+            assert owned is True
+            assert handle.owns_tcp_port(competing_port) is False
+            pid = handle.pid
+        finally:
+            result = handle.terminate()
+
+        assert result.returncode != 0
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_lsof_port_ownership_fallback_matches_pgid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The macOS `lsof` ownership fallback matches only PIDs in the target process group."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess monkeypatch.
+
+    my_pid = os.getpid()
+    my_pgid = os.getpgid(my_pid)
+
+    def fake_lsof_match(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+        return _subprocess.CompletedProcess(
+            args=["lsof"],
+            returncode=0,
+            stdout=f"p{my_pid}\nn127.0.0.1:8822\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(_subprocess, "run", fake_lsof_match)
+    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822) is True
+    assert _lsof_pgid_owns_tcp_port(my_pgid + 999_999, 8822) is False
+
+    def fake_lsof_fail(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+        msg = "lsof missing"
+        raise OSError(msg)
+
+    monkeypatch.setattr(_subprocess, "run", fake_lsof_fail)
+    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822) is False
+
+
+def test_sigterm_during_teardown_grace_period_still_escalates_to_sigkill(tmp_path: Path) -> None:
+    """SIGTERM delivered during the teardown grace period is deferred until SIGKILL completes."""
+    pid_file = tmp_path / "stubborn.pid"
+    parent_pid = os.getpid()
+    # Child installs a SIGTERM handler that immediately SIGTERMs the parent during the grace
+    # period and refuses to exit, forcing SubprocessRunner to complete SIGKILL escalation.
+    stubborn_code = (
+        "import os, pathlib, signal, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        f"signal.signal(signal.SIGTERM, lambda _s, _f: os.kill({parent_pid}, signal.SIGTERM)); "
+        "time.sleep(60)"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.35, drain_timeout_seconds=1.0)
+
+    with pytest.raises(CancellationError, match="SIGTERM"), cancellation_scope():
+        runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", stubborn_code),
+                env={"PATH": "/usr/bin:/bin"},
+                timeout_seconds=0.4,
+            )
+        )
+
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_sigterm_during_managed_process_terminate_grace_period_still_sigkills(
+    tmp_path: Path,
+) -> None:
+    """SIGTERM during ManagedProcess.terminate() grace period cannot skip SIGKILL."""
+    import time  # noqa: PLC0415  Local import for readiness wait.
+
+    pid_file = tmp_path / "server.pid"
+    parent_pid = os.getpid()
+    stubborn_code = (
+        "import os, pathlib, signal, time; "
+        f"signal.signal(signal.SIGTERM, lambda _s, _f: os.kill({parent_pid}, signal.SIGTERM)); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.35, drain_timeout_seconds=1.0)
+    with cancellation_scope():
+        handle = runner.start(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", stubborn_code),
+                env={"PATH": "/usr/bin:/bin"},
+            )
+        )
+        deadline = time.monotonic() + 5.0
+        while not pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pid_file.is_file()
+
+        with pytest.raises(CancellationError, match="SIGTERM"):
+            handle.terminate()
+
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_sigterm_deferred_during_defer_cancellation_block_raises_on_exit() -> None:
+    """Nested `defer_cancellation` blocks delay raising CancellationError until outermost exit."""
+    import threading  # noqa: PLC0415  Local import for worker-thread no-op check.
+
+    reached_after_signal = False
+
+    def _trigger() -> None:
+        nonlocal reached_after_signal
+        with defer_cancellation():
+            with defer_cancellation():
+                os.kill(os.getpid(), signal.SIGTERM)
+                os.kill(os.getpid(), signal.SIGINT)
+            reached_after_signal = True
+
+    with cancellation_scope(), pytest.raises(CancellationError, match="SIGTERM"):
+        _trigger()
+    assert reached_after_signal is True
+
+    worker_ok = False
+
+    def _worker() -> None:
+        nonlocal worker_ok
+        with defer_cancellation():
+            worker_ok = True
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert worker_ok is True
+
+
+def test_subprocess_runner_start_rejects_empty_argv_and_missing_executable() -> None:
+    """`SubprocessRunner.start` rejects empty argv and missing executables consistently."""
+    runner = SubprocessRunner()
+
+    with pytest.raises(ToolExecutionError, match="empty"):
+        runner.start(ProcessRequest(argv=()))
+
+    with pytest.raises(ToolExecutionError, match="Failed to start"):
+        runner.start(ProcessRequest(argv=("/nonexistent/smolquint-missing-server",)))
+
+
+def test_sigterm_during_process_registration_still_tears_down_child_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM delivered during `Popen` registration defers and cleans up the spawned child."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for Popen monkeypatch.
+
+    spawned_pids: list[int] = []
+    real_popen = _subprocess.Popen
+
+    class _SigtermDuringInitPopen(_subprocess.Popen[str]):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[call-overload]
+            spawned_pids.append(self.pid)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    runner = SubprocessRunner(terminate_grace_seconds=0.3)
+    req = ProcessRequest(
+        argv=(sys.executable, "-I", "-c", "import time; time.sleep(60)"),
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    monkeypatch.setattr(_subprocess, "Popen", _SigtermDuringInitPopen)
+    try:
+        with cancellation_scope(), pytest.raises(CancellationError, match="SIGTERM"):
+            runner.run(req)
+        with cancellation_scope(), pytest.raises(CancellationError, match="SIGTERM"):
+            runner.start(req)
+    finally:
+        monkeypatch.setattr(_subprocess, "Popen", real_popen)
+
+    expected_two_spawns = 2
+    assert len(spawned_pids) == expected_two_spawns
+    for pid in spawned_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_pgid_owns_tcp_port_dispatches_to_lsof_when_proc_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `/proc/net/tcp` does not exist (macOS), `_pgid_owns_tcp_port` uses `lsof`."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess monkeypatch.
+
+    import smolquint.process as process_module  # noqa: PLC0415  Local alias for proc constant.
+
+    my_pid = os.getpid()
+    my_pgid = os.getpgid(my_pid)
+    monkeypatch.setattr(process_module, "_PROC_NET_FILES", (tmp_path / "missing-proc-tcp",))
+    monkeypatch.setattr(
+        _subprocess,
+        "run",
+        lambda *_a, **_kw: _subprocess.CompletedProcess(
+            args=["lsof"],
+            returncode=0,
+            stdout=f"p{my_pid}\n",
+            stderr="",
+        ),
+    )
+    assert _pgid_owns_tcp_port(my_pgid, 9999) is True

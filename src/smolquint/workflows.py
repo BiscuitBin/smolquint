@@ -14,14 +14,10 @@ from smolquint.process import (
     PortAllocator,
     ProcessRunner,
     SubprocessRunner,
+    cancellation_scope,
 )
 from smolquint.quint import TypecheckSpecResult, typecheck_spec
-from smolquint.verify import (
-    VerifyReport,
-    VerifyToolchain,
-    handle_sigterm_as_interrupt,
-    verify_instance,
-)
+from smolquint.verify import VerifyReport, VerifyToolchain, verify_instance
 
 
 @dataclass(frozen=True)
@@ -100,49 +96,56 @@ def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
 
 def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
     """Validate verify config, cache Quint/JRE/Apalache, and verify every configured instance."""
-    config = load_config(project_dir)
-    if not config.verify.instances:
-        msg = (
-            f"No verify instances configured in {config.config_path}: "
-            "add one or more `[[verify.instances]]` tables."
+    with cancellation_scope():
+        config = load_config(project_dir)
+        if not config.verify.instances:
+            msg = (
+                f"No verify instances configured in {config.config_path}: "
+                "add one or more `[[verify.instances]]` tables."
+            )
+            raise ConfigError(msg)
+
+        missing: list[Path] = []
+        seen_missing: set[Path] = set()
+        for inst in config.verify.instances:
+            if not (config.root / inst.spec).is_file() and inst.spec not in seen_missing:
+                seen_missing.add(inst.spec)
+                missing.append(inst.spec)
+        if missing:
+            raise MissingSpecsError(tuple(missing))
+
+        cache = ToolCache(
+            cache_dir=runtime.cache_dir,
+            downloader=runtime.downloader,
+            project_root=config.root,
         )
-        raise ConfigError(msg)
+        quint_pin = runtime.pins.quint_for(runtime.platform)
+        jre_pin = runtime.pins.jre_for(runtime.platform)
+        apalache_pin = runtime.pins.apalache
 
-    missing: list[Path] = []
-    seen_missing: set[Path] = set()
-    for inst in config.verify.instances:
-        if not (config.root / inst.spec).is_file() and inst.spec not in seen_missing:
-            seen_missing.add(inst.spec)
-            missing.append(inst.spec)
-    if missing:
-        raise MissingSpecsError(tuple(missing))
+        quint_binary = cache.ensure_binary(quint_pin)
+        jre_tree = cache.ensure_archive(jre_pin)
+        apalache_tree = cache.ensure_archive(apalache_pin)
 
-    cache = ToolCache(
-        cache_dir=runtime.cache_dir,
-        downloader=runtime.downloader,
-        project_root=config.root,
-    )
-    quint_pin = runtime.pins.quint_for(runtime.platform)
-    jre_pin = runtime.pins.jre_for(runtime.platform)
-    apalache_pin = runtime.pins.apalache
+        if jre_pin.entrypoint is None:
+            msg = f"Pinned JRE artifact {jre_pin.version!r} is missing its entrypoint path."
+            raise ArchiveError(msg)
+        if apalache_pin.entrypoint is None:
+            msg = (
+                f"Pinned Apalache artifact {apalache_pin.version!r} "
+                "is missing its entrypoint path."
+            )
+            raise ArchiveError(msg)
+        java_bin_dir = (jre_tree / jre_pin.entrypoint).parent
 
-    quint_binary = cache.ensure_binary(quint_pin)
-    jre_tree = cache.ensure_archive(jre_pin)
-    apalache_tree = cache.ensure_archive(apalache_pin)
+        toolchain = VerifyToolchain(
+            quint_binary=quint_binary,
+            java_bin_dir=java_bin_dir,
+            apalache_tree=apalache_tree,
+            apalache_version=runtime.pins.apalache_version,
+            apalache_entrypoint=apalache_pin.entrypoint,
+        )
 
-    if jre_pin.entrypoint is None:
-        msg = f"Pinned JRE artifact {jre_pin.version!r} is missing its entrypoint path."
-        raise ArchiveError(msg)
-    java_bin_dir = (jre_tree / jre_pin.entrypoint).parent
-
-    toolchain = VerifyToolchain(
-        quint_binary=quint_binary,
-        java_bin_dir=java_bin_dir,
-        apalache_tree=apalache_tree,
-        apalache_version=runtime.pins.apalache_version,
-    )
-
-    with handle_sigterm_as_interrupt():
         results = tuple(
             verify_instance(
                 toolchain=toolchain,
@@ -153,4 +156,4 @@ def run_verify(project_dir: Path, runtime: Runtime) -> VerifyReport:
             )
             for inst in config.verify.instances
         )
-    return VerifyReport(checks=results)
+        return VerifyReport(checks=results)

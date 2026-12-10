@@ -22,8 +22,46 @@ ALLOWED_VERIFY_INSTANCE_KEYS = frozenset(
 )
 
 _INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_DEL_CONTROL_CODE = 127
-_MIN_PRINTABLE_ASCII = 32
+_QUINT_IDENTIFIER_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_QUINT_RESERVED_WORDS = frozenset(
+    {
+        "true",
+        "false",
+        "module",
+        "import",
+        "export",
+        "from",
+        "as",
+        "const",
+        "var",
+        "val",
+        "def",
+        "pure",
+        "action",
+        "temporal",
+        "run",
+        "type",
+        "assume",
+        "nondet",
+        "if",
+        "else",
+        "match",
+        "all",
+        "any",
+        "and",
+        "or",
+        "iff",
+        "implies",
+        "not",
+        "in",
+        "int",
+        "str",
+        "bool",
+        "Int",
+        "Nat",
+        "Bool",
+    }
+)
 
 STARTER_CONFIG_TEMPLATE = (
     f'schema_version = {SCHEMA_VERSION}\nspecs = ["{STARTER_SPEC_RELPATH.as_posix()}"]\n'
@@ -261,11 +299,14 @@ def _validate_timeout(raw: object, *, default: float, location: str) -> float:
     return float(raw)
 
 
-def _has_control_or_space(value: str) -> bool:
-    """Return True if `value` contains whitespace or ASCII control characters."""
-    return any(
-        ch.isspace() or ord(ch) < _MIN_PRINTABLE_ASCII or ord(ch) == _DEL_CONTROL_CODE
-        for ch in value
+def _is_valid_quint_identifier(value: str) -> bool:
+    """Return True if `value` is a valid simple or `::`-qualified Quint identifier."""
+    segments = value.split("::")
+    return all(
+        _QUINT_IDENTIFIER_PART_RE.fullmatch(seg) is not None
+        and seg != "_"
+        and seg not in _QUINT_RESERVED_WORDS
+        for seg in segments
     )
 
 
@@ -274,19 +315,12 @@ def _validate_quint_symbol(
     *,
     field_name: str,
     location: str,
-    forbid_comma: bool = False,
 ) -> str:
-    """Validate a required Quint module, action, or invariant identifier."""
-    if (
-        not isinstance(raw, str)
-        or not raw
-        or raw.startswith("-")
-        or _has_control_or_space(raw)
-        or (forbid_comma and "," in raw)
-    ):
+    """Validate a required Quint module, action, or invariant identifier (qualified allowed)."""
+    if not isinstance(raw, str) or not _is_valid_quint_identifier(raw):
         msg = (
-            f"`{field_name}` in {location} must be a valid non-empty Quint identifier "
-            f"(not starting with `-`), got {raw!r}."
+            f"`{field_name}` in {location} must be a valid Quint identifier "
+            f"(qualified `::` names allowed; literals and expressions are not), got {raw!r}."
         )
         raise ConfigError(msg)
     return raw
@@ -301,7 +335,7 @@ def _validate_max_steps(raw: object, *, location: str) -> int:
 
 
 def _validate_invariants(raw: object, *, location: str) -> tuple[str, ...]:
-    """Validate a required non-empty list of distinct Quint invariant names."""
+    """Validate a required non-empty list of distinct Quint invariant identifiers."""
     if not isinstance(raw, list) or not raw:
         msg = f"`invariants` in {location} must be a non-empty list of invariant names."
         raise ConfigError(msg)
@@ -313,7 +347,6 @@ def _validate_invariants(raw: object, *, location: str) -> tuple[str, ...]:
             entry,
             field_name="invariants",
             location=location,
-            forbid_comma=True,
         )
         if symbol in seen:
             msg = f"Duplicate invariant {symbol!r} in {location}."
