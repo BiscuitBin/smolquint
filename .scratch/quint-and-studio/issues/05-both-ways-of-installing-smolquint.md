@@ -6,9 +6,9 @@
 
 **Blocked by:** 03 (Tracer bullet: `smolquint init`, a pinned Quint install, and `smolquint check` that typechecks)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A fixture non-Python project runs `init` and `check` through `uvx`, using a locally built wheel
-- [ ] A fixture Python project with smolquint as a dev dependency runs `init` and `check`
-- [ ] Both fixtures run offline in `just check` against the fakes, and for real in the live recipe
-- [ ] The docs show both routes, including `pipx`, with the same commands
+- [x] A fixture non-Python project runs `init` and `check` through `uvx`, using a locally built wheel
+- [x] A fixture Python project with smolquint as a dev dependency runs `init` and `check`
+- [x] Both fixtures run offline in `just check` against the fakes, and for real in the live recipe
+- [x] The docs show both routes, including `pipx`, with the same commands

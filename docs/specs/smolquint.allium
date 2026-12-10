@@ -9,11 +9,17 @@
 --   byte-for-byte passthrough (`quint`), typechecking configured Quint specs
 --   followed by running configured `quint test` targets with a pinned,
 --   checksum-verified Quint binary and Rust evaluator stored in a per-user
---   cache (`check`), and diagnosing host platform, virtualization availability,
---   pinned tool cache status, and runnable features (`doctor` plus the reusable
---   Studio capability check).
+--   cache (`check`), identically whether invoked as a standalone tool (`uvx`
+--   or `pipx`) or as a Python dev dependency, and diagnosing host platform,
+--   virtualization availability, pinned tool cache status, and runnable
+--   features (`doctor` plus the reusable Studio capability check).
 --
 -- Includes
+--   - Two equally supported installation routes (`standalone_tool` via `uvx`
+--     or `pipx` in any project, including non-Python projects, and
+--     `python_dev_dependency` in a Python project) offering the same commands
+--     and sharing the per-user tool cache without writing Python packaging
+--     files into non-Python projects.
 --   - `--version` flag and `version` subcommand (`smolquint <version>`, exit 0).
 --   - `smolquint init`: writes `smolquint.toml` (with a starter `[[tests]]`
 --     target) and a starter spec (`specs/counter.qnt`) that typechecks and has
@@ -60,10 +66,14 @@
 --
 -- Vocabulary
 --   operator: the person or script running `smolquint`.
+--   installation route: how `smolquint` is invoked — either as a standalone
+--     tool (`uvx` or `pipx`) with no project dependency, or as a Python dev
+--     dependency in a project's environment.
 --   installed version: the package version in the distribution's metadata,
 --     also exposed as `smolquint.__version__`.
---   project: the directory containing (or to contain) `smolquint.toml`, or
---     the working directory when running `smolquint quint` outside a project.
+--   project: the directory containing (or to contain) `smolquint.toml`,
+--     whether or not it is a Python project (or absent when running
+--     `smolquint quint` outside any project).
 --   pin set: the single release-shipped table mapping each supported platform
 --     to its pinned Quint binary and Rust evaluator archive versions, HTTPS
 --     URLs, and SHA-256 digests.
@@ -84,6 +94,8 @@
 ------------------------------------------------------------
 -- Enumerations
 ------------------------------------------------------------
+
+enum InstallRoute { standalone_tool | python_dev_dependency }
 
 enum VersionTrigger { version_flag | version_command }
 
@@ -140,10 +152,11 @@ value ArtifactPin {
 -- Entities
 ------------------------------------------------------------
 
--- The person or script running `smolquint`. External in truth, declared
--- internal here because a standalone module with an empty external entity
--- draws an upstream warning under the default gate policy.
-entity Operator {}
+-- The person or script running `smolquint` through one of the supported
+-- installation routes.
+entity Operator {
+    install_route: InstallRoute
+}
 
 -- A host environment probed for platform and hardware virtualization.
 entity HostEnvironment {
@@ -151,8 +164,9 @@ entity HostEnvironment {
     virtualization_available: Boolean
 }
 
--- A project directory managed by `smolquint`.
+-- A project directory managed by `smolquint` (Python or non-Python).
 entity Project {
+    has_python_manifest: Boolean
     has_config: Boolean
     has_starter_spec: Boolean
     starter_path_contained: Boolean
@@ -210,6 +224,7 @@ entity ProjectQuintHome {
 -- One version request and its outcome.
 entity VersionInvocation {
     operator: Operator
+    install_route: InstallRoute
     trigger: VersionTrigger
     line: String
     exit_code: ExitCode
@@ -218,6 +233,7 @@ entity VersionInvocation {
 -- One `smolquint init` invocation and its outcome.
 entity InitInvocation {
     operator: Operator
+    install_route: InstallRoute
     project: Project
     outcome: InitOutcome
     exit_code: ExitCode
@@ -226,6 +242,7 @@ entity InitInvocation {
 -- One `smolquint check` invocation and its outcome.
 entity CheckInvocation {
     operator: Operator
+    install_route: InstallRoute
     project: Project
     outcome: CheckOutcome
     exit_code: ExitCode
@@ -288,6 +305,7 @@ rule PrintVersionFlag {
     when: OperatorRequestsVersionFlag(operator)
     ensures: VersionInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         trigger: version_flag,
         line: format_version_line(installed_version()),
         exit_code: ok
@@ -303,6 +321,7 @@ rule PrintVersionCommand {
     when: OperatorRequestsVersionCommand(operator)
     ensures: VersionInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         trigger: version_command,
         line: format_version_line(installed_version()),
         exit_code: ok
@@ -338,6 +357,7 @@ rule InitProject {
     ensures: project.test_targets = {starter_test}
     ensures: InitInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: created,
         exit_code: ok
@@ -348,8 +368,10 @@ rule InitProject {
         -- `smolquint.toml` (declaring `specs` and a starter `[[tests]]` entry)
         -- using exclusive creation (open mode "x") so concurrent files are
         -- never truncated, rolling back only files created by this invocation
-        -- if the second write fails. Prints created paths to stdout, writes
-        -- nothing to stderr, and exits 0.
+        -- if the second write fails. Works identically in Python and
+        -- non-Python projects without creating a Python manifest or virtual
+        -- environment. Prints created paths to stdout, writes nothing to
+        -- stderr, and exits 0.
 }
 
 rule RefuseInitWhenStarterEscapesProject {
@@ -357,6 +379,7 @@ rule RefuseInitWhenStarterEscapesProject {
     requires: not project.starter_path_contained
     ensures: InitInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: path_error,
         exit_code: failed
@@ -374,6 +397,7 @@ rule RefuseInitWhenConfigOrStarterExists {
     requires: project.has_config or project.has_starter_spec
     ensures: InitInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: refused_existing,
         exit_code: failed
@@ -390,6 +414,7 @@ rule CheckFailsOnInvalidOrEmptyConfig {
     requires: not project.has_config or not project.config_valid or project.specs.count = 0
     ensures: CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: config_error,
         exit_code: failed
@@ -410,6 +435,7 @@ rule CheckFailsOnMissingSpec {
         or (exists t in project.test_targets with not t.spec_exists_on_disk)
     ensures: CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: missing_spec,
         exit_code: failed
@@ -429,6 +455,7 @@ rule CheckFailsOnCacheInsideProject {
     requires: not cache.outside_project or not eval_cache.outside_project or not quint_home.outside_project
     ensures: CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: cache_location_error,
         exit_code: failed
@@ -446,6 +473,7 @@ rule CheckFailsOnUnsupportedPlatform {
     requires: for t in project.test_targets: t.spec_exists_on_disk
     ensures: CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: unsupported_platform,
         exit_code: failed
@@ -604,6 +632,7 @@ rule CheckFailsOnDownloadError {
     ensures: cache.usable = false
     ensures: CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: download_failed,
         exit_code: failed
@@ -624,6 +653,7 @@ rule CheckFailsOnChecksumMismatch {
     requires: not cache.present and not cache.checksum_valid
     ensures: CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: checksum_mismatch,
         exit_code: failed
@@ -639,6 +669,7 @@ rule CheckFailsOnArchiveError {
     requires: not eval_cache.present and not eval_cache.archive_valid
     ensures: CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: archive_error,
         exit_code: failed
@@ -660,6 +691,7 @@ rule CheckPassesWhenAllSpecsAndTestsPass {
     requires: for t in project.test_targets: t.expected_outcome = passed
     ensures: inv = CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: passed,
         exit_code: ok
@@ -685,7 +717,9 @@ rule CheckPassesWhenAllSpecsAndTestsPass {
         -- `quint test --out <fresh.json>` for every configured `[[tests]]`
         -- target using the same cleared child environment (`PATH`, `HOME`,
         -- `TMPDIR`, and the project's pre-populated `QUINT_HOME`). Subsequent
-        -- runs with valid cached tools reuse the cache completely offline.
+        -- runs with valid cached tools — including across installation routes
+        -- — reuse the per-user cache completely offline without downloading
+        -- again.
 }
 
 rule CheckFailsAndReportsEverySpecResult {
@@ -702,6 +736,7 @@ rule CheckFailsAndReportsEverySpecResult {
     requires: exists s in project.specs with s.expected_outcome != passed
     ensures: inv = CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: check_failed,
         exit_code: failed
@@ -736,6 +771,7 @@ rule CheckFailsAndReportsEveryTestResult {
     requires: exists t in project.test_targets with t.expected_outcome != passed
     ensures: inv = CheckInvocation.created(
         operator: operator,
+        install_route: operator.install_route,
         project: project,
         outcome: check_failed,
         exit_code: failed
@@ -1047,6 +1083,11 @@ invariant InstalledQuintHomeRequiresOutsideProject {
         qh.evaluator_installed implies qh.outside_project
 }
 
+invariant SupportedInstallRoutes {
+    for op in Operators:
+        op.install_route = standalone_tool or op.install_route = python_dev_dependency
+}
+
 invariant DoctorExitCodeMatchesCacheErrors {
     for d in DoctorInvocations:
         (not d.has_cache_error and d.exit_code = ok)
@@ -1109,6 +1150,15 @@ surface CliCommands {
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
         CheckStudioCapability(host)
+
+    @guarantee EqualInstallRoutes
+        -- Invoking `smolquint` as a standalone tool (`uvx` or `pipx`,
+        -- including in a non-Python project with no `pyproject.toml`) or as
+        -- a Python project dev dependency exposes the same commands
+        -- (`--version`, `version`, `init`, `check`), produces the same
+        -- config/spec files and exit codes, never creates a Python manifest
+        -- or virtual environment in a non-Python project, and shares the
+        -- per-user tool cache outside the project.
 
     @guarantee VersionLineFormat
         -- Both `smolquint --version` and `smolquint version` print
@@ -1184,6 +1234,7 @@ surface VersionOutput {
     context invocation: VersionInvocation where operator = operator
 
     exposes:
+        invocation.install_route
         invocation.trigger
         invocation.line
         invocation.exit_code
@@ -1194,6 +1245,7 @@ surface InitOutput {
     context invocation: InitInvocation where operator = operator
 
     exposes:
+        invocation.install_route
         invocation.project
         invocation.outcome
         invocation.exit_code
@@ -1204,9 +1256,20 @@ surface CheckOutput {
     context invocation: CheckInvocation where operator = operator
 
     exposes:
+        invocation.install_route
         invocation.project
         invocation.outcome
         invocation.exit_code
+}
+
+surface ProjectStatus {
+    facing operator: Operator
+    context project: Project
+
+    exposes:
+        project.has_python_manifest
+        project.has_config
+        project.has_starter_spec
 }
 
 surface SpecTypecheckOutput {
