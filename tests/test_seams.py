@@ -1,0 +1,378 @@
+# Copyright 2026 Steven Cutting
+"""Offline tests for the downloader and process-runner seams and their fakes."""
+
+import io
+import os
+import signal
+import sys
+import urllib.error
+import urllib.request
+from http.client import HTTPMessage
+from pathlib import Path
+from typing import Self
+
+import pytest
+
+from smolquint.download import HttpsOnlyRedirectHandler, UrllibDownloader
+from smolquint.errors import DownloadError, ToolExecutionError
+from smolquint.fakes import FakeDownloader, FakeProcessRunner
+from smolquint.process import ProcessRequest, ProcessResult, SubprocessRunner
+
+EXPECTED_NONZERO_RC = 7
+REDIRECT_CODE = 302
+
+
+class _StubResponse:
+    """Minimal context-managed response stream for offline UrllibDownloader tests."""
+
+    def __init__(self, payload: bytes) -> None:
+        self._buf = io.BytesIO(payload)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._buf.close()
+
+
+class _StubOpener(urllib.request.OpenerDirector):
+    """OpenerDirector stub that records requests and returns a fixed payload or raises."""
+
+    def __init__(self, payload: bytes | None = None, *, failure: Exception | None = None) -> None:
+        super().__init__()
+        self.payload = payload or b""
+        self.failure = failure
+        self.requests: list[urllib.request.Request] = []
+
+    def open(  # type: ignore[override]
+        self,
+        fullurl: str | urllib.request.Request,
+        data: bytes | None = None,
+        timeout: float | None = None,
+    ) -> _StubResponse:
+        del data, timeout
+        assert isinstance(fullurl, urllib.request.Request)
+        self.requests.append(fullurl)
+        if self.failure is not None:
+            raise self.failure
+        return _StubResponse(self.payload)
+
+
+@pytest.mark.parametrize("bad_url", ["http://example.com/a", "file:///etc/passwd", "ftp://x/y"])
+def test_urllib_downloader_rejects_non_https_urls(tmp_path: Path, bad_url: str) -> None:
+    """UrllibDownloader refuses any URL whose scheme is not `https`."""
+    downloader = UrllibDownloader(opener=_StubOpener(b"never"))
+
+    with pytest.raises(DownloadError, match="HTTPS"):
+        downloader.download(bad_url, tmp_path / "out.bin")
+
+
+def test_https_only_redirect_handler_blocks_downgrade() -> None:
+    """HTTPS-to-HTTP redirects are rejected with DownloadError."""
+    handler = HttpsOnlyRedirectHandler()
+    req = urllib.request.Request("https://example.com/start")
+    headers = HTTPMessage()
+
+    with pytest.raises(DownloadError, match="HTTPS"):
+        handler.redirect_request(
+            req,
+            io.BytesIO(),
+            REDIRECT_CODE,
+            "Found",
+            headers,
+            "http://example.com/downgrade",
+        )
+
+    redirected = handler.redirect_request(
+        req,
+        io.BytesIO(),
+        REDIRECT_CODE,
+        "Found",
+        headers,
+        "https://cdn.example.com/asset",
+    )
+    assert redirected is not None
+    assert redirected.full_url == "https://cdn.example.com/asset"
+
+
+def test_urllib_downloader_streams_payload_and_wraps_errors(tmp_path: Path) -> None:
+    """UrllibDownloader streams chunks to disk and wraps urllib errors in DownloadError."""
+    payload = b"0123456789" * 100
+    opener = _StubOpener(payload)
+    downloader = UrllibDownloader(chunk_size=64, opener=opener)
+    dest = tmp_path / "downloaded.bin"
+
+    downloader.download("https://example.com/tool", dest)
+
+    assert dest.read_bytes() == payload
+    assert len(opener.requests) == 1
+    assert opener.requests[0].headers["User-agent"].startswith("smolquint/")
+
+    failing = UrllibDownloader(opener=_StubOpener(failure=urllib.error.URLError("offline")))
+    with pytest.raises(DownloadError, match="offline"):
+        failing.download("https://example.com/tool", tmp_path / "fail.bin")
+
+    redirect_err = UrllibDownloader(
+        opener=_StubOpener(failure=DownloadError("Refusing non-HTTPS redirect"))
+    )
+    with pytest.raises(DownloadError, match="Refusing non-HTTPS redirect"):
+        redirect_err.download("https://example.com/tool", tmp_path / "fail2.bin")
+
+
+def test_urllib_downloader_default_opener_constructs_cleanly(tmp_path: Path) -> None:
+    """Default UrllibDownloader builds a TLS 1.2+ opener and still rejects HTTP offline."""
+    downloader = UrllibDownloader()
+    with pytest.raises(DownloadError, match="HTTPS"):
+        downloader.download("http://example.invalid/file", tmp_path / "out.bin")
+
+
+def test_subprocess_runner_captures_output_exit_code_cwd_and_clean_env(tmp_path: Path) -> None:
+    """SubprocessRunner runs without a shell, respects cwd/env, and captures stdio."""
+    runner = SubprocessRunner()
+    script = (
+        "import os, pathlib, sys; "
+        "print(pathlib.Path.cwd()); "
+        "print(os.environ.get('SMOLQUINT_TEST_VAR', 'MISSING')); "
+        "print(os.environ.get('AMBIENT_SECRET', 'CLEAN')); "
+        "sys.stderr.write('err-line\\n'); "
+        f"sys.exit({EXPECTED_NONZERO_RC})"
+    )
+
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", script),
+            cwd=tmp_path,
+            env={"SMOLQUINT_TEST_VAR": "hello", "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            timeout_seconds=10.0,
+        )
+    )
+
+    assert result.timed_out is False
+    assert result.returncode == EXPECTED_NONZERO_RC
+    assert result.stdout.splitlines() == [str(tmp_path.resolve()), "hello", "CLEAN"]
+    assert result.stderr == "err-line\n"
+
+
+def test_subprocess_runner_rejects_empty_argv_and_missing_executable() -> None:
+    """Empty argv or a nonexistent executable raises ToolExecutionError."""
+    runner = SubprocessRunner()
+
+    with pytest.raises(ToolExecutionError, match="empty"):
+        runner.run(ProcessRequest(argv=()))
+
+    with pytest.raises(ToolExecutionError, match="Failed to start"):
+        runner.run(ProcessRequest(argv=("/nonexistent/smolquint-missing-bin",)))
+
+
+def test_subprocess_runner_terminates_process_group_on_timeout(tmp_path: Path) -> None:
+    """A timed-out process and its child process group are terminated via SIGTERM."""
+    pid_file = tmp_path / "child.pid"
+    # Spawn a grandchild in the same session, write its PID, then sleep indefinitely.
+    code = (
+        "import pathlib, subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.5)
+
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=0.6,
+        )
+    )
+
+    assert result.timed_out is True
+    assert result.returncode != 0
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Sending signal 0 raises ProcessLookupError once the grandchild is gone.
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_subprocess_runner_escalates_to_sigkill_when_sigterm_ignored() -> None:
+    """If a timed-out process ignores SIGTERM, SubprocessRunner escalates to SIGKILL."""
+    code = (
+        "import signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "sys.stdout.write('armed\\n'); sys.stdout.flush(); "
+        "time.sleep(60)"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.1)
+
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=0.5,
+        )
+    )
+
+    assert result.timed_out is True
+    assert result.returncode == -signal.SIGKILL
+
+
+def test_subprocess_runner_terminates_group_on_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KeyboardInterrupt during communicate tears down the child process group and re-raises."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for Popen monkeypatch.
+
+    observed_pids: list[int] = []
+    real_popen = _subprocess.Popen
+
+    class _InterruptingPopen(_subprocess.Popen[str]):
+        def communicate(
+            self,
+            input: str | None = None,  # noqa: A002  Matches subprocess.Popen.communicate signature.
+            timeout: float | None = None,
+        ) -> tuple[str, str]:
+            del input, timeout
+            observed_pids.append(self.pid)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(_subprocess, "Popen", _InterruptingPopen)
+    try:
+        runner = SubprocessRunner(terminate_grace_seconds=0.5)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(
+                ProcessRequest(
+                    argv=(sys.executable, "-I", "-c", "import time; time.sleep(60)"),
+                    env={"PATH": "/usr/bin:/bin"},
+                )
+            )
+    finally:
+        monkeypatch.setattr(_subprocess, "Popen", real_popen)
+
+    assert len(observed_pids) == 1
+    with pytest.raises(ProcessLookupError):
+        os.kill(observed_pids[0], 0)
+
+
+def test_subprocess_runner_kills_group_when_leader_exits_before_descendant(
+    tmp_path: Path,
+) -> None:
+    """If leader exits while a descendant ignores SIGTERM and holds pipes, SIGKILL clears group."""
+    import time  # noqa: PLC0415  Local import for elapsed bound assertion.
+
+    pid_file = tmp_path / "descendant.pid"
+    descendant_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    leader_code = (
+        "import pathlib, subprocess, sys; "
+        f"child = subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}]); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.15, drain_timeout_seconds=0.5)
+
+    start = time.monotonic()
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", leader_code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=0.4,
+        )
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.timed_out is True
+    assert elapsed < 3.0  # noqa: PLR2004  Upper bound proving we did not block for 60s.
+    assert pid_file.is_file()
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(descendant_pid, 0)
+
+
+def test_subprocess_runner_bounds_final_pipe_drain_on_escaped_descendant(
+    tmp_path: Path,
+) -> None:
+    """Final pipe drain is bounded even if a descendant escaped the process group."""
+    import contextlib  # noqa: PLC0415  Local import for test cleanup.
+    import time  # noqa: PLC0415  Local import for elapsed bound assertion.
+
+    pid_file = tmp_path / "escaped.pid"
+    leader_code = (
+        "import pathlib, subprocess, sys; "
+        "child = subprocess.Popen("
+        "[sys.executable, '-I', '-c', 'import time; time.sleep(60)'], "
+        "start_new_session=True); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.1, drain_timeout_seconds=0.15)
+
+    try:
+        start = time.monotonic()
+        result = runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", leader_code),
+                env={"PATH": "/usr/bin:/bin"},
+                timeout_seconds=0.35,
+            )
+        )
+        elapsed = time.monotonic() - start
+
+        assert result.timed_out is True
+        assert elapsed < 3.0  # noqa: PLR2004  Upper bound proving drain did not hang.
+    finally:
+        if pid_file.is_file():
+            escaped_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(escaped_pid, signal.SIGKILL)
+
+
+def test_subprocess_runner_cleans_up_lingering_descendant_after_normal_exit(
+    tmp_path: Path,
+) -> None:
+    """A descendant that closes stdio and ignores SIGTERM is cleaned up after leader exits."""
+    pid_file = tmp_path / "lingering.pid"
+    descendant_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    leader_code = (
+        "import pathlib, subprocess, sys; "
+        f"child = subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+        "print('leader-done')"
+    )
+    runner = SubprocessRunner(terminate_grace_seconds=0.15)
+
+    result = runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", leader_code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=5.0,
+        )
+    )
+
+    assert result.timed_out is False
+    assert result.returncode == 0
+    assert result.stdout == "leader-done\n"
+    assert pid_file.is_file()
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(descendant_pid, 0)
+
+
+def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) -> None:
+    """In-memory fakes record every call and handle default, scripted, and missing cases."""
+    downloader = FakeDownloader({"https://example.invalid/ok": b"abc"})
+    dest = tmp_path / "ok.bin"
+    downloader.download("https://example.invalid/ok", dest)
+    assert dest.read_bytes() == b"abc"
+    assert len(downloader.calls) == 1
+
+    with pytest.raises(DownloadError, match="Unexpected download URL"):
+        downloader.download("https://example.invalid/unknown", tmp_path / "missing.bin")
+
+    default_runner = FakeProcessRunner()
+    res = default_runner.run(ProcessRequest(argv=("quint", "--version")))
+    assert res == ProcessResult(returncode=0, stdout="", stderr="")
+    assert len(default_runner.calls) == 1

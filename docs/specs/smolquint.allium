@@ -3,23 +3,44 @@
 -- smolquint — the root module: the `smolquint` command
 --
 -- Scope
---   The existing command-line behaviour of `smolquint`: reporting the
---   installed package version via `--version` or the `version` subcommand.
+--   The command-line behaviour of `smolquint`: reporting the installed package
+--   version (`--version` / `version`), initializing a project (`init`), and
+--   typechecking configured Quint specs with a pinned, checksum-verified Quint
+--   binary stored in a per-user cache (`check`).
 --
 -- Includes
---   The `--version` flag and `version` subcommand, the printed version line
---   (`smolquint <version>`), and exit code 0.
+--   - `--version` flag and `version` subcommand (`smolquint <version>`, exit 0).
+--   - `smolquint init`: writes `smolquint.toml` and a starter spec that
+--     typechecks using exclusive creation (never truncating concurrent files,
+--     rolling back only files created by the current run on failure), enforces
+--     project containment on the starter spec path, and refuses to overwrite an
+--     existing config or starter spec.
+--   - `smolquint check`: validates `smolquint.toml` (including UTF-8 and NUL
+--     checks) and configured spec paths, refuses cache directories inside the
+--     project root, resolves the shipped Quint pin for the host platform (Linux
+--     x86_64 or macOS arm64), verifies downloads by SHA-256 into a per-user
+--     cache (recovering corrupt or non-regular cached entries by removing and
+--     re-downloading, and reusing valid concurrently published entries), reuses
+--     cached binaries on subsequent runs, and checks every configured spec,
+--     reporting each typecheck failure or per-spec tool error (launch failure,
+--     timeout, or signal exit) against its spec.
 --
 -- Excludes
---   Help output, usage errors, argument parsing mechanics, and future product
---   behaviour that is not yet specified.
+--   Help output, usage errors, argument parsing mechanics, `quint` passthrough,
+--   spec tests, `doctor`, Apalache verification, Quint Studio, and VM behaviour.
 --
 -- Vocabulary
 --   operator: the person or script running `smolquint`.
 --   installed version: the package version in the distribution's metadata,
 --     also exposed as `smolquint.__version__`.
+--   project: the directory containing (or to contain) `smolquint.toml`.
+--   pin set: the single release-shipped table mapping each supported platform
+--     to its pinned Quint version, HTTPS URL, and SHA-256 digest.
+--   per-user cache: a user-scoped directory outside any project or worktree,
+--     keyed by tool, version, platform, and SHA-256 checksum.
 --
--- Black box functions (pure): installed_version, format_version_line.
+-- Black box functions (pure): installed_version, format_version_line,
+-- starter_spec_path, shipped_quint_pin, verify_sha256.
 -- Their contracts are stated where they are used.
 
 ------------------------------------------------------------
@@ -28,7 +49,34 @@
 
 enum VersionTrigger { version_flag | version_command }
 
-enum ExitCode { ok }
+enum ExitCode { ok | failed }
+
+enum Platform { linux_x86_64 | darwin_arm64 }
+
+enum InitOutcome { created | refused_existing | path_error }
+
+enum SpecOutcome { passed | typecheck_failed | tool_error }
+
+enum CheckOutcome {
+    passed
+    | check_failed
+    | config_error
+    | missing_spec
+    | cache_location_error
+    | unsupported_platform
+    | download_failed
+    | checksum_mismatch
+}
+
+------------------------------------------------------------
+-- Value types
+------------------------------------------------------------
+
+value ArtifactPin {
+    platform: Platform
+    version: String
+    sha256: String
+}
 
 ------------------------------------------------------------
 -- Entities
@@ -39,12 +87,62 @@ enum ExitCode { ok }
 -- draws an upstream warning under the default gate policy.
 entity Operator {}
 
+-- A project directory managed by `smolquint`.
+entity Project {
+    has_config: Boolean
+    has_starter_spec: Boolean
+    starter_path_contained: Boolean
+    config_valid: Boolean
+    specs: Set<SpecFile>
+}
+
+-- A Quint specification path declared in `smolquint.toml`.
+entity SpecFile {
+    project: Project
+    relative_path: String
+    exists_on_disk: Boolean
+    expected_outcome: SpecOutcome
+}
+
+-- A per-user cached Quint binary keyed by version, platform, and SHA-256.
+entity CachedQuint {
+    pin: ArtifactPin
+    outside_project: Boolean
+    present: Boolean
+    usable: Boolean
+    checksum_valid: Boolean
+    download_count: Integer
+}
+
 -- One version request and its outcome.
 entity VersionInvocation {
     operator: Operator
     trigger: VersionTrigger
     line: String
     exit_code: ExitCode
+}
+
+-- One `smolquint init` invocation and its outcome.
+entity InitInvocation {
+    operator: Operator
+    project: Project
+    outcome: InitOutcome
+    exit_code: ExitCode
+}
+
+-- One `smolquint check` invocation and its outcome.
+entity CheckInvocation {
+    operator: Operator
+    project: Project
+    outcome: CheckOutcome
+    exit_code: ExitCode
+}
+
+-- Per-spec result emitted during a `smolquint check` run.
+entity SpecTypecheckResult {
+    invocation: CheckInvocation
+    spec: SpecFile
+    outcome: SpecOutcome
 }
 
 ------------------------------------------------------------
@@ -80,6 +178,274 @@ rule PrintVersionCommand {
         -- newline to stdout, writes nothing to stderr, and exits 0.
 }
 
+rule InitProject {
+    when: OperatorRunsInit(operator, project)
+    requires: project.starter_path_contained
+    requires: not project.has_config
+    requires: not project.has_starter_spec
+    ensures: project.has_config = true
+    ensures: project.has_starter_spec = true
+    ensures: project.config_valid = true
+    ensures: starter = SpecFile.created(
+        project: project,
+        relative_path: starter_spec_path(),
+        exists_on_disk: true,
+        expected_outcome: passed
+    )
+    ensures: project.specs = {starter}
+    ensures: InitInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: created,
+        exit_code: ok
+    )
+
+    @guidance
+        -- Writes `specs/counter.qnt` and `smolquint.toml` using exclusive
+        -- creation (open mode "x") so concurrent files are never truncated,
+        -- rolling back only files created by this invocation if the second
+        -- write fails. Prints created paths to stdout, writes nothing to
+        -- stderr, and exits 0.
+}
+
+rule RefuseInitWhenStarterEscapesProject {
+    when: OperatorRunsInit(operator, project)
+    requires: not project.starter_path_contained
+    ensures: InitInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: path_error,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Refuses before creating directories or writing files when the
+        -- starter spec path (for example via a `specs` symlink) resolves
+        -- outside the project root.
+}
+
+rule RefuseInitWhenConfigOrStarterExists {
+    when: OperatorRunsInit(operator, project)
+    requires: project.starter_path_contained
+    requires: project.has_config or project.has_starter_spec
+    ensures: InitInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: refused_existing,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Refuses to overwrite an existing `smolquint.toml` or starter spec,
+        -- leaves existing files untouched, writes a clear error to stderr,
+        -- and exits 1.
+}
+
+rule CheckFailsOnInvalidOrEmptyConfig {
+    when: OperatorRunsCheck(operator, project, platform, cache)
+    requires: not project.has_config or not project.config_valid or project.specs.count = 0
+    ensures: CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: config_error,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Fails before downloading or running Quint when `smolquint.toml` is
+        -- missing, invalid UTF-8, malformed TOML, uses an unsupported
+        -- schema_version or unknown keys, has invalid/NUL/escaping/duplicate
+        -- spec paths, or configures no specs.
+}
+
+rule CheckFailsOnMissingSpec {
+    when: OperatorRunsCheck(operator, project, platform, cache)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: exists s in project.specs with not s.exists_on_disk
+    ensures: CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: missing_spec,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Fails before downloading or running Quint when any configured spec
+        -- file is missing on disk, naming each missing spec on stderr.
+}
+
+rule CheckFailsOnCacheInsideProject {
+    when: OperatorRunsCheck(operator, project, platform, cache)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    requires: not cache.outside_project
+    ensures: CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: cache_location_error,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Refuses a cache directory that resolves inside the project root
+        -- (for example `SMOLQUINT_CACHE_DIR=.cache`) before downloading.
+}
+
+rule CheckFailsOnUnsupportedPlatform {
+    when: OperatorRunsCheckUnsupportedPlatform(operator, project)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    ensures: CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: unsupported_platform,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Fails with a clear error when the host platform is neither Linux
+        -- x86_64 nor macOS arm64.
+}
+
+rule RecoverCorruptCacheEntry {
+    when: EvictCorruptCachedQuint(cache)
+    requires: cache.outside_project
+    requires: cache.present and not cache.checksum_valid
+    ensures: cache.present = false
+    ensures: cache.usable = false
+
+    @guidance
+        -- When the managed cache entry is a symlink, a non-regular file, or
+        -- fails SHA-256 verification, remove it without chmodding through a
+        -- symlink and treat it as a cache miss so a fresh verified download
+        -- can recover.
+}
+
+rule DownloadPinnedQuintSucceeds {
+    when: DownloadPinnedQuint(cache, downloaded_sha256)
+    requires: cache.outside_project
+    requires: not cache.present
+    requires: verify_sha256(downloaded_sha256, cache.pin.sha256)
+    ensures: cache.present = true
+    ensures: cache.usable = true
+    ensures: cache.checksum_valid = true
+    ensures: cache.download_count = cache.download_count + 1
+
+    @guidance
+        -- Downloads the pinned Quint binary into a private staging file in the
+        -- per-user cache, verifies its SHA-256 against the shipped pin, marks
+        -- it executable, and atomically moves it into the version+checksum
+        -- cache path. Nothing is written into the project or worktree.
+}
+
+rule DownloadPinnedQuintChecksumMismatch {
+    when: DownloadPinnedQuint(cache, downloaded_sha256)
+    requires: cache.outside_project
+    requires: not cache.present
+    requires: not verify_sha256(downloaded_sha256, cache.pin.sha256)
+    ensures: cache.present = false
+    ensures: cache.usable = false
+    ensures: cache.checksum_valid = false
+    ensures: cache.download_count = cache.download_count + 1
+
+    @guidance
+        -- Deletes the staged download on SHA-256 mismatch and fails without
+        -- leaving a usable or partial file in the cache.
+}
+
+rule CheckFailsOnDownloadError {
+    when: OperatorCheckDownloadFails(operator, project, cache)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    requires: cache.outside_project
+    requires: not cache.present
+    ensures: cache.present = false
+    ensures: cache.usable = false
+    ensures: CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: download_failed,
+        exit_code: failed
+    )
+
+    @guidance
+        -- If a download fails after another process concurrently published a
+        -- valid binary at the target path, reuse that valid binary instead of
+        -- failing; otherwise fail without leaving a partial file.
+}
+
+rule CheckFailsOnChecksumMismatch {
+    when: OperatorCheckChecksumFails(operator, project, cache)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    requires: cache.outside_project
+    requires: not cache.present and not cache.checksum_valid
+    ensures: CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: checksum_mismatch,
+        exit_code: failed
+    )
+}
+
+rule CheckPassesWhenAllSpecsTypecheck {
+    when: OperatorRunsCheck(operator, project, platform, cache)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    requires: cache.outside_project
+    requires: cache.pin = shipped_quint_pin(platform)
+    requires: cache.present and cache.usable and cache.checksum_valid
+    requires: for s in project.specs: s.expected_outcome = passed
+    ensures: inv = CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: passed,
+        exit_code: ok
+    )
+    ensures:
+        for s in project.specs:
+            SpecTypecheckResult.created(
+                invocation: inv,
+                spec: s,
+                outcome: passed
+            )
+
+    @guidance
+        -- Runs `quint typecheck` with a cleared child environment containing
+        -- only normalized `PATH`, `HOME`, `TMPDIR`, and `QUINT_HOME` paths
+        -- against every configured spec. Subsequent runs with a valid cached
+        -- binary reuse the cache without downloading again.
+}
+
+rule CheckFailsAndReportsEverySpecResult {
+    when: OperatorRunsCheck(operator, project, platform, cache)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    requires: for s in project.specs: s.exists_on_disk
+    requires: cache.outside_project
+    requires: cache.pin = shipped_quint_pin(platform)
+    requires: cache.present and cache.usable and cache.checksum_valid
+    requires: exists s in project.specs with s.expected_outcome != passed
+    ensures: inv = CheckInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: check_failed,
+        exit_code: failed
+    )
+    ensures:
+        for s in project.specs:
+            SpecTypecheckResult.created(
+                invocation: inv,
+                spec: s,
+                outcome: s.expected_outcome
+            )
+
+    @guidance
+        -- Never aborts early on a spec failure or per-spec tool error:
+        -- typechecks every configured spec and reports each typecheck failure,
+        -- launch failure, timeout, or signal termination against its spec
+        -- path with its cause, exiting 1.
+}
+
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
@@ -87,6 +453,23 @@ rule PrintVersionCommand {
 invariant VersionExitsOk {
     for v in VersionInvocations:
         v.exit_code = ok
+}
+
+invariant InitOutcomeMatchesExitCode {
+    for i in InitInvocations:
+        (i.outcome = created and i.exit_code = ok)
+        or (i.outcome != created and i.exit_code = failed)
+}
+
+invariant CheckOutcomeMatchesExitCode {
+    for c in CheckInvocations:
+        (c.outcome = passed and c.exit_code = ok)
+        or (c.outcome != passed and c.exit_code = failed)
+}
+
+invariant UsableCacheRequiresValidChecksum {
+    for c in CachedQuints:
+        c.usable implies (c.outside_project and c.present and c.checksum_valid)
 }
 
 ------------------------------------------------------------
@@ -99,6 +482,13 @@ surface CliCommands {
     provides:
         OperatorRequestsVersionFlag(operator)
         OperatorRequestsVersionCommand(operator)
+        OperatorRunsInit(operator, project)
+        OperatorRunsCheck(operator, project, platform, cache)
+        OperatorRunsCheckUnsupportedPlatform(operator, project)
+        EvictCorruptCachedQuint(cache)
+        DownloadPinnedQuint(cache, downloaded_sha256)
+        OperatorCheckDownloadFails(operator, project, cache)
+        OperatorCheckChecksumFails(operator, project, cache)
 
     @guarantee VersionLineFormat
         -- Both `smolquint --version` and `smolquint version` print
@@ -108,6 +498,28 @@ surface CliCommands {
     @guarantee VersionExitCode
         -- Both `smolquint --version` and `smolquint version` exit with
         -- status 0.
+
+    @guarantee InitNonDestructive
+        -- `smolquint init` enforces project containment on the starter spec
+        -- path, creates files exclusively without truncating concurrent files,
+        -- rolls back only its own files on partial failure, never overwrites
+        -- an existing `smolquint.toml` or starter spec, and creates a starter
+        -- spec that passes `quint typecheck`.
+
+    @guarantee PinnedCacheIsolation
+        -- `smolquint check` refuses cache directories resolving inside the
+        -- project root, uses only the single release-shipped Quint pin set
+        -- (macOS arm64 and Linux x86_64), verifies downloads by SHA-256 before
+        -- use without leaving a usable file on mismatch, recovers corrupt or
+        -- non-regular cached entries by removing and re-downloading, reuses
+        -- valid cached (or concurrently published) entries, and stores
+        -- downloads only in the per-user cache.
+
+    @guarantee CheckReportsEverySpec
+        -- `smolquint check` fails when no specs are configured or any
+        -- configured spec is missing, and otherwise runs every configured spec
+        -- and reports each typecheck failure or per-spec tool error (launch
+        -- error, timeout, or signal termination) against its spec.
 }
 
 surface VersionOutput {
@@ -118,4 +530,47 @@ surface VersionOutput {
         invocation.trigger
         invocation.line
         invocation.exit_code
+}
+
+surface InitOutput {
+    facing operator: Operator
+    context invocation: InitInvocation where operator = operator
+
+    exposes:
+        invocation.project
+        invocation.outcome
+        invocation.exit_code
+}
+
+surface CheckOutput {
+    facing operator: Operator
+    context invocation: CheckInvocation where operator = operator
+
+    exposes:
+        invocation.project
+        invocation.outcome
+        invocation.exit_code
+}
+
+surface SpecTypecheckOutput {
+    facing operator: Operator
+    context result: SpecTypecheckResult where invocation.operator = operator
+
+    exposes:
+        result.invocation
+        result.spec
+        result.outcome
+}
+
+surface CacheStatus {
+    facing operator: Operator
+    context cache: CachedQuint
+
+    exposes:
+        cache.pin
+        cache.outside_project
+        cache.present
+        cache.usable
+        cache.checksum_valid
+        cache.download_count
 }

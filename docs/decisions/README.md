@@ -45,3 +45,7 @@ Add the new record to the index below.
 | [0009](0009-vulnerability-audit-and-renovate.md) | Vulnerability auditing (`uv audit`) and Renovate configuration |
 | [0010](0010-pypi-release-workflow.md) | PyPI release workflow, trusted publishing, and release guards |
 | [0011](0011-quint-java-apalache-toolchain.md) | Acquiring and running Quint, Java, and Apalache (standalone binary, Temurin 21 JRE, `QUINT_HOME`, exit codes + `--out` JSON) |
+| [0012](0012-smolquint-toml-config.md) | `smolquint.toml` as the project configuration file |
+| [0013](0013-per-user-tool-cache.md) | Per-user tool cache keyed by version and checksum |
+| [0014](0014-single-shipped-pin-set.md) | One shipped pin set per release |
+| [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes |
