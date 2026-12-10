@@ -313,6 +313,11 @@ class _ParseCase:
             has_trace=True,
         ),
         _ParseCase(
+            returncode=0,
+            content=json.dumps({"stage": "verifying", "status": "observed", "reached": [123]}),
+            status=QuintVerifyStatus.TOOL_ERROR,
+        ),
+        _ParseCase(
             returncode=1,
             content=json.dumps(
                 {
@@ -2305,3 +2310,320 @@ def test_verify_supervised_quint_stops_and_times_out_when_deadline_expires(
     assert "quint verify timed out" in res.detail
     assert len(quint_handles) == 1
     assert quint_handles[0].terminated is True
+
+
+def test_verify_workspace_subdir_oserror_becomes_per_instance_tool_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OSError creating scratch `home`/`tmp`/`cwd` becomes a per-instance TOOL_ERROR."""
+    project = _make_project(tmp_path, "")
+    jre_bin = tmp_path / "jre-bin"
+    jre_bin.mkdir()
+    quint_home, apalache_mc = _make_fake_apalache_mc(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_bin = tmp_path / "quint"
+    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+    inst = VerifyInstanceConfig(
+        name="subdir_err",
+        spec=Path("specs/counter.qnt"),
+        main="counter",
+        init="init",
+        step="step",
+        max_steps=1,
+        invariants=("ok",),
+        timeout_seconds=10.0,
+    )
+
+    real_mkdir = Path.mkdir
+
+    def fail_home_mkdir(
+        self: Path,
+        mode: int = 0o777,
+        *,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        if self.name == "home" and self.parent.name.startswith("smolquint-verify-"):
+            msg = "read-only scratch fs"
+            raise OSError(msg)
+        real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", fail_home_mkdir)
+    res = verify_instance(
+        toolchain=VerifyToolchain(
+            quint_binary=quint_bin,
+            quint_home=quint_home,
+            java_bin_dir=jre_bin,
+            apalache_mc=apalache_mc,
+            apalache_version="0.62.4",
+        ),
+        project_root=project,
+        instance=inst,
+        runner=_VerifyFakeRunner(),
+        port_allocator=FakePortAllocator([46_200]),
+    )
+    assert res.outcome is VerifyOutcome.TOOL_ERROR
+    assert res.detail is not None
+    assert "temporary workspace setup failed" in res.detail
+    assert "read-only scratch fs" in res.detail
+
+
+def test_verify_readiness_deadline_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover deadline expiry before first readiness poll and immediately after readiness."""
+    project = _make_project(tmp_path, "")
+    jre_bin = tmp_path / "jre-bin"
+    jre_bin.mkdir()
+    quint_home, apalache_mc = _make_fake_apalache_mc(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_bin = tmp_path / "quint"
+    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+    inst = VerifyInstanceConfig(
+        name="ready_edge",
+        spec=Path("specs/counter.qnt"),
+        main="counter",
+        init="init",
+        step="step",
+        max_steps=1,
+        invariants=("ok",),
+        timeout_seconds=5.0,
+    )
+    toolchain = VerifyToolchain(
+        quint_binary=quint_bin,
+        quint_home=quint_home,
+        java_bin_dir=jre_bin,
+        apalache_mc=apalache_mc,
+        apalache_version="0.62.4",
+    )
+
+    # Case 1: Server spawn consumes the full deadline -> first poll sees remaining <= 0, alive.
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def slow_start(_request: ProcessRequest) -> FakeManagedProcess:
+        now[0] += 6.0
+        return FakeManagedProcess(owned_ports=set())
+
+    res1 = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=_VerifyFakeRunner(server_handler=slow_start),
+        port_allocator=FakePortAllocator([46_201]),
+    )
+    assert res1.outcome is VerifyOutcome.TOOL_ERROR
+    assert res1.detail is not None
+    assert "Apalache server timed out" in res1.detail
+
+    # Case 2: Readiness probe returns True just as deadline expires -> times out before Quint.
+    now[0] = 2000.0
+
+    class _JustInTimeReadyServer(FakeManagedProcess):
+        def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
+            del port, timeout_seconds
+            now[0] += 6.0
+            return True
+
+    def ready_at_expiry(request: ProcessRequest) -> FakeManagedProcess:
+        port = int(_extract_flag(request.argv, "--port="))
+        return _JustInTimeReadyServer(owned_ports={port})
+
+    res2 = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=_VerifyFakeRunner(server_handler=ready_at_expiry),
+        port_allocator=FakePortAllocator([46_202]),
+    )
+    assert res2.outcome is VerifyOutcome.TOOL_ERROR
+    assert res2.detail is not None
+    assert "Apalache server timed out" in res2.detail
+
+
+def _make_edge_toolchain(tmp_path: Path) -> tuple[Path, VerifyToolchain, VerifyInstanceConfig]:
+    """Create a minimal project, fake toolchain, and single instance for supervision edge tests."""
+    project = _make_project(tmp_path, "")
+    jre_bin = tmp_path / "jre-bin"
+    jre_bin.mkdir()
+    quint_home, apalache_mc = _make_fake_apalache_mc(tmp_path, "#!/bin/sh\nexit 0\n")
+    quint_bin = tmp_path / "quint"
+    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+    inst = VerifyInstanceConfig(
+        name="sup_edge",
+        spec=Path("specs/counter.qnt"),
+        main="counter",
+        init="init",
+        step="step",
+        max_steps=1,
+        invariants=("ok",),
+        timeout_seconds=5.0,
+    )
+    toolchain = VerifyToolchain(
+        quint_binary=quint_bin,
+        quint_home=quint_home,
+        java_bin_dir=jre_bin,
+        apalache_mc=apalache_mc,
+        apalache_version="0.62.4",
+    )
+    return project, toolchain, inst
+
+
+def test_verify_supervision_detects_server_exit_during_quint_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Server exit observed right after Quint exits is reported as a server crash."""
+    project, toolchain, inst = _make_edge_toolchain(tmp_path)
+    monkeypatch.setattr(time, "monotonic", lambda: 3000.0)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _DieOnQuintTerminate(FakeManagedProcess):
+        def __init__(self, server_ref: list[FakeManagedProcess]) -> None:
+            super().__init__(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
+            self._server_ref = server_ref
+
+        def terminate(self) -> ProcessResult:
+            self._server_ref[0]._exit_result = ProcessResult(  # noqa: SLF001  Scripted crash.
+                returncode=1,
+                stdout="",
+                stderr="late server exit",
+            )
+            return super().terminate()
+
+    srv_ref: list[FakeManagedProcess] = []
+
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
+        if len(request.argv) > 1 and request.argv[1] == "server":
+            srv = FakeManagedProcess(owned_ports={int(_extract_flag(request.argv, "--port="))})
+            srv_ref[:] = [srv]
+            return srv
+        return _DieOnQuintTerminate(srv_ref)
+
+    res = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=FakeProcessRunner(start_handler=dispatch),
+        port_allocator=FakePortAllocator([46_210]),
+    )
+    assert res.outcome is VerifyOutcome.TOOL_ERROR
+    assert res.detail is not None
+    assert "Apalache server exited 1 during verification" in res.detail
+
+
+def test_verify_supervision_deadline_expiry_during_quint_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deadline expiry observed while collecting a completed Quint process reports timeout."""
+    project, toolchain, inst = _make_edge_toolchain(tmp_path)
+    now = [4000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _ExpireOnTerminateQuint(FakeManagedProcess):
+        def terminate(self) -> ProcessResult:
+            now[0] += 6.0
+            return super().terminate()
+
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
+        if len(request.argv) > 1 and request.argv[1] == "server":
+            return FakeManagedProcess(owned_ports={int(_extract_flag(request.argv, "--port="))})
+        return _ExpireOnTerminateQuint(
+            exit_result=ProcessResult(returncode=0, stdout="", stderr="")
+        )
+
+    res = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=FakeProcessRunner(start_handler=dispatch),
+        port_allocator=FakePortAllocator([46_211]),
+    )
+    assert res.outcome is VerifyOutcome.TOOL_ERROR
+    assert res.detail is not None
+    assert "quint verify timed out" in res.detail
+
+
+def test_verify_supervision_server_exit_discovered_by_final_port_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the final ownership probe fails because the server died, report the server exit."""
+    project, toolchain, inst = _make_edge_toolchain(tmp_path)
+    monkeypatch.setattr(time, "monotonic", lambda: 5000.0)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _DieDuringFinalProbeServer(FakeManagedProcess):
+        def __init__(self, port: int) -> None:
+            super().__init__(owned_ports={port})
+            self._probes = 0
+
+        def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
+            del port, timeout_seconds
+            self._probes += 1
+            if self._probes == 1:
+                return True
+            self._exit_result = ProcessResult(returncode=137, stdout="", stderr="oom")
+            return False
+
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
+        if len(request.argv) > 1 and request.argv[1] == "server":
+            return _DieDuringFinalProbeServer(int(_extract_flag(request.argv, "--port=")))
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
+
+    res = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=FakeProcessRunner(start_handler=dispatch),
+        port_allocator=FakePortAllocator([46_212]),
+    )
+    assert res.outcome is VerifyOutcome.TOOL_ERROR
+    assert res.detail is not None
+    assert "Apalache server exited 137 during verification" in res.detail
+
+
+def test_verify_supervision_periodic_recheck_advances_past_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Periodic ownership recheck that succeeds while exhausting the deadline still times out."""
+    project, toolchain, inst = _make_edge_toolchain(tmp_path)
+    now = [6000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _SlowPeriodicProbeServer(FakeManagedProcess):
+        def __init__(self, port: int) -> None:
+            super().__init__(owned_ports={port})
+            self._probes = 0
+
+        def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
+            del port, timeout_seconds
+            self._probes += 1
+            if self._probes > 1:
+                now[0] += 6.0
+            return True
+
+    class _AdvancingQuint(FakeManagedProcess):
+        def poll(self) -> int | None:
+            now[0] += 0.3
+            return super().poll()
+
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
+        if len(request.argv) > 1 and request.argv[1] == "server":
+            return _SlowPeriodicProbeServer(int(_extract_flag(request.argv, "--port=")))
+        return _AdvancingQuint()
+
+    res = verify_instance(
+        toolchain=toolchain,
+        project_root=project,
+        instance=inst,
+        runner=FakeProcessRunner(start_handler=dispatch),
+        port_allocator=FakePortAllocator([46_213]),
+    )
+    assert res.outcome is VerifyOutcome.TOOL_ERROR
+    assert res.detail is not None
+    assert "quint verify timed out" in res.detail

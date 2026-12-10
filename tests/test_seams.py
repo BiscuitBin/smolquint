@@ -25,6 +25,7 @@ from smolquint.process import (
     ProcessResult,
     StdioMode,
     SubprocessRunner,
+    _linux_pgid_owns_tcp_port,
     _lsof_pgid_owns_tcp_port,
     _pgid_owns_tcp_port,
     cancellation_scope,
@@ -768,18 +769,74 @@ def test_subprocess_runner_start_verifies_tcp_port_ownership_and_terminates() ->
             result = handle.terminate()
 
         assert result.returncode != 0
+        assert handle.poll() == result.returncode
+        assert handle.owns_tcp_port(port) is False
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
 
 
-def test_lsof_port_ownership_fallback_uses_abs_path_capped_timeout_and_reports_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MacOS `lsof` fallback uses `/usr/sbin/lsof`, caps timeout, and raises on launch failure."""
-    import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess monkeypatch.
+def test_linux_proc_port_ownership_probe_works_on_any_host(tmp_path: Path) -> None:
+    """Linux `/proc` ownership probe is testable on any host via injected `proc_root`."""
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "net").mkdir(parents=True)
+    port = 43_210
+    port_hex = f"{port:04X}"
+    other_hex = f"{port + 1:04X}"
+    # Include header, short line, non-LISTEN (01), wrong port, zero inode, and valid inode.
+    (fake_proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr "
+        "tm->when retrnsmt uid timeout inode\n"
+        "short line\n"
+        f"   0: 0100007F:{port_hex} 00000000:0000 01 0:0 0:0 0 1000 0 11111 1\n"
+        f"   1: 0100007F:{other_hex} 00000000:0000 0A 0:0 0:0 0 1000 0 22222 1\n"
+        f"   2: 0100007F:{port_hex} 00000000:0000 0A 0:0 0:0 0 1000 0 0 1\n"
+        f"   3: 0100007F:{port_hex} 00000000:0000 0A 0:0 0:0 0 1000 0 54321 1\n",
+        encoding="utf-8",
+    )
+    # Intentionally omit `net/tcp6` to exercise `OSError` continuation on missing proc table.
 
-    my_pid = os.getpid()
-    my_pgid = os.getpgid(my_pid)
+    (fake_proc / "self").mkdir()  # Non-digit entry skipped.
+    # PID 101: wrong process group.
+    (fake_proc / "101" / "fd").mkdir(parents=True)
+    (fake_proc / "101" / "fd" / "3").symlink_to("socket:[54321]")
+    # PID 102: matching pgid, but missing `fd/` directory -> OSError handled cleanly.
+    (fake_proc / "102").mkdir()
+    # PID 103: matching pgid, regular file in `fd/` (readlink OSError) + non-matching socket.
+    (fake_proc / "103" / "fd").mkdir(parents=True)
+    (fake_proc / "103" / "fd" / "3").write_text("not-a-symlink", encoding="utf-8")
+    (fake_proc / "103" / "fd" / "4").symlink_to("socket:[99999]")
+    # PID 104: matching pgid and holds the listening socket inode!
+    (fake_proc / "104" / "fd").mkdir(parents=True)
+    (fake_proc / "104" / "fd" / "5").symlink_to("socket:[54321]")
+
+    pgids = {101: 999, 102: 42, 103: 42, 104: 42}
+
+    assert _pgid_owns_tcp_port(42, port, proc_root=fake_proc, getpgid_fn=pgids.__getitem__) is True
+    assert (
+        _pgid_owns_tcp_port(777, port, proc_root=fake_proc, getpgid_fn=pgids.__getitem__) is False
+    )
+    # Port with no listening inodes returns False before walking proc_root.
+    assert (
+        _linux_pgid_owns_tcp_port(42, port + 99, proc_root=fake_proc, getpgid_fn=pgids.__getitem__)
+        is False
+    )
+    # Unreadable/missing `proc_root` returns False gracefully when `net/tcp` has an inode.
+    assert (
+        _linux_pgid_owns_tcp_port(
+            42,
+            port,
+            proc_root=tmp_path / "missing-proc",
+            proc_net_files=(fake_proc / "net" / "tcp",),
+            getpgid_fn=pgids.__getitem__,
+        )
+        is False
+    )
+
+
+def test_lsof_port_ownership_fallback_uses_abs_path_capped_timeout_and_reports_errors() -> None:
+    """MacOS `lsof` fallback uses `/usr/sbin/lsof`, caps timeout, and raises on launch failure."""
+    import subprocess as _subprocess  # noqa: PLC0415  Local alias for subprocess error types.
+
     recorded_calls: list[tuple[object, object]] = []
 
     def fake_lsof_match(
@@ -790,17 +847,58 @@ def test_lsof_port_ownership_fallback_uses_abs_path_capped_timeout_and_reports_e
         return _subprocess.CompletedProcess(
             args=["/usr/sbin/lsof"],
             returncode=0,
-            stdout=f"p{my_pid}\nn127.0.0.1:8822\n",
+            stdout="n127.0.0.1:8822\npnotanumber\np500\np600\n",
             stderr="",
         )
 
-    monkeypatch.setattr(_subprocess, "run", fake_lsof_match)
-    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=0.35) is True
-    assert _lsof_pgid_owns_tcp_port(my_pgid + 999_999, 8822, timeout_seconds=50.0) is False
-    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=0.0) is False
+    def fake_getpgid(pid: int) -> int:
+        if pid == 500:  # noqa: PLR2004  Synthetic vanished PID in lsof output.
+            raise ProcessLookupError
+        return 42
 
-    expected_two_calls = 2
-    assert len(recorded_calls) == expected_two_calls
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=0.35,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is True
+    )
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            999,
+            8822,
+            timeout_seconds=50.0,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is False
+    )
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=None,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is True
+    )
+    assert (
+        _lsof_pgid_owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=0.0,
+            run_fn=fake_lsof_match,
+            getpgid_fn=fake_getpgid,
+        )
+        is False
+    )
+
+    expected_three_calls = 3
+    assert len(recorded_calls) == expected_three_calls
     assert recorded_calls[0][0] == [
         "/usr/sbin/lsof",
         "-nP",
@@ -810,20 +908,30 @@ def test_lsof_port_ownership_fallback_uses_abs_path_capped_timeout_and_reports_e
     ]
     assert recorded_calls[0][1] == pytest.approx(0.35)
     assert recorded_calls[1][1] == pytest.approx(2.0)
+    assert recorded_calls[2][1] == pytest.approx(2.0)
 
     def fake_lsof_timeout(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
         raise _subprocess.TimeoutExpired(cmd=["/usr/sbin/lsof"], timeout=0.35)
 
-    monkeypatch.setattr(_subprocess, "run", fake_lsof_timeout)
-    assert _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=0.35) is False
+    assert (
+        _lsof_pgid_owns_tcp_port(42, 8822, timeout_seconds=0.35, run_fn=fake_lsof_timeout) is False
+    )
 
     def fake_lsof_fail(*_args: object, **_kwargs: object) -> _subprocess.CompletedProcess[str]:
         msg = "No such file or directory"
         raise FileNotFoundError(msg)
 
-    monkeypatch.setattr(_subprocess, "run", fake_lsof_fail)
     with pytest.raises(ToolExecutionError, match="/usr/sbin/lsof"):
-        _lsof_pgid_owns_tcp_port(my_pgid, 8822, timeout_seconds=1.0)
+        _lsof_pgid_owns_tcp_port(42, 8822, timeout_seconds=1.0, run_fn=fake_lsof_fail)
+
+    def fake_lsof_subproc_err(
+        *_args: object,
+        **_kwargs: object,
+    ) -> _subprocess.CompletedProcess[str]:
+        raise _subprocess.CalledProcessError(returncode=2, cmd=["/usr/sbin/lsof"])
+
+    with pytest.raises(ToolExecutionError, match="/usr/sbin/lsof"):
+        _lsof_pgid_owns_tcp_port(42, 8822, timeout_seconds=1.0, run_fn=fake_lsof_subproc_err)
 
 
 def test_sigterm_during_teardown_grace_period_still_escalates_to_sigkill(tmp_path: Path) -> None:

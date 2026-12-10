@@ -251,11 +251,15 @@ def _read_and_close_temp_output(stream: IO[bytes]) -> str:
         stream.close()
 
 
-def _linux_listening_socket_inodes(port: int) -> set[str]:
+def _linux_listening_socket_inodes(
+    port: int,
+    *,
+    proc_net_files: tuple[Path, ...] = _PROC_NET_FILES,
+) -> set[str]:
     """Collect socket inodes listening on TCP `port` from `/proc/net/tcp` and `tcp6`."""
     port_hex = f"{port:04X}"
     inodes: set[str] = set()
-    for table_path in _PROC_NET_FILES:
+    for table_path in proc_net_files:
         try:
             lines = table_path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -272,11 +276,17 @@ def _linux_listening_socket_inodes(port: int) -> set[str]:
     return inodes
 
 
-def _proc_entry_owns_socket(proc_entry: Path, pgid: int, target_sockets: set[str]) -> bool:
+def _proc_entry_owns_socket(
+    proc_entry: Path,
+    pgid: int,
+    target_sockets: set[str],
+    *,
+    getpgid_fn: Callable[[int], int] = os.getpgid,
+) -> bool:
     """Return True iff `/proc/<pid>` belongs to `pgid` and holds one of `target_sockets`."""
     try:
         pid = int(proc_entry.name)
-        if os.getpgid(pid) != pgid:
+        if getpgid_fn(pid) != pgid:
             return False
         fd_entries = list((proc_entry / "fd").iterdir())
     except OSError:
@@ -290,18 +300,35 @@ def _proc_entry_owns_socket(proc_entry: Path, pgid: int, target_sockets: set[str
     return False
 
 
-def _linux_pgid_owns_tcp_port(pgid: int, port: int) -> bool:
+def _linux_pgid_owns_tcp_port(
+    pgid: int,
+    port: int,
+    *,
+    proc_root: Path = _PROC_ROOT,
+    proc_net_files: tuple[Path, ...] | None = None,
+    getpgid_fn: Callable[[int], int] = os.getpgid,
+) -> bool:
     """Check Linux `/proc` to verify that a process in `pgid` owns a TCP listener on `port`."""
-    inodes = _linux_listening_socket_inodes(port)
+    net_files = (
+        proc_net_files
+        if proc_net_files is not None
+        else (
+            _PROC_NET_FILES
+            if proc_root == _PROC_ROOT
+            else (proc_root / "net" / "tcp", proc_root / "net" / "tcp6")
+        )
+    )
+    inodes = _linux_listening_socket_inodes(port, proc_net_files=net_files)
     if not inodes:
         return False
     target_sockets = {f"socket:[{inode}]" for inode in inodes}
     try:
-        entries = list(_PROC_ROOT.iterdir())
+        entries = list(proc_root.iterdir())
     except OSError:
         return False
     return any(
-        entry.name.isdigit() and _proc_entry_owns_socket(entry, pgid, target_sockets)
+        entry.name.isdigit()
+        and _proc_entry_owns_socket(entry, pgid, target_sockets, getpgid_fn=getpgid_fn)
         for entry in entries
     )
 
@@ -311,6 +338,8 @@ def _lsof_pgid_owns_tcp_port(
     port: int,
     *,
     timeout_seconds: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    getpgid_fn: Callable[[int], int] = os.getpgid,
 ) -> bool:
     """Check `/usr/sbin/lsof` (used on macOS) to verify a process in `pgid` listens on `port`."""
     if timeout_seconds is not None:
@@ -320,8 +349,9 @@ def _lsof_pgid_owns_tcp_port(
     else:
         probe_timeout = _LSOF_TIMEOUT_SECONDS
 
+    runner = subprocess.run if run_fn is None else run_fn
     try:
-        completed = subprocess.run(  # noqa: S603  Fixed absolute lsof path without a shell.
+        completed = runner(
             [_LSOF_BIN, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -343,21 +373,46 @@ def _lsof_pgid_owns_tcp_port(
             raw_pid = line[1:]
             if raw_pid.isdigit():
                 with contextlib.suppress(OSError):
-                    if os.getpgid(int(raw_pid)) == pgid:
+                    if getpgid_fn(int(raw_pid)) == pgid:
                         return True
     return False
 
 
-def _pgid_owns_tcp_port(
+def _pgid_owns_tcp_port(  # noqa: PLR0913  Injectable test seams for Linux /proc and macOS lsof.
     pgid: int,
     port: int,
     *,
     timeout_seconds: float | None = None,
+    proc_root: Path = _PROC_ROOT,
+    proc_net_files: tuple[Path, ...] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    getpgid_fn: Callable[[int], int] = os.getpgid,
 ) -> bool:
     """Return True iff a process in process group `pgid` holds a TCP LISTEN socket on `port`."""
-    if _PROC_NET_FILES[0].is_file():
-        return _linux_pgid_owns_tcp_port(pgid, port)
-    return _lsof_pgid_owns_tcp_port(pgid, port, timeout_seconds=timeout_seconds)
+    net_files = (
+        proc_net_files
+        if proc_net_files is not None
+        else (
+            _PROC_NET_FILES
+            if proc_root == _PROC_ROOT
+            else (proc_root / "net" / "tcp", proc_root / "net" / "tcp6")
+        )
+    )
+    if net_files[0].is_file():
+        return _linux_pgid_owns_tcp_port(
+            pgid,
+            port,
+            proc_root=proc_root,
+            proc_net_files=net_files,
+            getpgid_fn=getpgid_fn,
+        )
+    return _lsof_pgid_owns_tcp_port(
+        pgid,
+        port,
+        timeout_seconds=timeout_seconds,
+        run_fn=run_fn,
+        getpgid_fn=getpgid_fn,
+    )
 
 
 class _SubprocessHandle:
