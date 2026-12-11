@@ -6,7 +6,7 @@
 
 **Blocked by:** 07 (Cache and downloads)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] The synchronous runner, its fake, the global cancellation state and helpers, the main-thread guards and the `to_thread` cache bridges are deleted
 - [x] The banned-API legacy allowlist in `ruff.toml` and the AST gate's allowlist are empty, and `just check` passes
