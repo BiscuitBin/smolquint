@@ -6,7 +6,7 @@
 
 **Blocked by:** 04 (quint passthrough), 05 (doctor), 06 (verify)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] An `httpx2.AsyncClient` downloader enforces HTTPS only, TLS 1.2 or later and HTTPS-only redirects, streams chunks, and replaces `UrllibDownloader`; the fake downloader is async
 - [x] The artifact lock uses non-blocking `flock` with `anyio.sleep` back-off, and a test shows a waiter being cancelled while another holder keeps the lock
