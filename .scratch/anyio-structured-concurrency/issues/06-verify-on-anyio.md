@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Command boundary and check)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `verify`, `verify --part` and `verify join` run async end to end through the command boundary
 - [x] Each attempt's Apalache server is an `async with` owned group; the supervision loops are a task group under the check's deadline scope; port retry still works
