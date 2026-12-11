@@ -1,12 +1,16 @@
 # Copyright 2026 Steven Cutting
 """Read-only `smolquint doctor` diagnostics and report formatting (decision 0018)."""
 
+import functools
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
+import anyio
+
 import smolquint
+from smolquint.async_process import AsyncProcessRunner, AsyncProcessRunnerProtocol
 from smolquint.cache import ToolCache, resolve_cache_dir
 from smolquint.capabilities import (
     HostCapabilities,
@@ -21,6 +25,11 @@ from smolquint.pins import SHIPPED_PINS, ArtifactPin, HostPlatform, PinSet, dete
 DOCTOR_SCHEMA_VERSION = 1
 
 
+async def _cancel_checkpoint() -> None:
+    """Yield one cancellation checkpoint without importing forbidden `anyio.lowlevel`."""
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+
+
 class ToolState(StrEnum):
     """Reported diagnostic state of a pinned tool in `smolquint doctor`."""
 
@@ -32,13 +41,14 @@ class ToolState(StrEnum):
 
 @dataclass(frozen=True)
 class DoctorRuntime:
-    """Injected host, cache, virtualization probe, and pin set seams for `smolquint doctor`."""
+    """Injected host, cache, virtualization probe, pin set, and async runner seams."""
 
     host: HostPlatform
     cache_dir: Path | None
     virtualization_probe: VirtualizationProbe
     pins: PinSet = SHIPPED_PINS
     cache_error: str | None = None
+    async_process_runner: AsyncProcessRunnerProtocol = field(default_factory=AsyncProcessRunner)
 
 
 def default_doctor_runtime() -> DoctorRuntime:
@@ -53,12 +63,14 @@ def default_doctor_runtime() -> DoctorRuntime:
         cache_dir = None
         cache_error = f"Failed to resolve tool cache directory: {exc}"
 
+    runner = AsyncProcessRunner()
     return DoctorRuntime(
         host=host,
         cache_dir=cache_dir,
-        virtualization_probe=SystemVirtualizationProbe(),
+        virtualization_probe=SystemVirtualizationProbe(process_runner=runner),
         pins=SHIPPED_PINS,
         cache_error=cache_error,
+        async_process_runner=runner,
     )
 
 
@@ -156,8 +168,14 @@ def _open_cache_best_effort(runtime: DoctorRuntime) -> tuple[ToolCache | None, s
         return None, f"Failed to resolve tool cache directory: {exc}"
 
 
-def _inspect_pin(cache: ToolCache | None, cache_error: str | None, pin: ArtifactPin) -> ToolReport:
-    """Inspect one pinned tool through `ToolCache.inspect(pin)`, capturing cache/OS errors."""
+async def _inspect_pin(
+    cache: ToolCache | None,
+    cache_error: str | None,
+    pin: ArtifactPin,
+    *,
+    limiter: anyio.CapacityLimiter,
+) -> ToolReport:
+    """Inspect one pinned tool through `ToolCache.inspect(pin)` on a limited worker thread."""
     if cache is None:
         return ToolReport(
             name=pin.name,
@@ -170,8 +188,12 @@ def _inspect_pin(cache: ToolCache | None, cache_error: str | None, pin: Artifact
 
     tool_path = cache.artifact_path(pin)
     try:
-        inspection = cache.inspect(pin)
+        inspection = await anyio.to_thread.run_sync(
+            functools.partial(cache.inspect, pin),
+            limiter=limiter,
+        )
     except (OSError, SmolquintError) as exc:
+        await _cancel_checkpoint()
         return ToolReport(
             name=pin.name,
             pinned_version=pin.version,
@@ -181,6 +203,7 @@ def _inspect_pin(cache: ToolCache | None, cache_error: str | None, pin: Artifact
             error=f"Failed to inspect cached tool: {exc}",
         )
 
+    await _cancel_checkpoint()
     return ToolReport(
         name=pin.name,
         pinned_version=pin.version,
@@ -192,22 +215,25 @@ def _inspect_pin(cache: ToolCache | None, cache_error: str | None, pin: Artifact
     )
 
 
-def run_doctor(runtime: DoctorRuntime) -> DoctorReport:
+async def run_doctor(runtime: DoctorRuntime) -> DoctorReport:
     """Inspect host capabilities and cached pinned tools without downloading or mutating files."""
-    capabilities = assess_capabilities(
+    capabilities = await assess_capabilities(
         host=runtime.host,
         virtualization_probe=runtime.virtualization_probe,
     )
     cache, cache_error = _open_cache_best_effort(runtime)
 
-    tools = (
-        tuple(
-            _inspect_pin(cache, cache_error, pin)
-            for pin in runtime.pins.tools_for(runtime.host.platform)
+    tools: tuple[ToolReport, ...]
+    if runtime.host.platform is not None:
+        limiter = runtime.async_process_runner.thread_limiter()
+        tools = tuple(
+            [
+                await _inspect_pin(cache, cache_error, pin, limiter=limiter)
+                for pin in runtime.pins.tools_for(runtime.host.platform)
+            ]
         )
-        if runtime.host.platform is not None
-        else ()
-    )
+    else:
+        tools = ()
 
     return DoctorReport(
         smolquint_version=smolquint.__version__,

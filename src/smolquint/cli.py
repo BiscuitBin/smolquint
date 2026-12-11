@@ -17,6 +17,7 @@ import smolquint
 from smolquint.command import HANDLED_SIGNALS, CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, STARTER_SPEC_RELPATH, init_project
 from smolquint.doctor import (
+    DoctorReport,
     DoctorRuntime,
     default_doctor_runtime,
     format_doctor_human,
@@ -609,6 +610,24 @@ def verify_join_command(
         raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
 
 
+def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> None:
+    """Emit doctor report in human or JSON format, raising `typer.Exit(1)` on cache errors."""
+    if json_output:
+        typer.echo(format_doctor_json(report))
+    else:
+        typer.echo(format_doctor_human(report))
+    if report.has_errors:
+        raise typer.Exit(code=1)
+
+
+async def _doctor_command_body(ctx: CommandContext, *, json_output: bool) -> None:
+    """Execute `smolquint doctor`, settle pending signals, and render the report."""
+    runtime = _build_doctor_runtime()
+    report = await run_doctor(runtime)
+    await ctx.settle_signals()
+    _emit_doctor_report(report, json_output=json_output)
+
+
 @app.command("doctor")
 def doctor_command(
     *,
@@ -621,11 +640,7 @@ def doctor_command(
     ] = False,
 ) -> None:
     """Inspect host platform, virtualization, pinned tool cache, and runnable features."""
-    runtime = _build_doctor_runtime()
-    report = run_doctor(runtime)
-    if json_output:
-        typer.echo(format_doctor_json(report))
-    else:
-        typer.echo(format_doctor_human(report))
-    if report.has_errors:
-        raise typer.Exit(code=1)
+    run_command(
+        functools.partial(_doctor_command_body, json_output=json_output),
+        command_label="Doctor",
+    )

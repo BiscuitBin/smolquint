@@ -8,9 +8,9 @@
 
 **Status:** ready-for-agent
 
-- [ ] Capability probes and `smolquint doctor` run async on the async runner through the command boundary
-- [ ] Doctor's JSON and human output are unchanged, shown by the existing golden or snapshot tests passing unmodified (or a mapped replacement)
-- [ ] Probe timeouts use cancel scopes, with tests for a probe that hangs past its limit on both backends
-- [ ] The Allium spec was updated before the code and `just spec-gate` passes
+- [x] Capability probes and `smolquint doctor` run async on the async runner through the command boundary
+- [x] Doctor's JSON and human output are unchanged, shown by the existing golden or snapshot tests passing unmodified (or a mapped replacement)
+- [x] Probe timeouts use cancel scopes, with tests for a probe that hangs past its limit on both backends
+- [x] The Allium spec was updated before the code and `just spec-gate` passes
 - [ ] `just check` passes on both backends (asyncio and trio) with the 95% coverage floor, and CI's six gate legs are green
-- [ ] The PR body maps every removed or rewritten test to the test that replaces it
+- [x] The PR body maps every removed or rewritten test to the test that replaces it
