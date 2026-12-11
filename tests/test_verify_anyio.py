@@ -29,20 +29,25 @@ from typer.testing import CliRunner
 import smolquint.cli as cli_module
 import smolquint.mutants as mutants_module
 import smolquint.verify as verify_module
-from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner, owns_tcp_port
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig, load_config
 from smolquint.errors import DownloadError, PatchApplyError, ToolExecutionError
 from smolquint.fakes import (
-    FakeAsyncManagedProcess,
-    FakeAsyncProcessRunner,
     FakeDownloader,
+    FakeManagedProcess,
     FakePortAllocator,
     FakeProcessRunner,
 )
 from smolquint.mutants import UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import LoopbackPortAllocator, ProcessRequest, ProcessResult
+from smolquint.process import (
+    AnyioProcessRunner,
+    LoopbackPortAllocator,
+    ManagedProcess,
+    ProcessRequest,
+    ProcessResult,
+    owns_tcp_port,
+)
 from smolquint.split import VerifyPart, build_verify_receipt, load_verify_receipt
 from smolquint.verify import (
     VERIFY_EXIT_OK,
@@ -424,8 +429,7 @@ async def test_real_signal_cancels_verify_check_kills_both_groups_and_restores_m
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / f"cache-{sig.name}-{block_kind}",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.02),
+        process_runner=AnyioProcessRunner(terminate_grace_seconds=0.02),
         pins=pins,
         port_allocator=LoopbackPortAllocator(),
         patch_applier=UnifiedDiffPatchApplier(),
@@ -570,7 +574,7 @@ async def test_mutant_restore_runs_synchronously_on_mid_check_cancel_on_both_bac
         apalache_mc=ap_bin,
         apalache_version="0.62.4",
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.02)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.02)
     completed = False
 
     try:
@@ -664,21 +668,20 @@ async def test_signal_as_last_check_finishes_before_receipt_leaves_no_receipt(
         )
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    def _start_handler(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start_handler(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
-            return FakeAsyncManagedProcess(owned_ports={port})
-        return FakeAsyncManagedProcess(exit_result=_quint_ok(request))
+            return FakeManagedProcess(owned_ports={port})
+        return FakeManagedProcess(exit_result=_quint_ok(request))
 
     pins, payloads = _make_pins(quint_bytes=b"#!/bin/sh\nexit 0\n")
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / f"cache-late-{sig.name}",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_start_handler),
+        process_runner=FakeProcessRunner(start_handler=_start_handler),
         pins=pins,
         port_allocator=FakePortAllocator(start=47_000),
         patch_applier=UnifiedDiffPatchApplier(),
@@ -764,8 +767,8 @@ async def test_real_cli_part_signal_after_last_tool_exits_leaves_no_receipt_and_
             "import os, pathlib",
             "import smolquint.cli as cli_module",
             "import smolquint.verify as verify_module",
-            "from smolquint.async_process import AsyncProcessRunner",
-            "from smolquint.fakes import FakeDownloader, FakeProcessRunner",
+            "from smolquint.process import AnyioProcessRunner",
+            "from smolquint.fakes import FakeDownloader",
             "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
             "from smolquint.process import LoopbackPortAllocator",
             "from smolquint.workflows import Runtime",
@@ -812,8 +815,7 @@ async def test_real_cli_part_signal_after_last_tool_exits_leaves_no_receipt_and_
                 "    downloader=FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes, "
                 "j_pin.url: j_bytes, a_pin.url: a_bytes}),"
             ),
-            "    process_runner=FakeProcessRunner(),",
-            "    async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.02),",
+            "    process_runner=AnyioProcessRunner(terminate_grace_seconds=0.02),",
             "    pins=pins,",
             "    port_allocator=LoopbackPortAllocator(),",
             ")",
@@ -825,7 +827,7 @@ async def test_real_cli_part_signal_after_last_tool_exits_leaves_no_receipt_and_
         ]
     )
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.5)
     try:
         result = await outer.run(
             ProcessRequest(
@@ -860,12 +862,12 @@ def test_signal_during_verify_report_rendering_removes_receipt_and_exits_3(
     receipt_path = tmp_path / f"render-sig-{sig.name}.json"
     monkeypatch.chdir(project)
 
-    def _start_handler(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start_handler(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
-            return FakeAsyncManagedProcess(owned_ports={port})
+            return FakeManagedProcess(owned_ports={port})
         out = Path(next(a.removeprefix("--out=") for a in request.argv if a.startswith("--out=")))
         obs = [
             a.removeprefix("--observation=")
@@ -877,7 +879,7 @@ def test_signal_during_verify_report_rendering_removes_receipt_and_exits_3(
                 json.dumps({"stage": "verifying", "status": "observed", "reached": obs}),
                 encoding="utf-8",
             )
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=0, stdout="", stderr="")
             )
         inv = next(
@@ -895,21 +897,18 @@ def test_signal_during_verify_report_rendering_removes_receipt_and_exits_3(
                 ),
                 encoding="utf-8",
             )
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=1, stdout="", stderr="")
             )
         out.write_text(json.dumps({"stage": "verifying", "status": "ok"}), encoding="utf-8")
-        return FakeAsyncManagedProcess(
-            exit_result=ProcessResult(returncode=0, stdout="", stderr="")
-        )
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
 
     pins, payloads = _make_pins(quint_bytes=b"#!/bin/sh\nexit 0\n")
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / f"cache-render-{sig.name}",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_start_handler),
+        process_runner=FakeProcessRunner(start_handler=_start_handler),
         pins=pins,
         port_allocator=FakePortAllocator(start=47_200),
     )
@@ -946,12 +945,12 @@ async def test_verify_join_signal_exits_3_on_both_backends(
     pins, payloads = _make_pins(quint_bytes=b"#!/bin/sh\nexit 0\n")
     receipt_path = tmp_path / f"join-sig-{sig.name}.json"
 
-    def _start_handler(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start_handler(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
-            return FakeAsyncManagedProcess(owned_ports={port})
+            return FakeManagedProcess(owned_ports={port})
         out = Path(next(a.removeprefix("--out=") for a in request.argv if a.startswith("--out=")))
         obs = [
             a.removeprefix("--observation=")
@@ -963,7 +962,7 @@ async def test_verify_join_signal_exits_3_on_both_backends(
                 json.dumps({"stage": "verifying", "status": "observed", "reached": obs}),
                 encoding="utf-8",
             )
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=0, stdout="", stderr="")
             )
         inv = next(
@@ -981,20 +980,17 @@ async def test_verify_join_signal_exits_3_on_both_backends(
                 ),
                 encoding="utf-8",
             )
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=1, stdout="", stderr="")
             )
         out.write_text(json.dumps({"stage": "verifying", "status": "ok"}), encoding="utf-8")
-        return FakeAsyncManagedProcess(
-            exit_result=ProcessResult(returncode=0, stdout="", stderr="")
-        )
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
 
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / f"cache-join-{sig.name}",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_start_handler),
+        process_runner=FakeProcessRunner(start_handler=_start_handler),
         pins=pins,
         port_allocator=FakePortAllocator(start=47_300),
     )
@@ -1047,20 +1043,19 @@ def _setup_blocking_verify_hash_runtime(
 ) -> tuple[
     Path,
     Runtime,
-    FakeAsyncProcessRunner,
+    FakeProcessRunner,
     tuple[int, int, int, int],
 ]:
     project = _make_verify_project(tmp_path / "cache-hash-proj", with_mutant=False)
     pins, payloads = _make_pins(quint_bytes=b"#!/bin/sh\nexit 0\n")
     started_r, started_w = os.pipe()
     release_r, release_w = os.pipe()
-    runner = FakeAsyncProcessRunner(thread_limiter_tokens=1)
+    runner = FakeProcessRunner(thread_limiter_tokens=1)
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "cache-hash",
         downloader=FakeDownloader(payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=runner,
+        process_runner=runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=47_400),
     )
@@ -1070,7 +1065,7 @@ def _setup_blocking_verify_hash_runtime(
 def _install_blocking_verify_digest(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    runner: FakeAsyncProcessRunner,
+    runner: FakeProcessRunner,
     started_w: int,
     release_r: int,
 ) -> _VerifyHashState:
@@ -1193,12 +1188,12 @@ async def test_verify_instance_canary_witness_run_async_on_both_backends(tmp_pat
         apalache_version="0.62.4",
     )
 
-    def _start(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
-            return FakeAsyncManagedProcess(owned_ports={port})
+            return FakeManagedProcess(owned_ports={port})
         out = Path(next(a.removeprefix("--out=") for a in request.argv if a.startswith("--out=")))
         obs = [
             a.removeprefix("--observation=")
@@ -1210,7 +1205,7 @@ async def test_verify_instance_canary_witness_run_async_on_both_backends(tmp_pat
                 json.dumps({"stage": "verifying", "status": "observed", "reached": obs}),
                 encoding="utf-8",
             )
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=0, stdout="", stderr="")
             )
         inv = next(
@@ -1228,15 +1223,13 @@ async def test_verify_instance_canary_witness_run_async_on_both_backends(tmp_pat
                 ),
                 encoding="utf-8",
             )
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=1, stdout="", stderr="")
             )
         out.write_text(json.dumps({"stage": "verifying", "status": "ok"}), encoding="utf-8")
-        return FakeAsyncManagedProcess(
-            exit_result=ProcessResult(returncode=0, stdout="", stderr="")
-        )
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
 
-    runner = FakeAsyncProcessRunner(start_handler=_start)
+    runner = FakeProcessRunner(start_handler=_start)
     ports = FakePortAllocator(start=47_500)
 
     inst_res = await verify_instance(
@@ -1294,7 +1287,7 @@ async def test_periodic_port_recheck_probe_error_unwraps_to_per_check_tool_error
     )
     monkeypatch.setattr(verify_module, "_OWNERSHIP_RECHECK_INTERVAL_SECONDS", 0.01)
 
-    class _FailOnSecondProbeServer(FakeAsyncManagedProcess):
+    class _FailOnSecondProbeServer(FakeManagedProcess):
         def __init__(self, port: int) -> None:
             super().__init__(owned_ports={port})
             self._probes = 0
@@ -1307,19 +1300,19 @@ async def test_periodic_port_recheck_probe_error_unwraps_to_per_check_tool_error
             msg = "lsof failed during periodic recheck"
             raise ToolExecutionError(msg)
 
-    def _start(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
             return _FailOnSecondProbeServer(port)
-        return FakeAsyncManagedProcess()
+        return FakeManagedProcess()
 
     res = await verify_instance(
         toolchain=toolchain,
         project_root=project,
         instance=inst,
-        runner=FakeAsyncProcessRunner(start_handler=_start),
+        runner=FakeProcessRunner(start_handler=_start),
         port_allocator=FakePortAllocator(start=47_600),
     )
     assert res.outcome is VerifyOutcome.TOOL_ERROR
@@ -1339,24 +1332,21 @@ async def test_signal_during_build_verify_receipt_cancels_before_write_on_both_b
     receipt_path = tmp_path / "pre-write-settle.json"
     pins, payloads = _make_pins(quint_bytes=b"#!/bin/sh\nexit 0\n")
 
-    def _start(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
-            return FakeAsyncManagedProcess(owned_ports={port})
+            return FakeManagedProcess(owned_ports={port})
         out = Path(next(a.removeprefix("--out=") for a in request.argv if a.startswith("--out=")))
         out.write_text(json.dumps({"stage": "verifying", "status": "ok"}), encoding="utf-8")
-        return FakeAsyncManagedProcess(
-            exit_result=ProcessResult(returncode=0, stdout="", stderr="")
-        )
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
 
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "pre-write-cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_start),
+        process_runner=FakeProcessRunner(start_handler=_start),
         pins=pins,
         port_allocator=FakePortAllocator(start=47_700),
     )
@@ -1436,13 +1426,13 @@ def _make_sample_instance(
     )
 
 
-def _passing_start_handler(request: ProcessRequest) -> FakeAsyncManagedProcess:
+def _passing_start_handler(request: ProcessRequest) -> FakeManagedProcess:
     """Fake start handler returning healthy server and passing instance/canary/witness/mutant."""
     if len(request.argv) > 1 and request.argv[1] == "server":
         port = int(
             next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
         )
-        return FakeAsyncManagedProcess(owned_ports={port})
+        return FakeManagedProcess(owned_ports={port})
     out = Path(next(a.removeprefix("--out=") for a in request.argv if a.startswith("--out=")))
     obs = [
         a.removeprefix("--observation=") for a in request.argv if a.startswith("--observation=")
@@ -1452,9 +1442,7 @@ def _passing_start_handler(request: ProcessRequest) -> FakeAsyncManagedProcess:
             json.dumps({"stage": "verifying", "status": "observed", "reached": obs}),
             encoding="utf-8",
         )
-        return FakeAsyncManagedProcess(
-            exit_result=ProcessResult(returncode=0, stdout="", stderr="")
-        )
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
     inv = next(
         a.removeprefix("--invariant=") for a in request.argv if a.startswith("--invariant=")
     )
@@ -1470,11 +1458,9 @@ def _passing_start_handler(request: ProcessRequest) -> FakeAsyncManagedProcess:
             ),
             encoding="utf-8",
         )
-        return FakeAsyncManagedProcess(
-            exit_result=ProcessResult(returncode=1, stdout="", stderr="")
-        )
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=1, stdout="", stderr=""))
     out.write_text(json.dumps({"stage": "verifying", "status": "ok"}), encoding="utf-8")
-    return FakeAsyncManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
+    return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
 
 
 @pytest.mark.anyio
@@ -1492,7 +1478,7 @@ async def test_review06_1_in_flight_port_loss_not_overridden_when_quint_exits_an
     quint_exited = anyio.Event()
     probe_calls = 0
 
-    class _SlowLossThenRecoverServer(FakeAsyncManagedProcess):
+    class _SlowLossThenRecoverServer(FakeManagedProcess):
         async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
             nonlocal probe_calls
             del port, timeout_seconds
@@ -1506,12 +1492,12 @@ async def test_review06_1_in_flight_port_loss_not_overridden_when_quint_exits_an
                 return False
             return True
 
-    async def _quint_wait_handler(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+    async def _quint_wait_handler(_proc: FakeManagedProcess) -> ProcessResult:
         await probe_started.wait()
         quint_exited.set()
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    def _start(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
@@ -1519,15 +1505,14 @@ async def test_review06_1_in_flight_port_loss_not_overridden_when_quint_exits_an
             return _SlowLossThenRecoverServer(owned_ports={port})
         out = Path(next(a.removeprefix("--out=") for a in request.argv if a.startswith("--out=")))
         out.write_text(json.dumps({"stage": "verifying", "status": "ok"}), encoding="utf-8")
-        return FakeAsyncManagedProcess(wait_handler=_quint_wait_handler)
+        return FakeManagedProcess(wait_handler=_quint_wait_handler)
 
     pins, payloads = _make_pins(quint_bytes=b"#!/bin/sh\nexit 0\n")
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "r06-1-cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_start),
+        process_runner=FakeProcessRunner(start_handler=_start),
         pins=pins,
         port_allocator=FakePortAllocator(start=48_000),
     )
@@ -1582,7 +1567,7 @@ class _ControllableDeadlineAnyio:
 
 
 class _HandshakeLsofRunner:
-    """AsyncProcessRunner wrapper that waits for `started_file` before entering real teardown."""
+    """AnyioProcessRunner wrapper that waits for `started_file` before entering real teardown."""
 
     def __init__(
         self,
@@ -1591,14 +1576,14 @@ class _HandshakeLsofRunner:
         probe_started: anyio.Event,
         terminate_grace_seconds: float = 0.08,
     ) -> None:
-        self._real_runner = AsyncProcessRunner(terminate_grace_seconds=terminate_grace_seconds)
+        self._real_runner = AnyioProcessRunner(terminate_grace_seconds=terminate_grace_seconds)
         self._started_file = started_file
         self._probe_started = probe_started
 
     def thread_limiter(self) -> anyio.CapacityLimiter:
         return self._real_runner.thread_limiter()
 
-    def start(self, request: ProcessRequest) -> AbstractAsyncContextManager[AsyncManagedProcess]:
+    def start(self, request: ProcessRequest) -> AbstractAsyncContextManager[ManagedProcess]:
         return self._real_runner.start(request)
 
     async def run(self, request: ProcessRequest) -> ProcessResult:
@@ -1635,7 +1620,7 @@ async def _assert_healthy_probe_past_deadline_reports_timeout(
     healthy_probe_calls = 0
     healthy_probe_completed = False
 
-    class _SlowHealthyRecheckServer(FakeAsyncManagedProcess):
+    class _SlowHealthyRecheckServer(FakeManagedProcess):
         async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
             nonlocal healthy_probe_calls, healthy_probe_completed
             del port, timeout_seconds
@@ -1647,13 +1632,13 @@ async def _assert_healthy_probe_past_deadline_reports_timeout(
             healthy_probe_completed = True
             return True
 
-    def _start_healthy_case(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start_healthy_case(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
             return _SlowHealthyRecheckServer(owned_ports={port})
-        return FakeAsyncManagedProcess()
+        return FakeManagedProcess()
 
     async def _fire_deadline_once_probe_starts() -> None:
         nonlocal clock_offset
@@ -1669,7 +1654,7 @@ async def _assert_healthy_probe_past_deadline_reports_timeout(
             toolchain=toolchain,
             project_root=project,
             instance=_make_sample_instance(name="healthy_past_deadline", timeout_seconds=10.0),
-            runner=FakeAsyncProcessRunner(start_handler=_start_healthy_case),
+            runner=FakeProcessRunner(start_handler=_start_healthy_case),
             port_allocator=FakePortAllocator(start=48_110),
         )
     assert deadline_fired.is_set()
@@ -1716,7 +1701,7 @@ async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_por
     toolchain = _make_sample_toolchain(tmp_path)
     probe_calls = 0
 
-    class _RealLsofOnRecheckServer(FakeAsyncManagedProcess):
+    class _RealLsofOnRecheckServer(FakeManagedProcess):
         async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
             nonlocal probe_calls
             probe_calls += 1
@@ -1731,13 +1716,13 @@ async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_por
                 lsof_bin=str(lsof_script),
             )
 
-    def _start_lsof_case(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start_lsof_case(request: ProcessRequest) -> FakeManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
             return _RealLsofOnRecheckServer(owned_ports={port})
-        return FakeAsyncManagedProcess()
+        return FakeManagedProcess()
 
     async def _arm_deadline_during_teardown_grace() -> None:
         await probe_started.wait()
@@ -1754,7 +1739,7 @@ async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_por
                 toolchain=toolchain,
                 project_root=project,
                 instance=inst,
-                runner=FakeAsyncProcessRunner(start_handler=_start_lsof_case),
+                runner=FakeProcessRunner(start_handler=_start_lsof_case),
                 port_allocator=FakePortAllocator(start=48_100),
             )
         assert probe_started_file.is_file()
@@ -1777,24 +1762,24 @@ def _runner_raising_on_wait(
     *,
     exc: BaseException,
     fail_on_server: bool,
-) -> FakeAsyncProcessRunner:
+) -> FakeProcessRunner:
     """Build a fake async runner whose server or Quint `wait()` raises `exc`."""
 
-    async def _raise(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+    async def _raise(_proc: FakeManagedProcess) -> ProcessResult:
         raise exc
 
-    def _start(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def _start(request: ProcessRequest) -> FakeManagedProcess:
         is_server = len(request.argv) > 1 and request.argv[1] == "server"
         if is_server:
             if fail_on_server:
-                return FakeAsyncManagedProcess(wait_handler=_raise)
+                return FakeManagedProcess(wait_handler=_raise)
             port = int(
                 next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
             )
-            return FakeAsyncManagedProcess(owned_ports={port})
-        return FakeAsyncManagedProcess(wait_handler=None if fail_on_server else _raise)
+            return FakeManagedProcess(owned_ports={port})
+        return FakeManagedProcess(wait_handler=None if fail_on_server else _raise)
 
-    return FakeAsyncProcessRunner(start_handler=_start)
+    return FakeProcessRunner(start_handler=_start)
 
 
 @pytest.mark.anyio
@@ -1825,8 +1810,7 @@ async def test_review06_3_task_group_runner_errors_unwrap_to_per_check_tool_erro
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "r06-3-cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=_runner_raising_on_wait(
+        process_runner=_runner_raising_on_wait(
             exc=ToolExecutionError("quint wait failed during supervision"),
             fail_on_server=False,
         ),
@@ -1959,8 +1943,7 @@ async def test_review06_4_mutant_signal_during_failed_patch_and_classification_p
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "r06-4a-cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_passing_start_handler),
+        process_runner=FakeProcessRunner(start_handler=_passing_start_handler),
         pins=pins,
         port_allocator=FakePortAllocator(start=48_300),
         patch_applier=applier_two,
@@ -1981,8 +1964,7 @@ async def test_review06_4_mutant_signal_during_failed_patch_and_classification_p
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "r06-4b-cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_passing_start_handler),
+        process_runner=FakeProcessRunner(start_handler=_passing_start_handler),
         pins=pins,
         port_allocator=FakePortAllocator(start=48_310),
         patch_applier=applier_one,
@@ -2013,8 +1995,7 @@ async def test_review06_4_mutant_signal_during_failed_patch_and_classification_p
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "r06-4c-cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(start_handler=_passing_start_handler),
+        process_runner=FakeProcessRunner(start_handler=_passing_start_handler),
         pins=pins,
         port_allocator=FakePortAllocator(start=48_320),
     )
@@ -2067,8 +2048,7 @@ async def test_review06_5_signal_after_first_held_line_stops_remaining_output_fo
             platform=Platform.LINUX_X86_64,
             cache_dir=shared_cache,
             downloader=FakeDownloader(payloads=payloads),
-            process_runner=FakeProcessRunner(),
-            async_process_runner=FakeAsyncProcessRunner(start_handler=_passing_start_handler),
+            process_runner=FakeProcessRunner(start_handler=_passing_start_handler),
             pins=pins,
             port_allocator=FakePortAllocator(start=start_port),
         )
@@ -2125,7 +2105,7 @@ async def test_review06_5_signal_after_first_held_line_stops_remaining_output_fo
     assert not any("Joined " in line for line in join_lines)
 
 
-def _readable_out_start_handler(request: ProcessRequest) -> FakeAsyncManagedProcess:
+def _readable_out_start_handler(request: ProcessRequest) -> FakeManagedProcess:
     """Wrap `_passing_start_handler` so `--out` stays readable even under restrictive umask."""
     proc = _passing_start_handler(request)
     for arg in request.argv:
@@ -2151,8 +2131,7 @@ async def test_review06_6_cancellation_under_umask_0400_unlinks_new_receipt_with
             platform=Platform.LINUX_X86_64,
             cache_dir=shared_cache,
             downloader=FakeDownloader(payloads=payloads),
-            process_runner=FakeProcessRunner(),
-            async_process_runner=FakeAsyncProcessRunner(start_handler=_readable_out_start_handler),
+            process_runner=FakeProcessRunner(start_handler=_readable_out_start_handler),
             pins=pins,
             port_allocator=FakePortAllocator(start=start_port),
         )
@@ -2275,7 +2254,7 @@ async def test_review06_7_lsof_launch_failure_message_matches_base_without_dupli
         apalache_mc=ap_script,
         apalache_version="0.62.4",
     )
-    runner = AsyncProcessRunner(
+    runner = AnyioProcessRunner(
         terminate_grace_seconds=0.02,
         port_checker=functools.partial(
             owns_tcp_port,

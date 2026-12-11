@@ -4,7 +4,6 @@
 import importlib.metadata
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 from smolquint.cli import app
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 USAGE_ERROR = 2
 
@@ -72,7 +72,7 @@ def test_unknown_command_reports_usage_error() -> None:
     assert result.stdout == ""
 
 
-def run_cli(command: list[str]) -> subprocess.CompletedProcess[str]:
+async def run_cli(command: list[str]) -> ProcessResult:
     """Run a CLI invocation out of process without a shell, forcing plain output."""
     env = os.environ.copy()
     for var in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS", "CLICOLOR_FORCE"):
@@ -85,38 +85,35 @@ def run_cli(command: list[str]) -> subprocess.CompletedProcess[str]:
             "TERMINAL_WIDTH": "200",
         }
     )
-    return subprocess.run(
-        command,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return await AnyioProcessRunner().run(ProcessRequest(argv=tuple(command), env=env))
 
 
-def test_installed_console_script_version_and_help() -> None:
+@pytest.mark.anyio
+async def test_installed_console_script_version_and_help() -> None:
     """The installed `smolquint` console script handles `--version` and `--help`."""
     script = shutil.which("smolquint", path=str(Path(sys.executable).parent))
     assert script is not None, f"no smolquint console script beside {sys.executable}"
 
-    version_result = run_cli([script, "--version"])
+    version_result = await run_cli([script, "--version"])
     assert version_result.returncode == 0, version_result.stderr
     assert version_result.stdout == version_line()
 
-    help_result = run_cli([script, "--help"])
+    help_result = await run_cli([script, "--help"])
     assert help_result.returncode == 0, help_result.stderr
     assert "--version" in help_result.stdout
 
 
-def test_python_m_smolquint_prints_version() -> None:
+@pytest.mark.anyio
+async def test_python_m_smolquint_prints_version() -> None:
     """`python -I -m smolquint --version` prints the version line."""
-    result = run_cli([sys.executable, "-I", "-m", "smolquint", "--version"])
+    result = await run_cli([sys.executable, "-I", "-m", "smolquint", "--version"])
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == version_line()
 
 
-def test_run_cli_forces_plain_help_under_ci_color_env(
+@pytest.mark.anyio
+async def test_run_cli_forces_plain_help_under_ci_color_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Out-of-process `--help` stays plain text even when CI color env vars are set."""
@@ -126,7 +123,7 @@ def test_run_cli_forces_plain_help_under_ci_color_env(
     script = shutil.which("smolquint", path=str(Path(sys.executable).parent))
     assert script is not None, f"no smolquint console script beside {sys.executable}"
 
-    result = run_cli([script, "--help"])
+    result = await run_cli([script, "--help"])
 
     assert result.returncode == 0, result.stderr
     assert "\x1b[" not in result.stdout

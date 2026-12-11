@@ -140,8 +140,8 @@ async def test_ruff_banned_api_allows_signal_constants_and_child_script_strings(
     assert result.returncode == 0, output
 
 
-def test_ruff_toml_has_banned_apis_and_commented_legacy_allowlist() -> None:
-    """`ruff.toml` bans all required APIs and documents a ticket for every legacy TID251 entry."""
+def test_ruff_toml_has_banned_apis_and_empty_legacy_allowlist() -> None:
+    """`ruff.toml` bans all required APIs with zero `src/` or `tests/` legacy TID251 ignores."""
     raw = RUFF_TOML.read_text(encoding="utf-8")
     cfg = tomllib.loads(raw)
 
@@ -150,19 +150,48 @@ def test_ruff_toml_has_banned_apis_and_commented_legacy_allowlist() -> None:
         assert api in banned, f"missing banned API {api!r} in ruff.toml"
 
     per_file: dict[str, list[str]] = cfg["lint"]["per-file-ignores"]
+    assert "TID251" in per_file.get("scripts/**", [])
     legacy_tid251_paths = [
         path
         for path, rules in per_file.items()
-        if "TID251" in rules and (path.startswith(("src/", "tests/")))
+        if "TID251" in rules and path.startswith(("src/", "tests/"))
     ]
+    assert legacy_tid251_paths == [], (
+        f"legacy TID251 allowlist must be empty, found: {legacy_tid251_paths}"
+    )
 
-    for path in legacy_tid251_paths:
-        # Each remaining legacy allowlist entry must name the ticket that removes it.
-        # An empty list is valid once ticket 08 finishes the migration.
-        pattern = re.compile(
-            rf'"{re.escape(path)}"\s*=\s*\[[^\]]*"TID251"[^\n]*#\s*.*ticket\s+0\d'
-        )
-        assert pattern.search(raw), f"legacy TID251 entry for {path!r} lacks a ticket comment"
+
+def test_only_two_reasoned_inline_tid251_suppressions_exist() -> None:
+    """Only `cli.py` (signal restore) and `download.py` (pure-env proxy) suppress TID251 inline."""
+    import io  # noqa: PLC0415  Local import for comment-token scan.
+    import tokenize  # noqa: PLC0415  Local import for comment-token scan.
+
+    noqa_re = re.compile(
+        r"#\s*noqa\s*:\s*(?P<codes>[A-Z0-9]+(?:\s*,\s*[A-Z0-9]+)*)(?P<reason>.*)$"
+    )
+    found: dict[str, list[tuple[int, str]]] = {}
+    for root_dir in (REPO_ROOT / "src", REPO_ROOT / "tests"):
+        for py_file in sorted(root_dir.rglob("*.py")):
+            rel = py_file.relative_to(REPO_ROOT).as_posix()
+            source = py_file.read_text(encoding="utf-8")
+            matches: list[tuple[int, str]] = []
+            for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+                if tok.type != tokenize.COMMENT:
+                    continue
+                match = noqa_re.search(tok.string)
+                if match is None:
+                    continue
+                codes = {code.strip() for code in match.group("codes").split(",")}
+                if "TID251" in codes:
+                    matches.append((tok.start[0], match.group("reason").strip()))
+            if matches:
+                found[rel] = matches
+
+    assert set(found) == {"src/smolquint/cli.py", "src/smolquint/download.py"}, found
+    for rel, entries in found.items():
+        assert len(entries) == 1, found
+        lineno, reason = entries[0]
+        assert reason, f"{rel}:{lineno} `# noqa: TID251` is missing a reason after the code"
 
 
 def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> None:

@@ -20,7 +20,6 @@ import anyio
 import pytest
 import respx
 
-from smolquint.async_process import AsyncProcessRunner
 from smolquint.cache import (
     ARCHIVE_MANIFEST_NAME,
     CacheInspection,
@@ -39,7 +38,7 @@ from smolquint.errors import (
 )
 from smolquint.fakes import FakeDownloader
 from smolquint.pins import ArtifactKind, ArtifactPin, Platform
-from smolquint.process import ProcessRequest
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 
 EXPECTED_TWO_DOWNLOADS = 2
 NON_EXEC_FILE_MODE = 0o644
@@ -935,7 +934,7 @@ async def test_artifact_lock_waiter_cancels_while_another_process_holds_lock(
         lock_initial_backoff_seconds=FAST_LOCK_INITIAL_BACKOFF,
         lock_max_backoff_seconds=FAST_LOCK_MAX_BACKOFF,
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
 
     async with runner.start(
         ProcessRequest(

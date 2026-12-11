@@ -8,11 +8,11 @@
 
 **Status:** ready-for-agent
 
-- [ ] The synchronous runner, its fake, the global cancellation state and helpers, the main-thread guards and the `to_thread` cache bridges are deleted
-- [ ] The banned-API legacy allowlist in `ruff.toml` and the AST gate's allowlist are empty, and `just check` passes
-- [ ] Decision 0015's status names 0024 and 0025; AGENTS.md and CONTRIBUTING.md state the concurrency rules for contributors
-- [ ] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
+- [x] The synchronous runner, its fake, the global cancellation state and helpers, the main-thread guards and the `to_thread` cache bridges are deleted
+- [x] The banned-API legacy allowlist in `ruff.toml` and the AST gate's allowlist are empty, and `just check` passes
+- [x] Decision 0015's status names 0024 and 0025; AGENTS.md and CONTRIBUTING.md state the concurrency rules for contributors
+- [x] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
 - [ ] The PR reports test count and coverage against the baseline of 626 tests at 97.91%, and the runtime of each CI gate leg per backend against the 56-70 s baseline per leg
-- [ ] The Allium spec was updated before the code and `just spec-gate` passes
+- [x] The Allium spec was updated before the code and `just spec-gate` passes
 - [ ] `just check` passes on both backends (asyncio and trio) with the 95% coverage floor, and CI's six gate legs are green
-- [ ] The PR body maps every removed or rewritten test to the test that replaces it
+- [x] The PR body maps every removed or rewritten test to the test that replaces it

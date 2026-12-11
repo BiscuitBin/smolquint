@@ -19,21 +19,19 @@ import anyio
 import pytest
 import typer
 
-import smolquint.async_process as async_proc_mod
 import smolquint.cli as cli_module
+import smolquint.process as proc_mod
 import smolquint.quint as quint_mod
-from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME
 from smolquint.errors import DownloadError, ToolExecutionError
 from smolquint.fakes import (
-    FakeAsyncManagedProcess,
-    FakeAsyncProcessRunner,
     FakeDownloader,
+    FakeManagedProcess,
     FakeProcessRunner,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.quint import QuintToolchain, run_quint_passthrough
 from smolquint.workflows import Runtime, run_quint
 
@@ -188,8 +186,8 @@ def _build_driver_setup(
     return [
         "import os, pathlib, signal, sys",
         "import smolquint.cli as cli_module",
-        "from smolquint.async_process import AsyncProcessRunner",
-        "from smolquint.fakes import FakeDownloader, FakeProcessRunner",
+        "from smolquint.process import AnyioProcessRunner",
+        "from smolquint.fakes import FakeDownloader",
         "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
         "from smolquint.workflows import Runtime, run_quint",
         f"os.chdir({str(project)!r})",
@@ -213,9 +211,8 @@ def _build_driver_setup(
         "    platform=Platform.LINUX_X86_64,",
         f"    cache_dir=pathlib.Path({str(cache_dir)!r}),",
         "    downloader=FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes}),",
-        "    process_runner=FakeProcessRunner(),",
         (
-            "    async_process_runner=AsyncProcessRunner("
+            "    process_runner=AnyioProcessRunner("
             f"terminate_grace_seconds={terminate_grace_seconds!r}),"
         ),
         "    pins=pins,",
@@ -314,7 +311,7 @@ def _setup_blocking_hash_runtime(
 ) -> tuple[
     Path,
     Runtime,
-    FakeAsyncProcessRunner,
+    FakeProcessRunner,
     tuple[int, int, int, int],
 ]:
     project = tmp_path / "cache-hash-project"
@@ -324,8 +321,8 @@ def _setup_blocking_hash_runtime(
     pins = _make_pins(quint_bytes, eval_tar)
     started_r, started_w = os.pipe()
     release_r, release_w = os.pipe()
-    runner = FakeAsyncProcessRunner(
-        start_handler=lambda req: FakeAsyncManagedProcess(
+    runner = FakeProcessRunner(
+        start_handler=lambda req: FakeManagedProcess(
             exit_result=ProcessResult(returncode=0, stdout="", stderr=""),
             stdio=req.stdio,
         ),
@@ -338,8 +335,7 @@ def _setup_blocking_hash_runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "cache-hash-cache",
         downloader=downloader,
-        process_runner=FakeProcessRunner(),
-        async_process_runner=runner,
+        process_runner=runner,
         pins=pins,
     )
     return project, runtime, runner, (started_r, started_w, release_r, release_w)
@@ -420,8 +416,7 @@ async def test_real_signal_forwarded_to_untrapped_child_group_exits_128_plus_sig
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / f"cache-untrapped-{sig.name}",
         downloader=FakeDownloader({q_pin.url: fake_quint, e_pin.url: eval_tar}),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+        process_runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
         pins=pins,
     )
 
@@ -482,7 +477,7 @@ async def test_real_signal_to_cli_quint_subprocess_forwards_and_exits_128_plus_s
         "cli_module.app(['quint', 'run'], prog_name='smolquint')",
     ]
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.5)
     try:
         async with outer.start(
             ProcessRequest(
@@ -576,7 +571,7 @@ async def test_real_signal_forwarding_to_trapping_child_handles_multiple_signals
         "sys.exit(rc)",
     ]
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.5)
     async with outer.start(
         ProcessRequest(
             argv=(sys.executable, "-c", "\n".join(driver_lines)),
@@ -643,7 +638,7 @@ async def test_late_signal_at_child_exit_does_not_corrupt_passthrough_exit_or_st
         f"sys.exit(anyio.run(_main, backend={anyio_backend!r}))",
     ]
 
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.5)
     result = await runner.run(
         ProcessRequest(
             argv=(sys.executable, "-c", "\n".join(driver_lines)),
@@ -708,7 +703,7 @@ async def test_inherited_sig_ign_and_embedded_host_handlers_preserved_for_cli_qu
         "assert seen == [int(signal.SIGTERM)], seen",
     ]
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.5)
     async with outer.start(
         ProcessRequest(
             argv=(sys.executable, "-c", "\n".join(driver_lines)),
@@ -763,7 +758,7 @@ async def test_duplicate_signals_on_untrapped_child_still_exit_128_plus_sig_with
         "cli_module.app(['quint', 'run'], prog_name='smolquint')",
     ]
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.5)
     try:
         async with outer.start(
             ProcessRequest(
@@ -798,7 +793,7 @@ async def test_duplicate_signals_on_untrapped_child_still_exit_128_plus_sig_with
 def _install_blocking_verify_digest(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    runner: FakeAsyncProcessRunner,
+    runner: FakeProcessRunner,
     started_w: int,
     release_r: int,
 ) -> _BlockingHashState:
@@ -909,8 +904,8 @@ async def test_signal_just_before_spawn_cancels_cleanly_without_launching_child(
     """A signal delivered synchronously right before `run_quint_passthrough` cancels pre-spawn."""
     project = tmp_path / "pre-spawn-project"
     project.mkdir()
-    runner = FakeAsyncProcessRunner(
-        start_handler=lambda req: FakeAsyncManagedProcess(
+    runner = FakeProcessRunner(
+        start_handler=lambda req: FakeManagedProcess(
             exit_result=ProcessResult(returncode=0, stdout="", stderr=""),
             stdio=req.stdio,
         )
@@ -934,15 +929,15 @@ async def test_signal_just_before_spawn_cancels_cleanly_without_launching_child(
     assert runner.started_calls == []
 
 
-class _ReadyWaitingRunner(AsyncProcessRunner):
-    """AsyncProcessRunner subclass awaiting a fixture ready file before yielding from `start()`."""
+class _ReadyWaitingRunner(AnyioProcessRunner):
+    """AnyioProcessRunner subclass awaiting a fixture ready file before yielding from `start()`."""
 
     def __init__(self, ready_file: Path, *, terminate_grace_seconds: float = 0.15) -> None:
         super().__init__(terminate_grace_seconds=terminate_grace_seconds)
         self._ready_file = ready_file
 
     @contextlib.asynccontextmanager
-    async def start(self, request: ProcessRequest) -> AsyncIterator[AsyncManagedProcess]:
+    async def start(self, request: ProcessRequest) -> AsyncIterator[ManagedProcess]:
         async with super().start(request) as proc:
             await _wait_for_file(self._ready_file, timeout_seconds=10.0)
             yield proc
@@ -1021,7 +1016,7 @@ async def test_quint_passthrough_timeout_and_lingering_descendant_cleanup(
                 toolchain=QuintToolchain(binary=linger_bin, quint_home=quint_home),
                 cwd=project,
                 args=("--version",),
-                runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+                runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
                 command_context=ctx,
             ),
             command_label="Quint",
@@ -1042,7 +1037,7 @@ async def test_quint_passthrough_outer_cancel_propagates_and_kills_child_group(
     project.mkdir()
     quint_home = tmp_path / "cancel-qh"
     quint_home.mkdir()
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.15)
 
     cancel_ready = tmp_path / "cancel-ready.pids"
     cancel_bin = tmp_path / "quint-cancel"
@@ -1236,7 +1231,7 @@ async def test_review04_1a_single_spawn_decision_point_never_cancels_after_launc
                     toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
                     cwd=project,
                     args=("run",),
-                    runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+                    runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
                     command_context=ctx,
                 ),
                 command_label="Quint",
@@ -1248,7 +1243,7 @@ async def test_review04_1a_single_spawn_decision_point_never_cancels_after_launc
         monkeypatch.setattr(quint_mod, "_build_passthrough_request", real_build)
         _kill_fixture_group(detached_pid_file)
 
-    # Case B: signal delivered right as `anyio.open_process` runs inside `async_process.py:275`'s
+    # Case B: signal delivered right as `anyio.open_process` runs inside `process.py:275`'s
     # registration shield (after `settle_signals()` returned, before `forward_signals_to()` was
     # installed). On HEAD, both backends launch Quint AND raise `CommandCancelledError` (turning
     # the signal into a teardown and stranding a helper in its own session). With one spawn
@@ -1276,7 +1271,7 @@ async def test_review04_1a_single_spawn_decision_point_never_cancels_after_launc
                     toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
                     cwd=project,
                     args=("run",),
-                    runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+                    runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
                     command_context=ctx,
                 ),
                 command_label="Quint",
@@ -1320,7 +1315,7 @@ async def test_review04_1b_signal_between_spawn_and_start_yield_is_forwarded_not
         proc = await real_open_process(*args, **kwargs)  # type: ignore[arg-type]
         await _wait_for_file(ready_file, timeout_seconds=10.0)
         os.kill(os.getpid(), signal.SIGTERM)
-        # Yield enough turns that `_watch_signals` processes SIGTERM BEFORE `async_process.py:858`.
+        # Yield enough turns that `_watch_signals` processes SIGTERM BEFORE `process.py:858`.
         for _ in range(8):
             await anyio.sleep(0)  # noqa: ASYNC115  Test deterministic signal delivery ordering.
         return proc
@@ -1331,7 +1326,7 @@ async def test_review04_1b_signal_between_spawn_and_start_yield_is_forwarded_not
             toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
             cwd=project,
             args=("repl",),
-            runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+            runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
             command_context=ctx,
         ),
         command_label="Quint",
@@ -1378,7 +1373,7 @@ async def test_review04_5_post_exit_signal_during_scratch_cleanup_exits_128_plus
             toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
             cwd=project,
             args=("check",),
-            runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+            runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
             command_context=ctx,
         )
         os.kill(os.getpid(), second_sig)
@@ -1408,7 +1403,7 @@ async def test_review04_5_post_exit_signal_during_scratch_cleanup_exits_128_plus
             toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
             cwd=project,
             args=("check",),
-            runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+            runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
             command_context=ctx,
         )
         os.kill(os.getpid(), sig)
@@ -1506,7 +1501,7 @@ async def test_review04_3_signal_during_descendant_teardown_returns_128_plus_sig
                         toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
                         cwd=project,
                         args=("run",),
-                        runner=AsyncProcessRunner(terminate_grace_seconds=1.0),
+                        runner=AnyioProcessRunner(terminate_grace_seconds=1.0),
                         command_context=ctx,
                     ),
                     command_label="Quint",
@@ -1563,8 +1558,8 @@ async def test_review04_4_teardown_budget_expiry_keeps_child_exit_and_runs_budge
     )
     quint_bin.chmod(0o755)
 
-    real_signal_pg = async_proc_mod._signal_process_group  # noqa: SLF001  Teardown budget seam.
-    real_teardown: Callable[..., object] = async_proc_mod._teardown_and_close_process  # noqa: SLF001  Spy count.
+    real_signal_pg = proc_mod._signal_process_group  # noqa: SLF001  Teardown budget seam.
+    real_teardown: Callable[..., object] = proc_mod._teardown_and_close_process  # noqa: SLF001  Spy count.
     teardown_calls = 0
 
     async def _counting_teardown(*args: object, **kwargs: object) -> None:
@@ -1573,17 +1568,17 @@ async def test_review04_4_teardown_budget_expiry_keeps_child_exit_and_runs_budge
         await real_teardown(*args, **kwargs)  # type: ignore[misc]
         # Simulate teardown outliving `_teardown_process_shielded`'s budget (e.g. a lingering
         # descendant that survives SIGTERM and SIGKILL past the budget), triggering
-        # `async_process.py:787-789` (`term_result.timed_out = True`).
+        # `process.py:787-789` (`term_result.timed_out = True`).
         await anyio.sleep(10.0)
 
     # Suppress SIGTERM/SIGKILL to the descendant's group so it survives the entire teardown budget.
     def _swallow_group_signal(_pgid: int, _sig: int) -> None:
         return
 
-    monkeypatch.setattr(async_proc_mod, "_KILL_WAIT_FLOOR_SECONDS", 0.05)
-    monkeypatch.setattr(async_proc_mod, "_CLOSE_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(async_proc_mod, "_signal_process_group", _swallow_group_signal)
-    monkeypatch.setattr(async_proc_mod, "_teardown_and_close_process", _counting_teardown)
+    monkeypatch.setattr(proc_mod, "_KILL_WAIT_FLOOR_SECONDS", 0.05)
+    monkeypatch.setattr(proc_mod, "_CLOSE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(proc_mod, "_signal_process_group", _swallow_group_signal)
+    monkeypatch.setattr(proc_mod, "_teardown_and_close_process", _counting_teardown)
 
     try:
         rc = await cli_module.run_command_async(
@@ -1591,7 +1586,7 @@ async def test_review04_4_teardown_budget_expiry_keeps_child_exit_and_runs_budge
                 toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
                 cwd=project,
                 args=("--version",),
-                runner=AsyncProcessRunner(terminate_grace_seconds=0.05),
+                runner=AnyioProcessRunner(terminate_grace_seconds=0.05),
                 command_context=ctx,
             ),
             command_label="Quint",
@@ -1599,5 +1594,5 @@ async def test_review04_4_teardown_budget_expiry_keeps_child_exit_and_runs_budge
         assert rc == 0
         assert teardown_calls == 1
     finally:
-        monkeypatch.setattr(async_proc_mod, "_signal_process_group", real_signal_pg)
+        monkeypatch.setattr(proc_mod, "_signal_process_group", real_signal_pg)
         _kill_fixture_group(desc_pid_file)

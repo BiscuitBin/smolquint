@@ -19,13 +19,12 @@ import sniffio
 import typer
 
 import smolquint.cli as cli_module
-from smolquint.async_process import AsyncProcessRunner
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME
 from smolquint.errors import ConfigError, DownloadError
-from smolquint.fakes import FakeAsyncProcessRunner, FakeDownloader, FakeProcessRunner
+from smolquint.fakes import FakeDownloader, FakeProcessRunner
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 from smolquint.workflows import Runtime, run_check
 
 EXPECTED_TWO_SIGNALS = 2
@@ -254,7 +253,7 @@ def _setup_blocking_hash_runtime(
 ) -> tuple[
     Path,
     Runtime,
-    FakeAsyncProcessRunner,
+    FakeProcessRunner,
     tuple[int, int, int, int],
 ]:
     project = tmp_path / "project"
@@ -264,7 +263,7 @@ def _setup_blocking_hash_runtime(
     pins = _make_pins(quint_bytes, eval_tar)
     started_r, started_w = os.pipe()
     release_r, release_w = os.pipe()
-    runner = FakeAsyncProcessRunner(thread_limiter_tokens=1)
+    runner = FakeProcessRunner(thread_limiter_tokens=1)
     q_pin = pins.quint_for(Platform.LINUX_X86_64)
     e_pin = pins.evaluator_for(Platform.LINUX_X86_64)
     downloader = FakeDownloader({q_pin.url: quint_bytes, e_pin.url: eval_tar})
@@ -272,8 +271,7 @@ def _setup_blocking_hash_runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "cache",
         downloader=downloader,
-        process_runner=FakeProcessRunner(),
-        async_process_runner=runner,
+        process_runner=runner,
         pins=pins,
     )
     return project, runtime, runner, (started_r, started_w, release_r, release_w)
@@ -282,12 +280,12 @@ def _setup_blocking_hash_runtime(
 # ------------------------------------------------ Command boundary contract ---
 
 
-def test_fake_async_process_runner_validates_thread_limiter_tokens() -> None:
-    """`FakeAsyncProcessRunner` mirrors `AsyncProcessRunner` limiter token validation."""
+def test_fake_process_runner_validates_thread_limiter_tokens() -> None:
+    """`FakeProcessRunner` mirrors `AnyioProcessRunner` limiter token validation."""
     with pytest.raises(ValueError, match="thread_limiter_tokens"):
-        FakeAsyncProcessRunner(thread_limiter_tokens=0)
+        FakeProcessRunner(thread_limiter_tokens=0)
     with pytest.raises(ValueError, match="thread_limiter_tokens"):
-        FakeAsyncProcessRunner(thread_limiter_tokens=True)
+        FakeProcessRunner(thread_limiter_tokens=True)
 
 
 @pytest.mark.anyio
@@ -595,7 +593,7 @@ def test_run_command_sync_boundary_maps_results_errors_cancellations_and_keyboar
     assert cleanup_calls == ["check", "verify", "join"]
 
 
-# --------------------------------- Cache `to_thread` bridge & limiter tests ---
+# ------------------------------------------- Cache hashing & limiter tests ---
 
 
 async def _run_heartbeat(stop: anyio.Event, counter: list[int]) -> None:
@@ -642,7 +640,7 @@ async def test_run_command_async_chains_cleanup_error_on_signal_cancel() -> None
 def _install_blocking_verify_digest(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    runner: FakeAsyncProcessRunner,
+    runner: FakeProcessRunner,
     started_w: int,
     release_r: int,
 ) -> _BlockingHashState:
@@ -759,7 +757,7 @@ def test_decision_0027_exists_and_is_indexed() -> None:
 
 
 @pytest.mark.anyio
-async def test_run_check_real_async_process_runner_passes_typecheck_and_tests(
+async def test_run_check_real_process_runner_passes_typecheck_and_tests(
     tmp_path: Path,
 ) -> None:
     """`run_check` runs real Quint typecheck and test processes end to end on both backends."""
@@ -791,8 +789,7 @@ async def test_run_check_real_async_process_runner_passes_typecheck_and_tests(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "user-cache",
         downloader=FakeDownloader({q_pin.url: fake_quint, e_pin.url: eval_tar}),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+        process_runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
         pins=pins,
     )
 
@@ -831,8 +828,7 @@ async def test_real_signal_cancels_running_check_and_kills_child_group_on_both_b
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / f"cache-{sig.name}-{phase}",
         downloader=FakeDownloader({q_pin.url: fake_quint, e_pin.url: eval_tar}),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+        process_runner=AnyioProcessRunner(terminate_grace_seconds=0.15),
         pins=pins,
     )
 
@@ -900,8 +896,8 @@ async def test_real_signal_to_cli_check_subprocess_kills_child_group_and_exits_c
         [
             "import os, pathlib, sys",
             "import smolquint.cli as cli_module",
-            "from smolquint.async_process import AsyncProcessRunner",
-            "from smolquint.fakes import FakeDownloader, FakeProcessRunner",
+            "from smolquint.process import AnyioProcessRunner",
+            "from smolquint.fakes import FakeDownloader",
             "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
             "from smolquint.workflows import Runtime",
             f"os.chdir({str(project)!r})",
@@ -925,8 +921,7 @@ async def test_real_signal_to_cli_check_subprocess_kills_child_group_and_exits_c
             "    platform=Platform.LINUX_X86_64,",
             f"    cache_dir=pathlib.Path({str(cache_dir)!r}),",
             "    downloader=FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes}),",
-            "    process_runner=FakeProcessRunner(),",
-            "    async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.15),",
+            "    process_runner=AnyioProcessRunner(terminate_grace_seconds=0.15),",
             "    pins=pins,",
             ")",
             "cli_module._build_runtime = lambda: rt",
@@ -941,7 +936,7 @@ async def test_real_signal_to_cli_check_subprocess_kills_child_group_and_exits_c
         "COLUMNS": "200",
         "TERMINAL_WIDTH": "200",
     }
-    outer_runner = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    outer_runner = AnyioProcessRunner(terminate_grace_seconds=0.5)
     try:
         async with outer_runner.start(
             ProcessRequest(

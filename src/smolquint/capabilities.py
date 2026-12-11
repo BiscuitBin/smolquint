@@ -12,10 +12,9 @@ from typing import Protocol
 
 import anyio
 
-from smolquint.async_process import AsyncProcessRunner, AsyncProcessRunnerProtocol
 from smolquint.errors import StudioUnavailableError, ToolExecutionError
 from smolquint.pins import HostPlatform, Platform, detect_host_platform
-from smolquint.process import ProcessRequest
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessRunner
 
 _SYSCTL_BINARY = "/usr/sbin/sysctl"
 _SYSCTL_TIMEOUT_SECONDS = 5.0
@@ -46,17 +45,17 @@ class VirtualizationProbe(Protocol):
 class SystemVirtualizationProbe:
     """Production virtualization probe using `sysctl` on macOS and `/dev/kvm` on Linux."""
 
-    def __init__(  # noqa: PLR0913  Explicit seams for async runner, timeout, sysctl, and KVM hooks.
+    def __init__(  # noqa: PLR0913  Explicit seams for runner, timeout, sysctl, and KVM hooks.
         self,
         *,
-        process_runner: AsyncProcessRunnerProtocol | None = None,
+        process_runner: ProcessRunner | None = None,
         timeout_seconds: float = _SYSCTL_TIMEOUT_SECONDS,
         sysctl_bin: str = _SYSCTL_BINARY,
         kvm_path: Path = _DEFAULT_KVM_PATH,
         stat_fn: Callable[[Path], os.stat_result] = os.stat,
         access_fn: Callable[[Path, int], bool] = os.access,
     ) -> None:
-        """Configure the async process runner seam, probe timeout, and Linux KVM hooks."""
+        """Configure the process runner seam, probe timeout, and Linux KVM hooks."""
         if (
             isinstance(timeout_seconds, bool)
             or not math.isfinite(timeout_seconds)
@@ -64,8 +63,8 @@ class SystemVirtualizationProbe:
         ):
             msg = f"timeout_seconds must be a positive finite number, got {timeout_seconds!r}"
             raise ValueError(msg)
-        self._process_runner: AsyncProcessRunnerProtocol = (
-            AsyncProcessRunner() if process_runner is None else process_runner
+        self._process_runner: ProcessRunner = (
+            AnyioProcessRunner() if process_runner is None else process_runner
         )
         self._timeout_seconds = timeout_seconds
         self._sysctl_bin = sysctl_bin

@@ -20,20 +20,18 @@ import respx
 import typer
 
 import smolquint.cli as cli_module
-from smolquint.async_process import AsyncProcessRunner
 from smolquint.cache import CacheInspection, CacheState, ToolCache
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.doctor import DoctorRuntime, run_doctor
 from smolquint.download import HttpxDownloader
 from smolquint.fakes import (
-    FakeAsyncProcessRunner,
     FakeDownloader,
     FakePortAllocator,
     FakeProcessRunner,
     FakeVirtualizationProbe,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, HostPlatform, PinSet, Platform
-from smolquint.process import ProcessRequest
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 from smolquint.quint import SIGNAL_EXIT_OFFSET
 from smolquint.split import VerifyPart
 from smolquint.verify import VERIFY_EXIT_TOOL_ERROR
@@ -352,13 +350,12 @@ async def test_signal_cancels_command_blocked_on_slow_download_without_second_si
 
     httpx2_mock.get(quint_pin.url).respond(200, content=_slow_stream())
 
-    runner = FakeAsyncProcessRunner()
+    runner = FakeProcessRunner()
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=cache_dir,
         downloader=HttpxDownloader(chunk_size=SMALL_CHUNK),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=runner,
+        process_runner=runner,
         pins=pins,
         port_allocator=FakePortAllocator(),
     )
@@ -418,7 +415,7 @@ async def test_signal_cancels_command_waiting_for_cross_process_artifact_lock(
     lock_path = locks_dir / f"{quint_pin.name}-{quint_pin.sha256}"
     ready_file = tmp_path / f"holder-ready-{cmd}.txt"
     real_flock = fcntl.flock
-    holder_runner = AsyncProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
+    holder_runner = AnyioProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
 
     async with holder_runner.start(
         ProcessRequest(
@@ -444,13 +441,12 @@ async def test_signal_cancels_command_waiting_for_cross_process_artifact_lock(
 
             receipt_path = tmp_path / f"lock-receipt-{cmd}-{sig.name}.json"
             downloader = FakeDownloader(payloads)
-            runner = FakeAsyncProcessRunner()
+            runner = FakeProcessRunner()
             runtime = Runtime(
                 platform=Platform.LINUX_X86_64,
                 cache_dir=cache_dir,
                 downloader=downloader,
-                process_runner=FakeProcessRunner(),
-                async_process_runner=runner,
+                process_runner=runner,
                 pins=pins,
                 port_allocator=FakePortAllocator(),
             )
@@ -505,7 +501,7 @@ async def test_doctor_does_not_block_on_cross_process_artifact_lock_and_cancels_
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / f"{quint_pin.name}-{quint_pin.sha256}"
     ready_file = tmp_path / "doctor-holder-ready.txt"
-    holder_runner = AsyncProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
+    holder_runner = AnyioProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
 
     async with holder_runner.start(
         ProcessRequest(
@@ -618,7 +614,7 @@ async def test_cli_subprocesses_cancel_promptly_on_single_signal_while_waiting_o
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / f"{quint_pin.name}-{quint_pin.sha256}"
     holder_ready = tmp_path / "shared-holder-ready.txt"
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
 
     async def _run_case(
         label: str,
@@ -635,8 +631,8 @@ async def test_cli_subprocesses_cancel_promptly_on_single_signal_while_waiting_o
             [
                 "import fcntl, os, pathlib",
                 "import smolquint.cli as cli_module",
-                "from smolquint.async_process import AsyncProcessRunner",
-                "from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner",
+                "from smolquint.process import AnyioProcessRunner",
+                "from smolquint.fakes import FakeDownloader, FakePortAllocator",
                 "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
                 "from smolquint.workflows import Runtime",
                 f"os.chdir({str(project)!r})",
@@ -658,8 +654,7 @@ async def test_cli_subprocesses_cancel_promptly_on_single_signal_while_waiting_o
                 "    platform=Platform.LINUX_X86_64,",
                 f"    cache_dir=pathlib.Path({str(cache_dir)!r}),",
                 "    downloader=FakeDownloader(),",
-                "    process_runner=FakeProcessRunner(),",
-                "    async_process_runner=AsyncProcessRunner(),",
+                "    process_runner=AnyioProcessRunner(),",
                 "    pins=pins,",
                 "    port_allocator=FakePortAllocator(),",
                 ")",
@@ -717,9 +712,9 @@ async def test_cli_subprocess_cancels_promptly_on_single_signal_during_slow_down
             "import anyio, os, pathlib, respx",
             "import pytest_httpx2",
             "import smolquint.cli as cli_module",
-            "from smolquint.async_process import AsyncProcessRunner",
+            "from smolquint.process import AnyioProcessRunner",
             "from smolquint.download import HttpxDownloader",
-            "from smolquint.fakes import FakePortAllocator, FakeProcessRunner",
+            "from smolquint.fakes import FakePortAllocator",
             "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
             "from smolquint.workflows import Runtime",
             f"os.chdir({str(project)!r})",
@@ -732,8 +727,7 @@ async def test_cli_subprocess_cancels_promptly_on_single_signal_during_slow_down
             "    platform=Platform.LINUX_X86_64,",
             f"    cache_dir=pathlib.Path({str(cache_dir)!r}),",
             "    downloader=HttpxDownloader(chunk_size=16),",
-            "    process_runner=FakeProcessRunner(),",
-            "    async_process_runner=AsyncProcessRunner(),",
+            "    process_runner=AnyioProcessRunner(),",
             "    pins=pins,",
             "    port_allocator=FakePortAllocator(),",
             ")",
@@ -745,7 +739,7 @@ async def test_cli_subprocess_cancels_promptly_on_single_signal_during_slow_down
         ]
     )
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
     async with outer.start(
         ProcessRequest(
             argv=(sys.executable, "-c", driver_script),
@@ -801,7 +795,7 @@ async def test_cli_doctor_subprocess_cancels_promptly_on_single_signal_during_in
         ]
     )
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
     async with outer.start(
         ProcessRequest(
             argv=(sys.executable, "-c", driver_script),

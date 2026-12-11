@@ -19,13 +19,12 @@ from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
 import smolquint.quint as quint_module
-from smolquint.async_process import AsyncProcessRunner
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, SpecTestTarget
 from smolquint.errors import CacheError
-from smolquint.fakes import FakeAsyncProcessRunner, FakeDownloader, FakeProcessRunner
+from smolquint.fakes import FakeDownloader, FakeProcessRunner
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 from smolquint.quint import QuintToolchain, TypecheckSpecResult, run_spec_test, typecheck_spec
 from smolquint.workflows import CheckReport, Runtime, run_check
 
@@ -166,8 +165,8 @@ def _build_driver_setup(
     return [
         "import os, pathlib, signal, sys",
         "import smolquint.cli as cli_module",
-        "from smolquint.async_process import AsyncProcessRunner",
-        "from smolquint.fakes import FakeDownloader, FakeProcessRunner",
+        "from smolquint.process import AnyioProcessRunner",
+        "from smolquint.fakes import FakeDownloader",
         "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
         "from smolquint.workflows import Runtime",
         f"os.chdir({str(project)!r})",
@@ -191,9 +190,8 @@ def _build_driver_setup(
         "    platform=Platform.LINUX_X86_64,",
         f"    cache_dir=pathlib.Path({str(cache_dir)!r}),",
         "    downloader=FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes}),",
-        "    process_runner=FakeProcessRunner(),",
         (
-            "    async_process_runner=AsyncProcessRunner("
+            "    process_runner=AnyioProcessRunner("
             f"terminate_grace_seconds={terminate_grace_seconds!r}),"
         ),
         "    pins=pins,",
@@ -267,7 +265,7 @@ async def test_late_sigterm_during_final_test_out_read_interrupts_check_cli(
         "cli_module.app(['check'], prog_name='smolquint')",
     ]
 
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.5)
     result = await runner.run(
         ProcessRequest(
             argv=(sys.executable, "-c", "\n".join(driver_lines)),
@@ -321,7 +319,7 @@ async def test_inherited_sig_ign_is_preserved_for_nohup_style_check_in_subproces
         "assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN",
     ]
 
-    outer = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.5)
     async with outer.start(
         ProcessRequest(
             argv=(sys.executable, "-c", "\n".join(driver_lines)),
@@ -372,7 +370,7 @@ async def test_embedded_cli_check_restores_exact_host_signal_handlers_in_subproc
         "assert seen == [int(signal.SIGTERM)], seen",
     ]
 
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.5)
     result = await runner.run(
         ProcessRequest(
             argv=(sys.executable, "-c", "\n".join(driver_lines)),
@@ -410,7 +408,7 @@ async def test_run_command_async_with_all_handled_signals_ignored_runs_cleanly(
         ]
     )
 
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.5)
     result = await runner.run(
         ProcessRequest(
             argv=(sys.executable, "-c", driver),
@@ -433,6 +431,8 @@ def _make_escaped_drain_toolchain(tmp_path: Path) -> tuple[Path, Path, QuintTool
     fake_quint_path.write_text(
         f"#!{sys.executable}\n"
         "import pathlib, subprocess, sys\n"
+        "if sys.argv[1:] == ['--warm']:\n"
+        "    sys.exit(0)\n"
         "child = subprocess.Popen(\n"
         "    [sys.executable, '-I', '-c', 'import time; time.sleep(60)'],\n"
         "    start_new_session=True,\n"
@@ -450,6 +450,25 @@ def _make_escaped_drain_toolchain(tmp_path: Path) -> tuple[Path, Path, QuintTool
     return project, escaped_pid_file, QuintToolchain(binary=fake_quint_path, quint_home=quint_home)
 
 
+# The first exec of a freshly written script can stall ~0.5 s on macOS while
+# the system vets it, so warm the fake once and leave the drain cases headroom.
+_DRAIN_CASE_TIMEOUT_SECONDS = 1.0
+
+
+async def _warm_fake_quint(
+    runner: AnyioProcessRunner, toolchain: QuintToolchain, cwd: Path
+) -> None:
+    warm = await runner.run(
+        ProcessRequest(
+            argv=(str(toolchain.binary), "--warm"),
+            cwd=cwd,
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=30.0,
+        )
+    )
+    assert warm.returncode == 0, warm
+
+
 def _clear_escaped(escaped_pid_file: Path) -> None:
     _kill_pid_quietly(escaped_pid_file)
     escaped_pid_file.unlink(missing_ok=True)
@@ -462,16 +481,17 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
 ) -> None:
     """Incomplete timeout drain sets `drain_completed=False`; runner keeps bytes, check drops."""
     project, escaped_pid_file, toolchain = _make_escaped_drain_toolchain(tmp_path)
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.1, drain_timeout_seconds=0.15)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.1, drain_timeout_seconds=0.15)
 
     try:
-        # 1. Direct AsyncProcessRunner client still gets partial bytes AND drain_completed=False.
+        await _warm_fake_quint(runner, toolchain, project)
+        # 1. Direct AnyioProcessRunner client still gets partial bytes AND drain_completed=False.
         raw = await runner.run(
             ProcessRequest(
                 argv=(str(toolchain.binary), "typecheck"),
                 cwd=project,
                 env={"PATH": "/usr/bin:/bin"},
-                timeout_seconds=0.35,
+                timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
             )
         )
         assert raw.timed_out is True
@@ -486,7 +506,7 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
             project_root=project,
             spec_relpath=Path("specs/counter.qnt"),
             runner=runner,
-            timeout_seconds=0.35,
+            timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
         )
         assert tc_res.passed is False
         assert tc_res.tool_error is True
@@ -508,7 +528,7 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
             project_root=project,
             target=SpecTestTarget(spec=Path("specs/counter.qnt")),
             runner=runner,
-            timeout_seconds=0.35,
+            timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
         )
         assert test_res.passed is False
         assert test_res.tool_error is True
@@ -518,7 +538,7 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
         _clear_escaped(escaped_pid_file)
 
         # 4. Completed drain on timeout (`drain_completed=True`) preserves captured streams.
-        completed_fake = FakeAsyncProcessRunner(
+        completed_fake = FakeProcessRunner(
             lambda _req: ProcessResult(
                 returncode=-signal.SIGTERM,
                 stdout="flushed out\n",
@@ -532,7 +552,7 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
             project_root=project,
             spec_relpath=Path("specs/counter.qnt"),
             runner=completed_fake,
-            timeout_seconds=0.35,
+            timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
         )
         assert (completed_tc.stdout, completed_tc.stderr) == ("flushed out\n", "flushed err\n")
     finally:
@@ -563,8 +583,7 @@ def test_signal_during_check_report_rendering_exits_with_interrupt_diagnostic(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / f"cache-{sig.name}",
         downloader=FakeDownloader({q_pin.url: quint_bytes, e_pin.url: eval_tar}),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(
+        process_runner=FakeProcessRunner(
             lambda _req: ProcessResult(returncode=0, stdout="", stderr="")
         ),
         pins=pins,
@@ -605,8 +624,7 @@ async def test_signal_during_report_step_in_run_command_async_on_both_backends(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "cache-async-report",
         downloader=FakeDownloader({q_pin.url: quint_bytes, e_pin.url: eval_tar}),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(
+        process_runner=FakeProcessRunner(
             lambda _req: ProcessResult(returncode=0, stdout="", stderr="")
         ),
         pins=pins,
@@ -753,8 +771,7 @@ def test_sigint_during_final_test_out_json_read_renders_empty_stdout(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "settle-check-cache",
         downloader=FakeDownloader({q_pin.url: quint_bytes, e_pin.url: eval_tar}),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(_handle),
+        process_runner=FakeProcessRunner(_handle),
         pins=pins,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)

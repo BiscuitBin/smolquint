@@ -22,7 +22,6 @@ import typer
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
-from smolquint.async_process import AsyncProcessRunner
 from smolquint.cache import CacheInspection, CacheState, ToolCache
 from smolquint.capabilities import (
     SystemVirtualizationProbe,
@@ -39,9 +38,9 @@ from smolquint.doctor import (
     run_doctor,
 )
 from smolquint.errors import StudioUnavailableError
-from smolquint.fakes import FakeAsyncProcessRunner, FakeVirtualizationProbe
+from smolquint.fakes import FakeProcessRunner, FakeVirtualizationProbe
 from smolquint.pins import SHIPPED_PINS, ArtifactPin, HostPlatform, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 SIGNAL_EXIT_OFFSET = 128
 EXPECTED_PID_COUNT = 2
@@ -194,7 +193,7 @@ async def test_darwin_probe_cancel_scope_times_out_hanging_async_runner() -> Non
             raise
         return ProcessResult(returncode=0, stdout="1\n", stderr="")  # pragma: no cover
 
-    runner = FakeAsyncProcessRunner(hang_forever)
+    runner = FakeProcessRunner(hang_forever)
     probe = SystemVirtualizationProbe(
         process_runner=runner,
         timeout_seconds=_PROBE_TIMEOUT_SECONDS,
@@ -230,7 +229,7 @@ async def test_darwin_probe_cancel_scope_kills_hanging_real_process_group(
         "open_process",
         _wrap_open_with_ready_file(anyio.open_process, ready_file),
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
     probe = SystemVirtualizationProbe(
         process_runner=runner,
         timeout_seconds=0.3,
@@ -297,7 +296,7 @@ async def test_darwin_probe_timely_answer_with_lingering_descendant_reports_avai
     )
     # Teardown grace (0.8s) deliberately exceeds probe timeout (0.4s) to prove the deadline
     # covers only the probe wait, never post-exit group teardown.
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.8, drain_timeout_seconds=0.2)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.8, drain_timeout_seconds=0.2)
     probe = SystemVirtualizationProbe(
         process_runner=runner,
         timeout_seconds=0.4,
@@ -308,7 +307,7 @@ async def test_darwin_probe_timely_answer_with_lingering_descendant_reports_avai
         cache_dir=tmp_path / "cache",
         virtualization_probe=probe,
         pins=SHIPPED_PINS,
-        async_process_runner=runner,
+        process_runner=runner,
     )
 
     try:
@@ -343,7 +342,7 @@ async def test_darwin_probe_propagates_outer_cancellation_instead_of_timeout() -
         return ProcessResult(returncode=0, stdout="1\n", stderr="")  # pragma: no cover
 
     probe = SystemVirtualizationProbe(
-        process_runner=FakeAsyncProcessRunner(block_until_cancelled),
+        process_runner=FakeProcessRunner(block_until_cancelled),
         timeout_seconds=5.0,
     )
 
@@ -374,7 +373,7 @@ async def test_darwin_probe_outer_cancel_during_timeout_teardown_not_swallowed()
         return ProcessResult(returncode=0, stdout="1\n", stderr="")  # pragma: no cover
 
     probe = SystemVirtualizationProbe(
-        process_runner=FakeAsyncProcessRunner(hang_with_shielded_teardown),
+        process_runner=FakeProcessRunner(hang_with_shielded_teardown),
         timeout_seconds=0.05,
     )
 
@@ -398,7 +397,7 @@ async def test_assess_capabilities_reports_unavailable_when_darwin_probe_hangs()
         return ProcessResult(returncode=0, stdout="1\n", stderr="")  # pragma: no cover
 
     probe = SystemVirtualizationProbe(
-        process_runner=FakeAsyncProcessRunner(hang),
+        process_runner=FakeProcessRunner(hang),
         timeout_seconds=0.05,
     )
     caps = await assess_capabilities(host=Platform.DARWIN_ARM64, virtualization_probe=probe)
@@ -433,7 +432,7 @@ async def test_doctor_cache_inspect_uses_runner_thread_limiter_and_never_abandon
     """`run_doctor` runs `ToolCache.inspect` hashing on the runner's limiter without abandoning."""
     import smolquint.cache as cache_module  # noqa: PLC0415  Patch internal hashing worker.
 
-    runner = FakeAsyncProcessRunner(thread_limiter_tokens=2)
+    runner = FakeProcessRunner(thread_limiter_tokens=2)
     limiter = runner.thread_limiter()
     state = _BlockingInspectState()
     started_r, started_w = os.pipe()
@@ -455,7 +454,7 @@ async def test_doctor_cache_inspect_uses_runner_thread_limiter_and_never_abandon
         cache_dir=tmp_path / "cache",
         virtualization_probe=FakeVirtualizationProbe(available=False),
         pins=SHIPPED_PINS,
-        async_process_runner=runner,
+        process_runner=runner,
     )
 
     exited_before_release = False
@@ -514,7 +513,7 @@ async def test_doctor_signal_cancels_hanging_probe_and_tears_down_group(
     """SIGINT/SIGTERM/SIGHUP cancels `doctor`, kills the probe group, and emits no report."""
     ready_file = tmp_path / f"doctor-sig-{sig.name}.txt"
     fake_sysctl = _write_hanging_sysctl_script(tmp_path / f"sysctl-{sig.name}.sh", ready_file)
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
     probe = SystemVirtualizationProbe(
         process_runner=runner,
         timeout_seconds=30.0,
@@ -525,7 +524,7 @@ async def test_doctor_signal_cancels_hanging_probe_and_tears_down_group(
         cache_dir=tmp_path / "cache",
         virtualization_probe=probe,
         pins=SHIPPED_PINS,
-        async_process_runner=runner,
+        process_runner=runner,
     )
     echoed: list[str] = []
     monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
@@ -674,7 +673,7 @@ async def test_doctor_console_script_respects_inherited_sig_ign(tmp_path: Path) 
     )
     env = os.environ.copy()
     env["SMOLQUINT_CACHE_DIR"] = str(tmp_path / "nohup-cache")
-    result = await AsyncProcessRunner().run(
+    result = await AnyioProcessRunner().run(
         ProcessRequest(
             argv=(sys.executable, "-c", wrapper),
             cwd=tmp_path,

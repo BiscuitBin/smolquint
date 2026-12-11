@@ -22,7 +22,6 @@ from typing import TypeGuard
 
 import anyio
 
-from smolquint.async_process import DEFAULT_THREAD_LIMITER_TOKENS
 from smolquint.download import Downloader
 from smolquint.errors import (
     ArchiveError,
@@ -32,6 +31,7 @@ from smolquint.errors import (
     DownloadError,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin
+from smolquint.process import DEFAULT_THREAD_LIMITER_TOKENS
 
 EXECUTABLE_MODE = 0o755
 REGULAR_FILE_MODE = 0o644
