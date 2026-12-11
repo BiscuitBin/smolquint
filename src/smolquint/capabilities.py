@@ -15,7 +15,7 @@ import anyio
 from smolquint.async_process import AsyncProcessRunner, AsyncProcessRunnerProtocol
 from smolquint.errors import StudioUnavailableError, ToolExecutionError
 from smolquint.pins import HostPlatform, Platform, detect_host_platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import ProcessRequest
 
 _SYSCTL_BINARY = "/usr/sbin/sysctl"
 _SYSCTL_TIMEOUT_SECONDS = 5.0
@@ -86,15 +86,14 @@ class SystemVirtualizationProbe:
         )
 
     async def _probe_darwin(self) -> VirtualizationStatus:
-        """Query `kern.hv_support` on macOS through the async runner under a cancel scope."""
+        """Query `kern.hv_support` on macOS with a wait-only cancel-scope timeout on the runner."""
         request = ProcessRequest(
             argv=(self._sysctl_bin, "-n", "kern.hv_support"),
             env=_SYSCTL_ENV,
+            timeout_seconds=self._timeout_seconds,
         )
-        result: ProcessResult | None = None
         try:
-            with anyio.move_on_after(self._timeout_seconds) as probe_scope:
-                result = await self._process_runner.run(request)
+            result = await self._process_runner.run(request)
         except ToolExecutionError as exc:
             await _cancel_checkpoint()
             return VirtualizationStatus(
@@ -103,8 +102,7 @@ class SystemVirtualizationProbe:
             )
 
         await _cancel_checkpoint()
-
-        if probe_scope.cancelled_caught or result is None or result.timed_out:
+        if result.timed_out:
             return VirtualizationStatus(
                 available=False,
                 detail="sysctl kern.hv_support timed out",

@@ -2,6 +2,7 @@
 """Dual-backend async tests for probe cancel scopes, cache offload, and doctor signals."""
 
 import contextlib
+import functools
 import json
 import os
 import select
@@ -18,6 +19,7 @@ import anyio
 import anyio.abc
 import pytest
 import typer
+from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
 from smolquint.async_process import AsyncProcessRunner
@@ -28,8 +30,14 @@ from smolquint.capabilities import (
     assess_capabilities,
     require_studio_capability,
 )
-from smolquint.command import CommandCancelledError, CommandContext
-from smolquint.doctor import DoctorReport, DoctorRuntime, ToolState, run_doctor
+from smolquint.command import CommandCancelledError
+from smolquint.doctor import (
+    DoctorReport,
+    DoctorRuntime,
+    ToolState,
+    format_doctor_json,
+    run_doctor,
+)
 from smolquint.errors import StudioUnavailableError
 from smolquint.fakes import FakeAsyncProcessRunner, FakeVirtualizationProbe
 from smolquint.pins import SHIPPED_PINS, ArtifactPin, HostPlatform, Platform
@@ -37,6 +45,7 @@ from smolquint.process import ProcessRequest, ProcessResult
 
 SIGNAL_EXIT_OFFSET = 128
 EXPECTED_PID_COUNT = 2
+_PROBE_TIMEOUT_SECONDS = 0.05
 _P = ParamSpec("_P")
 
 
@@ -173,7 +182,7 @@ def test_system_virtualization_probe_rejects_bool_timeout() -> None:
 
 @pytest.mark.anyio
 async def test_darwin_probe_cancel_scope_times_out_hanging_async_runner() -> None:
-    """A hanging async runner is cancelled by the probe's cancel scope on both backends."""
+    """A hanging async runner times out via `ProcessRequest.timeout_seconds` on both backends."""
     was_cancelled = False
 
     async def hang_forever(_request: ProcessRequest) -> ProcessResult:
@@ -186,7 +195,10 @@ async def test_darwin_probe_cancel_scope_times_out_hanging_async_runner() -> Non
         return ProcessResult(returncode=0, stdout="1\n", stderr="")  # pragma: no cover
 
     runner = FakeAsyncProcessRunner(hang_forever)
-    probe = SystemVirtualizationProbe(process_runner=runner, timeout_seconds=0.05)
+    probe = SystemVirtualizationProbe(
+        process_runner=runner,
+        timeout_seconds=_PROBE_TIMEOUT_SECONDS,
+    )
 
     status = await probe.probe(system="Darwin")
 
@@ -196,7 +208,7 @@ async def test_darwin_probe_cancel_scope_times_out_hanging_async_runner() -> Non
     )
     assert was_cancelled is True
     assert len(runner.calls) == 1
-    assert runner.calls[0].timeout_seconds is None
+    assert runner.calls[0].timeout_seconds == _PROBE_TIMEOUT_SECONDS
 
     with pytest.raises(StudioUnavailableError, match="timed out"):
         await require_studio_capability(
@@ -231,6 +243,84 @@ async def test_darwin_probe_cancel_scope_kills_hanging_real_process_group(
             available=False,
             detail="sysctl kern.hv_support timed out",
         )
+        pids = _read_recorded_pids(ready_file)
+        assert len(pids) == EXPECTED_PID_COUNT, f"expected 2 PIDs, got {pids!r}"
+        leader_pid, grandchild_pid = pids
+        await _assert_process_gone(leader_pid)
+        await _assert_process_gone(grandchild_pid)
+        await _assert_process_group_gone(leader_pid)
+    finally:
+        _kill_fixture_group(ready_file)
+
+
+def _write_timely_sysctl_with_lingering_descendant_script(
+    script_path: Path,
+    ready_file: Path,
+) -> Path:
+    """Create a `/bin/sh` script that prints `1` and exits 0 while a descendant ignores SIGTERM."""
+    ready_tmp = shlex.quote(str(ready_file.with_suffix(".tmp")))
+    ready_dst = shlex.quote(str(ready_file))
+    # Ignore SIGTERM in the parent before forking so the grandchild inherits SIG_IGN immediately
+    # with zero startup race, and redirect its stdio to /dev/null so the leader's pipes hit EOF.
+    script = "\n".join(
+        [
+            "#!/bin/sh",
+            "trap '' TERM",
+            "(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 &",
+            "grand_pid=$!",
+            f'printf \'%s\\n%s\\n\' "$$" "$grand_pid" > {ready_tmp}',
+            f"mv {ready_tmp} {ready_dst}",
+            "printf '1\\n'",
+            "exit 0",
+        ]
+    )
+    script_path.write_text(script + "\n", encoding="utf-8")
+    script_path.chmod(0o755)
+    return script_path
+
+
+@pytest.mark.anyio
+async def test_darwin_probe_timely_answer_with_lingering_descendant_reports_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timely `sysctl` answer stays available even when descendant teardown exceeds timeout."""
+    ready_file = tmp_path / "sysctl-timely-ready.txt"
+    fake_sysctl = _write_timely_sysctl_with_lingering_descendant_script(
+        tmp_path / "fake-sysctl-timely.sh",
+        ready_file,
+    )
+    monkeypatch.setattr(
+        anyio,
+        "open_process",
+        _wrap_open_with_ready_file(anyio.open_process, ready_file),
+    )
+    # Teardown grace (0.8s) deliberately exceeds probe timeout (0.4s) to prove the deadline
+    # covers only the probe wait, never post-exit group teardown.
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.8, drain_timeout_seconds=0.2)
+    probe = SystemVirtualizationProbe(
+        process_runner=runner,
+        timeout_seconds=0.4,
+        sysctl_bin=str(fake_sysctl),
+    )
+    runtime = DoctorRuntime(
+        host=HostPlatform.from_platform(Platform.DARWIN_ARM64),
+        cache_dir=tmp_path / "cache",
+        virtualization_probe=probe,
+        pins=SHIPPED_PINS,
+        async_process_runner=runner,
+    )
+
+    try:
+        report = await run_doctor(runtime)
+        assert report.capabilities.virtualization == VirtualizationStatus(
+            available=True,
+            detail="Apple Hypervisor.framework available (kern.hv_support=1)",
+        )
+        assert report.capabilities.studio.available is True
+        payload = json.loads(format_doctor_json(report))
+        assert payload["virtualization"]["available"] is True
+        assert payload["features"]["studio"]["available"] is True
         pids = _read_recorded_pids(ready_file)
         assert len(pids) == EXPECTED_PID_COUNT, f"expected 2 PIDs, got {pids!r}"
         leader_pid, grandchild_pid = pids
@@ -416,6 +506,7 @@ async def test_doctor_cache_inspect_uses_runner_thread_limiter_and_never_abandon
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 async def test_doctor_signal_cancels_hanging_probe_and_tears_down_group(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     sig: signal.Signals,
 ) -> None:
     """SIGINT/SIGTERM/SIGHUP cancels `doctor`, kills the probe group, and emits no report."""
@@ -434,12 +525,9 @@ async def test_doctor_signal_cancels_hanging_probe_and_tears_down_group(
         pins=SHIPPED_PINS,
         async_process_runner=runner,
     )
-    rendered: list[DoctorReport] = []
-
-    async def _body(ctx: CommandContext) -> None:
-        report = await run_doctor(runtime)
-        await ctx.settle_signals()
-        rendered.append(report)
+    echoed: list[str] = []
+    monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
+    monkeypatch.setattr(typer, "echo", lambda msg, **_kw: echoed.append(str(msg)))
 
     async def _send_signal_once_ready() -> None:
         await _wait_for_file(ready_file)
@@ -450,14 +538,20 @@ async def test_doctor_signal_cancels_hanging_probe_and_tears_down_group(
         async with anyio.create_task_group() as tg:
             tg.start_soon(_send_signal_once_ready)
             try:
-                await cli_module.run_command_async(_body, command_label="Doctor")
+                await cli_module.run_command_async(
+                    functools.partial(
+                        cli_module._doctor_command_body,  # noqa: SLF001  Drive production body.
+                        json_output=False,
+                    ),
+                    command_label="Doctor",
+                )
             except CommandCancelledError as exc:
                 captured_exc = exc
 
         assert captured_exc is not None
         assert captured_exc.sig is sig
         assert str(captured_exc) == f"Doctor interrupted by {sig.name}."
-        assert rendered == []
+        assert echoed == []
 
         with pytest.raises(typer.Exit) as exit_info:
             cli_module.handle_command_cancelled(captured_exc)
@@ -478,7 +572,7 @@ async def test_doctor_settle_signals_before_render_suppresses_output_on_late_sig
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A signal delivered during the final cache inspection prevents report rendering."""
+    """A late signal as `run_doctor` returns prevents rendering in production call order."""
     runtime = DoctorRuntime(
         host=HostPlatform.from_platform(Platform.LINUX_X86_64),
         cache_dir=tmp_path / "cache",
@@ -487,29 +581,80 @@ async def test_doctor_settle_signals_before_render_suppresses_output_on_late_sig
     )
     inspected: list[str] = []
 
-    def signal_on_last_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
+    def record_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
         del self
         inspected.append(pin.name)
-        if pin.name == "apalache":
-            os.kill(os.getpid(), signal.SIGTERM)
         return CacheInspection(state=CacheState.MISSING)
 
-    monkeypatch.setattr(ToolCache, "inspect", signal_on_last_inspect)
+    real_run_doctor = run_doctor
 
-    rendered: list[DoctorReport] = []
+    async def run_doctor_then_signal(rt: DoctorRuntime) -> DoctorReport:
+        report = await real_run_doctor(rt)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return report
 
-    async def _body(ctx: CommandContext) -> None:
-        report = await run_doctor(runtime)
-        await ctx.settle_signals()
-        rendered.append(report)
+    echoed: list[str] = []
+    monkeypatch.setattr(ToolCache, "inspect", record_inspect)
+    monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
+    monkeypatch.setattr(cli_module, "run_doctor", run_doctor_then_signal)
+    monkeypatch.setattr(typer, "echo", lambda msg, **_kw: echoed.append(str(msg)))
 
     with pytest.raises(CommandCancelledError) as exc_info:
-        await cli_module.run_command_async(_body, command_label="Doctor")
+        await cli_module.run_command_async(
+            functools.partial(
+                cli_module._doctor_command_body,  # noqa: SLF001  Drive production body.
+                json_output=True,
+            ),
+            command_label="Doctor",
+        )
 
     assert exc_info.value.sig is signal.SIGTERM
     assert str(exc_info.value) == "Doctor interrupted by SIGTERM."
     assert inspected == ["quint", "rust-evaluator", "jre", "apalache"]
-    assert rendered == []
+    assert echoed == []
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--json"]])
+def test_doctor_command_late_signal_suppresses_output_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: list[str],
+) -> None:
+    """Real `cli.doctor_command` settles a late signal before rendering human or JSON output."""
+    runtime = DoctorRuntime(
+        host=HostPlatform.from_platform(Platform.LINUX_X86_64),
+        cache_dir=tmp_path / "cache",
+        virtualization_probe=FakeVirtualizationProbe(available=False),
+        pins=SHIPPED_PINS,
+    )
+    inspected: list[str] = []
+
+    def record_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
+        del self
+        inspected.append(pin.name)
+        return CacheInspection(state=CacheState.MISSING)
+
+    real_run_doctor = run_doctor
+
+    async def run_doctor_then_signal(rt: DoctorRuntime) -> DoctorReport:
+        report = await real_run_doctor(rt)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return report
+
+    monkeypatch.setattr(ToolCache, "inspect", record_inspect)
+    monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
+    monkeypatch.setattr(cli_module, "run_doctor", run_doctor_then_signal)
+
+    result = CliRunner(env={"COLUMNS": "200", "TERMINAL_WIDTH": "200"}).invoke(
+        cli_module.app,
+        ["doctor", *extra_args],
+        prog_name="smolquint",
+    )
+
+    assert result.exit_code == SIGNAL_EXIT_OFFSET + int(signal.SIGTERM)
+    assert result.stdout == ""
+    assert result.stderr == "Error: Doctor interrupted by SIGTERM.\n"
+    assert inspected == ["quint", "rust-evaluator", "jre", "apalache"]
 
 
 @pytest.mark.anyio
@@ -551,7 +696,7 @@ async def test_doctor_console_script_respects_inherited_sig_ign(tmp_path: Path) 
 async def test_doctor_error_report_sets_exit_code_1_inside_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cache errors inside `_emit_doctor_report` raise `typer.Exit(1)` via `run_command_async`."""
+    """Cache errors inside `_doctor_command_body` raise `typer.Exit(1)` via `run_command_async`."""
     runtime = DoctorRuntime(
         host=HostPlatform.from_platform(Platform.LINUX_X86_64),
         cache_dir=None,
@@ -560,15 +705,17 @@ async def test_doctor_error_report_sets_exit_code_1_inside_boundary(
         cache_error="broken cache override",
     )
     echoed: list[str] = []
+    monkeypatch.setattr(cli_module, "_build_doctor_runtime", lambda: runtime)
     monkeypatch.setattr(typer, "echo", lambda msg, **_kw: echoed.append(str(msg)))
 
-    async def _body(ctx: CommandContext) -> None:
-        report = await run_doctor(runtime)
-        await ctx.settle_signals()
-        cli_module._emit_doctor_report(report, json_output=True)  # noqa: SLF001  Test boundary.
-
     with pytest.raises(typer.Exit) as exit_info:
-        await cli_module.run_command_async(_body, command_label="Doctor")
+        await cli_module.run_command_async(
+            functools.partial(
+                cli_module._doctor_command_body,  # noqa: SLF001  Drive production body.
+                json_output=True,
+            ),
+            command_label="Doctor",
+        )
 
     assert exit_info.value.exit_code == 1
     assert len(echoed) == 1

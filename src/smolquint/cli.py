@@ -618,6 +618,14 @@ def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> None:
         raise typer.Exit(code=1)
 
 
+async def _doctor_command_body(ctx: CommandContext, *, json_output: bool) -> None:
+    """Execute `smolquint doctor`, settle pending signals, and render the report."""
+    runtime = _build_doctor_runtime()
+    report = await run_doctor(runtime)
+    await ctx.settle_signals()
+    _emit_doctor_report(report, json_output=json_output)
+
+
 @app.command("doctor")
 def doctor_command(
     *,
@@ -630,11 +638,7 @@ def doctor_command(
     ] = False,
 ) -> None:
     """Inspect host platform, virtualization, pinned tool cache, and runnable features."""
-
-    async def _run(ctx: CommandContext) -> None:
-        runtime = _build_doctor_runtime()
-        report = await run_doctor(runtime)
-        await ctx.settle_signals()
-        _emit_doctor_report(report, json_output=json_output)
-
-    run_command(_run, command_label="Doctor")
+    run_command(
+        functools.partial(_doctor_command_body, json_output=json_output),
+        command_label="Doctor",
+    )

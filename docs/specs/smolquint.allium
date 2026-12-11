@@ -1477,10 +1477,12 @@ rule DoctorReportsSupportedHost {
         -- check plus `O_NOFOLLOW | O_NONBLOCK` and `fstat`) so FIFOs or
         -- symlinks are reported as `corrupt` without blocking. Reports
         -- platform, virtualization availability via the async probe seam
-        -- (enforcing the macOS `sysctl` timeout with a finite
-        -- `anyio.move_on_after` cancel scope around `AsyncProcessRunner`,
-        -- tearing down any hanging child process group and reporting
-        -- virtualization unavailable on timeout), each pinned tool's
+        -- (passing the macOS `sysctl` timeout on `ProcessRequest.timeout_seconds`
+        -- so `AsyncProcessRunner` enforces it with a finite `anyio.move_on_after`
+        -- cancel scope around the process wait only while keeping group teardown
+        -- separately bounded — tearing down any hanging child process group and
+        -- reporting virtualization unavailable on timeout, without misclassifying
+        -- a timely answer whose descendant outlives `SIGTERM`), each pinned tool's
         -- installation, pin-match status (`missing`, `valid`, or `corrupt`),
         -- and diagnostic `reason` when corrupt, and whether `check`, `verify`,
         -- and `studio` can run on this host. Writes human-readable text by

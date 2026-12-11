@@ -260,7 +260,7 @@ async def test_system_virtualization_probe_darwin_uses_process_runner_seam(
     assert call.argv == ("/usr/sbin/sysctl", "-n", "kern.hv_support")
     assert call.env is not None
     assert "PATH" in call.env
-    assert call.timeout_seconds is None
+    assert call.timeout_seconds is not None
 
 
 @pytest.mark.anyio
