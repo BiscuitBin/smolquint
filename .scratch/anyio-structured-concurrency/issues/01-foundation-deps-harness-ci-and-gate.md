@@ -25,12 +25,12 @@ Enforcement, all part of `just check`:
 
 **Status:** ready-for-agent
 
-- [ ] `anyio` and `httpx2` are runtime dependencies with compatible ranges; `trio`, `respx` and `pytest-httpx2` are exact dev pins; `uv.lock` is regenerated, not hand-edited
-- [ ] Decision 0024 records the eight rules and the enforcement above and is in the decisions index; the Allium spec states the rules as invariants and `just spec-gate` passes
-- [ ] anyio's pytest plugin is active with an `anyio_backend` fixture chosen by a `--backend` option or an environment variable; `just check` runs the whole suite on both asyncio and trio, and `just py-test` accepts a backend
-- [ ] The 95% coverage floor holds; coverage from both backend runs is combined or each run meets the floor (say which in the PR)
-- [ ] Each CI gate leg (Linux 3.11, Linux 3.14, macOS 3.14) runs as an asyncio job and a trio job; the aggregate required `check` job keeps its name, so branch protection does not change
-- [ ] The banned-API config is in `ruff.toml` with a commented per-file legacy allowlist; a test plants a violation and shows ruff rejecting it
-- [ ] `scripts/check_structured_concurrency.py` runs in `just check`; its tests plant each forbidden pattern (abandon-on-cancel, `from_thread`, `lowlevel`, bare `TaskGroup`/`CancelScope`, unbounded shield, `anyio.run` outside `cli.py`) and show the gate rejecting it, and show a clean file passing
-- [ ] Offline `wheel-smoke`, the install-route fixtures and `just audit` pass with the new runtime dependencies
-- [ ] No command behaviour changes; the PR body maps any removed or rewritten test to its replacement
+- [x] `anyio` and `httpx2` are runtime dependencies with compatible ranges; `trio`, `respx` and `pytest-httpx2` are exact dev pins; `uv.lock` is regenerated, not hand-edited
+- [x] Decision 0024 records the eight rules and the enforcement above and is in the decisions index; the Allium spec states the rules as invariants and `just spec-gate` passes
+- [x] anyio's pytest plugin is active with an `anyio_backend` fixture chosen by a `--backend` option or an environment variable; `just check` runs the whole suite on both asyncio and trio, and `just py-test` accepts a backend
+- [x] The 95% coverage floor holds; coverage from both backend runs is combined or each run meets the floor (say which in the PR)
+- [x] Each CI gate leg (Linux 3.11, Linux 3.14, macOS 3.14) runs as an asyncio job and a trio job; the aggregate required `check` job keeps its name, so branch protection does not change
+- [x] The banned-API config is in `ruff.toml` with a commented per-file legacy allowlist; a test plants a violation and shows ruff rejecting it
+- [x] `scripts/check_structured_concurrency.py` runs in `just check`; its tests plant each forbidden pattern (abandon-on-cancel, `from_thread`, `lowlevel`, bare `TaskGroup`/`CancelScope`, unbounded shield, `anyio.run` outside `cli.py`) and show the gate rejecting it, and show a clean file passing
+- [x] Offline `wheel-smoke`, the install-route fixtures and `just audit` pass with the new runtime dependencies
+- [x] No command behaviour changes; the PR body maps any removed or rewritten test to its replacement

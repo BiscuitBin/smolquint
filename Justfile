@@ -58,20 +58,48 @@ lint:
     uv run --frozen prek run --all-files
 
 # Run the test suite (uncovered, for quick local iteration).
+# Accepts a leading backend name (`asyncio` or `trio`), `--backend <name>`,
+# or `SMOLQUINT_ANYIO_BACKEND`, plus any pytest arguments.
 py-test *args:
-    uv run --frozen pytest ${1+"$@"}
-
-# Run the test suite under coverage and enforce the floor in .coveragerc.
-coverage:
     #!/bin/sh
     set -eu
+    if [ "$#" -gt 0 ] && { [ "$1" = "asyncio" ] || [ "$1" = "trio" ]; }; then
+        backend=$1
+        shift
+        exec uv run --frozen pytest --backend "$backend" ${1+"$@"}
+    fi
+    exec uv run --frozen pytest ${1+"$@"}
+
+# Run the structured-concurrency AST gate across src/ and tests/.
+concurrency-gate *paths:
+    if [ "$#" -eq 0 ]; then uv run --frozen python scripts/check_structured_concurrency.py; else uv run --frozen python scripts/check_structured_concurrency.py "$@"; fi
+
+# Run the test suite under coverage and enforce the floor in .coveragerc.
+# With no backend argument and SMOLQUINT_ANYIO_BACKEND unset, runs both
+# asyncio and trio and enforces the 95% floor on each backend.
+coverage backend="":
+    #!/bin/sh
+    set -eu
+    selected="${1:-${SMOLQUINT_ANYIO_BACKEND:-}}"
+    case "$selected" in
+        "") backends="asyncio trio" ;;
+        asyncio|trio) backends="$selected" ;;
+        *)
+            printf 'coverage: unsupported backend %s (expected asyncio or trio)\n' "$selected" >&2
+            exit 2
+            ;;
+    esac
     tmp_base=${TMPDIR:-/tmp}
     tmpdir=$(mktemp -d "${tmp_base%/}/smolquint-coverage.XXXXXX")
     trap 'rm -rf "$tmpdir"' EXIT
-    export COVERAGE_FILE="$tmpdir/.coverage"
-    uv run --frozen coverage run -m pytest
-    uv run --frozen coverage combine --quiet
-    uv run --frozen coverage report
+    for backend in $backends; do
+        printf '==> coverage (%s)\n' "$backend"
+        mkdir -p "$tmpdir/$backend"
+        export COVERAGE_FILE="$tmpdir/$backend/.coverage"
+        uv run --frozen coverage run -m pytest --backend "$backend"
+        uv run --frozen coverage combine --quiet
+        uv run --frozen coverage report
+    done
 
 # Build wheel and sdist into a fresh temp dir and smoke-test them offline,
 # or pass `--dist-dir DIR` / `--wheel PATH [--sdist PATH]` for pre-built files.
@@ -88,6 +116,7 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
+        concurrency-gate \
         lint \
         coverage \
         wheel-smoke \

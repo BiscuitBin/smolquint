@@ -68,7 +68,16 @@ REQUIRED_PACKAGE_FILES = frozenset(
         "smolquint/py.typed",
     }
 )
-DEV_ONLY_MODULES = ("alliumpy", "pytest", "mypy", "ruff", "coverage")
+DEV_ONLY_MODULES = (
+    "alliumpy",
+    "pytest",
+    "mypy",
+    "ruff",
+    "coverage",
+    "trio",
+    "respx",
+    "pytest_httpx2",
+)
 STRIPPED_ENV_VARS = frozenset(
     {
         "VIRTUAL_ENV",
