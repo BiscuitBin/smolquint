@@ -5,6 +5,7 @@ import contextlib
 import errno
 import gc
 import os
+import shlex
 import signal
 import socket
 import stat
@@ -320,12 +321,14 @@ async def test_async_runner_run_escalates_to_sigkill_when_sigterm_ignored(
 @pytest.mark.parametrize("close_descendant_stdio", [False, True])
 async def test_async_runner_run_kills_descendant_outliving_leader(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     close_descendant_stdio: bool,
 ) -> None:
     """A SIGTERM-ignoring descendant outliving the leader is escalated to SIGKILL and cleaned."""
     pid_file = tmp_path / f"descendant-{close_descendant_stdio}.pid"
     sigterm_marker = tmp_path / f"descendant-{close_descendant_stdio}.sigterm"
+    leader_ready = tmp_path / f"leader-ready-{close_descendant_stdio}.flag"
     descendant_code = _sigterm_ignoring_descendant_code(pid_file, sigterm_marker)
     stdio_args = (
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL"
@@ -344,16 +347,23 @@ async def test_async_runner_run_kills_descendant_outliving_leader(
             ),
             "    time.sleep(0.01)",
             "print('leader-done', flush=True)",
+            f"pathlib.Path({str(leader_ready)!r}).write_text('ready', encoding='utf-8')",
         ]
     )
     runner = AsyncProcessRunner(terminate_grace_seconds=0.15, drain_timeout_seconds=0.5)
+    if not close_descendant_stdio:
+        monkeypatch.setattr(
+            anyio,
+            "open_process",
+            _wrap_open_with_ready_file(anyio.open_process, leader_ready),
+        )
 
     start = anyio.current_time()
     result = await runner.run(
         ProcessRequest(
             argv=(sys.executable, "-I", "-c", leader_code),
             env={"PATH": "/usr/bin:/bin"},
-            timeout_seconds=0.4 if not close_descendant_stdio else None,
+            timeout_seconds=0.2 if not close_descendant_stdio else None,
         )
     )
     elapsed = anyio.current_time() - start
@@ -731,7 +741,8 @@ async def test_async_runner_start_tears_down_group_on_normal_exit_error_and_canc
             await _wait_for_file(cancel_file)
             scope.cancel()
     assert scope.cancelled_caught is True
-    assert cancel_proc_ref[0].result is not None
+    assert cancel_proc_ref[0].returncode == -signal.SIGKILL
+    assert cancel_proc_ref[0].result is None
     cancel_pids = _read_nonempty_text(cancel_file)
     assert cancel_pids is not None
     for pid_str in cancel_pids.splitlines():
@@ -899,8 +910,73 @@ async def test_async_runner_start_wraps_emfile_on_capture_and_devnull_files(
     assert all(getattr(fh, "closed", False) is True for fh in opened_capture)
 
 
+async def _run_fd_leak_cycle(  # noqa: PLR0913  Explicit test cycle inputs.
+    runner: AsyncProcessRunner,
+    *,
+    tmp_path: Path,
+    idx: int,
+    env: dict[str, str],
+    fast_req: ProcessRequest,
+    sleep_req: ProcessRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> int:
+    """Exercise all run/start lifecycles once and return the escaped child PID to reap."""
+
+    async def _fail_inside_start() -> None:
+        async with runner.start(sleep_req):
+            msg = "cleanup"
+            raise RuntimeError(msg)
+
+    assert (await runner.run(fast_req)).returncode == 0
+    inherit_req = ProcessRequest(
+        argv=(sys.executable, "-I", "-c", "pass"),
+        env=env,
+        stdio=StdioMode.INHERIT,
+    )
+    assert (await runner.run(inherit_req)).returncode == 0
+    assert (
+        await runner.run(ProcessRequest(argv=sleep_req.argv, env=env, timeout_seconds=0.05))
+    ).timed_out is True
+
+    esc_file = tmp_path / f"esc-{idx}.pid"
+    esc_code = (
+        "import pathlib, subprocess, sys; "
+        "c = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'],"
+        " start_new_session=True); "
+        f"pathlib.Path({str(esc_file)!r}).write_text(str(c.pid), encoding='utf-8')"
+    )
+    real_open = anyio.open_process
+    monkeypatch.setattr(anyio, "open_process", _wrap_open_with_ready_file(real_open, esc_file))
+    try:
+        await runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", esc_code), env=env, timeout_seconds=0.1
+            )
+        )
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open)
+    esc_pid = _read_nonempty_text(esc_file)
+    assert esc_pid is not None
+
+    async with runner.start(fast_req) as p1:
+        await p1.wait()
+    with pytest.raises(RuntimeError, match="cleanup"):
+        await _fail_inside_start()
+    with anyio.move_on_after(0.05):
+        async with runner.start(sleep_req) as p2:
+            await p2.wait()
+    with pytest.raises(ToolExecutionError):
+        async with runner.start(ProcessRequest(argv=("/nonexistent/smolquint-fd-check",))):
+            pass  # pragma: no cover
+
+    return int(esc_pid)
+
+
 @pytest.mark.anyio
-async def test_async_runner_leaks_no_file_descriptors(tmp_path: Path) -> None:
+async def test_async_runner_leaks_no_file_descriptors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Repeated run/start lifecycles (normal, timeout, cancel, drain, error) leak zero FDs."""
     runner = AsyncProcessRunner(terminate_grace_seconds=0.1, drain_timeout_seconds=0.1)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
@@ -918,11 +994,6 @@ async def test_async_runner_leaks_no_file_descriptors(tmp_path: Path) -> None:
         env=env,
     )
 
-    async def _fail_inside_start() -> None:
-        async with runner.start(sleep_req):
-            msg = "cleanup"
-            raise RuntimeError(msg)
-
     # Warm up event loop / worker thread pool / child watcher before recording FD baseline.
     await runner.run(fast_req)
     async with runner.start(fast_req) as warm_proc:
@@ -934,54 +1005,16 @@ async def test_async_runner_leaks_no_file_descriptors(tmp_path: Path) -> None:
     escaped_pids: list[int] = []
     try:
         for idx in range(3):
-            res = await runner.run(fast_req)
-            assert res.returncode == 0
-
-            res_inherit = await runner.run(
-                ProcessRequest(
-                    argv=(sys.executable, "-I", "-c", "pass"),
-                    env=env,
-                    stdio=StdioMode.INHERIT,
-                )
+            pid = await _run_fd_leak_cycle(
+                runner,
+                tmp_path=tmp_path,
+                idx=idx,
+                env=env,
+                fast_req=fast_req,
+                sleep_req=sleep_req,
+                monkeypatch=monkeypatch,
             )
-            assert res_inherit.returncode == 0
-
-            res_to = await runner.run(
-                ProcessRequest(argv=sleep_req.argv, env=env, timeout_seconds=0.05)
-            )
-            assert res_to.timed_out is True
-
-            esc_file = tmp_path / f"esc-{idx}.pid"
-            esc_code = (
-                "import pathlib, subprocess, sys; "
-                "c = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'],"
-                " start_new_session=True); "
-                f"pathlib.Path({str(esc_file)!r}).write_text(str(c.pid), encoding='utf-8')"
-            )
-            await runner.run(
-                ProcessRequest(
-                    argv=(sys.executable, "-I", "-c", esc_code),
-                    env=env,
-                    timeout_seconds=0.1,
-                )
-            )
-            esc_pid = _read_nonempty_text(esc_file)
-            if esc_pid is not None:
-                escaped_pids.append(int(esc_pid))
-
-            async with runner.start(fast_req) as p1:
-                await p1.wait()
-
-            with pytest.raises(RuntimeError, match="cleanup"):
-                await _fail_inside_start()
-
-            with anyio.move_on_after(0.05):
-                async with runner.start(sleep_req) as p2:
-                    await p2.wait()
-
-            with pytest.raises(ToolExecutionError):
-                async with runner.start(ProcessRequest(argv=("/nonexistent/smolquint-fd-check",))):
-                    pass  # pragma: no cover
+            escaped_pids.append(pid)
     finally:
         for pid in escaped_pids:
             with contextlib.suppress(ProcessLookupError):
@@ -1096,7 +1129,10 @@ async def test_async_owns_tcp_port_linux_proc_seam(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_async_owns_tcp_port_lsof_seam_fake_and_real(tmp_path: Path) -> None:
+async def test_async_owns_tcp_port_lsof_seam_fake_and_real(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """When `/proc` is absent, async `owns_tcp_port` runs `lsof` via AnyIO with a time limit."""
     missing_proc = tmp_path / "no-proc"
 
@@ -1167,12 +1203,9 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(tmp_path: Path) -> No
         "-sTCP:LISTEN",
         "-Fp",
     )
-    assert fake_runner.calls[0].timeout_seconds is not None
-    assert 0 < fake_runner.calls[0].timeout_seconds <= 0.35  # noqa: PLR2004  Capped under budget.
-    assert fake_runner.calls[1].timeout_seconds is not None
-    assert 0 < fake_runner.calls[1].timeout_seconds <= PORT_PROBE_TIMEOUT_CAP
-    assert fake_runner.calls[2].timeout_seconds is not None
-    assert 0 < fake_runner.calls[2].timeout_seconds <= PORT_PROBE_TIMEOUT_CAP
+    assert fake_runner.calls[0].timeout_seconds == pytest.approx(0.35)
+    assert fake_runner.calls[1].timeout_seconds == pytest.approx(PORT_PROBE_TIMEOUT_CAP)
+    assert fake_runner.calls[2].timeout_seconds == pytest.approx(PORT_PROBE_TIMEOUT_CAP)
 
     timeout_runner = FakeAsyncProcessRunner(
         lambda _req: ProcessResult(
@@ -1224,23 +1257,36 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(tmp_path: Path) -> No
 
     slow_pid_file = tmp_path / "slow-lsof.pid"
     slow_lsof = tmp_path / "fake-lsof-slow"
+    resolved_pid = _resolve_path(slow_pid_file)
+    resolved_tmp = _resolve_path(tmp_path / "slow-lsof.pid.tmp")
     slow_lsof.write_text(
-        f"#!/bin/sh\necho $$ > {str(slow_pid_file)!r}\nexec sleep 60\n",
+        "#!/bin/sh\n"
+        "PATH=/usr/bin:/bin:$PATH; export PATH\n"
+        f"printf '%s\\n' \"$$\" > {shlex.quote(resolved_tmp)} && "
+        f"mv {shlex.quote(resolved_tmp)} {shlex.quote(resolved_pid)}\n"
+        "exec sleep 60\n",
         encoding="utf-8",
     )
     slow_lsof.chmod(stat.S_IRWXU)
-    start = anyio.current_time()
-    assert (
-        await owns_tcp_port(
-            42,
-            8822,
-            timeout_seconds=0.35,
-            proc_root=missing_proc,
-            lsof_bin=str(slow_lsof),
-        )
-        is False
+    real_open = anyio.open_process
+    monkeypatch.setattr(
+        anyio, "open_process", _wrap_open_with_ready_file(real_open, slow_pid_file)
     )
-    assert anyio.current_time() - start < 1.0  # Proves lsof timed out within budget.
+    try:
+        start = anyio.current_time()
+        assert (
+            await owns_tcp_port(
+                42,
+                8822,
+                timeout_seconds=0.35,
+                proc_root=missing_proc,
+                lsof_bin=str(slow_lsof),
+            )
+            is False
+        )
+        assert anyio.current_time() - start < 1.2  # noqa: PLR2004  Cap + short teardown grace.
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open)
     slow_pid_text = _read_nonempty_text(slow_pid_file)
     assert slow_pid_text is not None
     await _assert_process_gone(int(slow_pid_text))

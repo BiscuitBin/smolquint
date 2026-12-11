@@ -2618,8 +2618,9 @@ rule ProbePortOwnershipLsofAnyio {
 
     @guidance
         -- Outside Linux (macOS), async `owns_tcp_port` invokes `/usr/sbin/lsof`
-        -- through AnyIO with a short teardown grace so spawn, wait, and teardown
-        -- all fit inside the caller's bounded timeout cap.
+        -- through AnyIO with the full capped caller timeout, the normal spawn
+        -- backstop (returning false on spawn timeout), and a short teardown
+        -- grace.
 }
 
 rule RunStructuredWait {
@@ -3165,19 +3166,22 @@ surface CliCommands {
         -- SIGKILL escalation pass plus bounded post-timeout drain on expiry (and
         -- cleans up any lingering group members after EOF), inherited `run`
         -- passes raw bytes unchanged, single-use `start` enters a scope-owned
-        -- process group (`start_new_session`) that always tears down its group
-        -- inside a finite shielded cancel scope on exit, error, or cancellation
-        -- (including mid-spawn), reads capture files through the runner's
-        -- limited worker thread while always closing both descriptors and
-        -- recording terminal read errors consistently, checkpoints outside the
-        -- shield after cleanup so caller cancellation is never swallowed (while
+        -- process group (`start_new_session`) supporting both captured temp files
+        -- and inherited stdio that always tears down its group inside one finite
+        -- shielded cancel scope on exit, error, or cancellation (including
+        -- mid-spawn), reads capture files unshielded and cancellably afterward
+        -- through the runner's limited worker thread while always closing both
+        -- descriptors, never publishing an incomplete read, and recording
+        -- terminal read errors consistently, checkpoints outside the shield
+        -- after cleanup so caller cancellation is never swallowed (while
         -- preserving propagating body exceptions), calls `proc.aclose()` only
-        -- after reap is confirmed while closing streams boundedly, async
-        -- `owns_tcp_port` enforces a monotonic deadline under the runner's
-        -- lazily created `CapacityLimiter` on Linux `/proc` and fits spawn, wait,
-        -- and short-grace teardown of `/usr/sbin/lsof` inside the caller's cap
-        -- elsewhere, and `FakeAsyncProcessRunner` mirrors the same contract
-        -- offline (decisions 0024, 0026).
+        -- after reap is confirmed while closing streams boundedly under the
+        -- shared teardown deadline, async `owns_tcp_port` enforces a monotonic
+        -- deadline under the runner's lazily created `CapacityLimiter` on Linux
+        -- `/proc` and gives `/usr/sbin/lsof` the full capped caller timeout with
+        -- normal spawn backstop (returning false on spawn timeout) and short
+        -- teardown grace elsewhere, and `FakeAsyncProcessRunner` mirrors the
+        -- same contract offline (decisions 0024, 0026).
 }
 
 surface VersionOutput {

@@ -5,6 +5,7 @@ import contextlib
 import errno
 import os
 import select
+import shlex
 import signal
 import stat
 import sys
@@ -523,7 +524,7 @@ async def test_finding_06_finite_teardown_budget_and_skip_unreaped_aclose(
 async def test_finding_07_concurrent_terminate_preserves_owner_stdout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Waiter timing out on `terminate()` lock never closes owner files or loses stdout."""
+    """Concurrent `terminate()` waiters never close owner files or lose stdout."""
     real_temp = tempfile.TemporaryFile
     first_read_started = False
     created: list[_WrappedTempFile] = []
@@ -549,14 +550,22 @@ async def test_finding_07_concurrent_terminate_preserves_owner_stdout(
     runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
 
     owner_results: list[ProcessResult] = []
-    waiter_results: list[ProcessResult] = []
+    shared_waiter_results: list[ProcessResult] = []
+    waiter_cancelled = False
 
     async def _owner(proc: AsyncManagedProcess) -> None:
         owner_results.append(await proc.terminate())
 
-    async def _waiter(proc: AsyncManagedProcess) -> None:
+    async def _cancelling_waiter(proc: AsyncManagedProcess) -> None:
+        nonlocal waiter_cancelled
         await anyio.sleep(0.03)
-        waiter_results.append(await proc.terminate())
+        with anyio.move_on_after(0.05) as waiter_scope:
+            await proc.terminate()
+        waiter_cancelled = waiter_scope.cancelled_caught
+
+    async def _sharing_waiter(proc: AsyncManagedProcess) -> None:
+        await anyio.sleep(0.03)
+        shared_waiter_results.append(await proc.terminate())
 
     async with runner.start(
         ProcessRequest(
@@ -567,14 +576,17 @@ async def test_finding_07_concurrent_terminate_preserves_owner_stdout(
         assert await proc.wait() == 0
         async with anyio.create_task_group() as tg:
             tg.start_soon(_owner, proc)
-            tg.start_soon(_waiter, proc)
+            tg.start_soon(_cancelling_waiter, proc)
+            tg.start_soon(_sharing_waiter, proc)
 
+    expected = ProcessResult(
+        returncode=0, stdout="important-server-log\n", stderr="", timed_out=False
+    )
     assert first_read_started is True
-    assert waiter_results == [ProcessResult(returncode=-1, stdout="", stderr="", timed_out=True)]
-    assert owner_results == [
-        ProcessResult(returncode=0, stdout="important-server-log\n", stderr="", timed_out=False)
-    ]
-    assert proc.result == owner_results[0]
+    assert waiter_cancelled is True
+    assert owner_results == [expected]
+    assert shared_waiter_results == [expected]
+    assert proc.result == expected
     assert all(fh.closed for fh in created)
 
 
@@ -748,49 +760,67 @@ async def test_finding_09_proc_probe_cancel_during_scan(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_finding_10_term_ignoring_lsof_fits_within_caller_cap(tmp_path: Path) -> None:
-    """A SIGTERM-ignoring `lsof` fits spawn + wait + teardown inside the caller's budget."""
+async def test_finding_10_term_ignoring_lsof_uses_short_teardown_grace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SIGTERM-ignoring `lsof` uses a short probe teardown grace (not the 2.0s default)."""
     missing_proc = tmp_path / "no-proc"
     pid_file = tmp_path / "stubborn-lsof.pid"
+    tmp_pid = tmp_path / "stubborn-lsof.pid.tmp"
     stubborn_lsof = tmp_path / "fake-lsof-term-ign"
     stubborn_lsof.write_text(
-        f"#!/bin/sh\ntrap '' TERM\necho $$ > {str(pid_file)!r}\nwhile true; do sleep 60; done\n",
+        "#!/bin/sh\n"
+        "PATH=/usr/bin:/bin:$PATH; export PATH\n"
+        "trap '' TERM\n"
+        f"printf '%s\\n' \"$$\" > {shlex.quote(str(tmp_pid.resolve()))} && "
+        f"mv {shlex.quote(str(tmp_pid.resolve()))} {shlex.quote(str(pid_file.resolve()))}\n"
+        "while true; do sleep 60; done\n",
         encoding="utf-8",
     )
     stubborn_lsof.chmod(stat.S_IRWXU)
 
-    # Under a 0.6s budget, total time (spawn + wait + SIGTERM grace + SIGKILL) fits under 0.6s.
-    start = anyio.current_time()
-    owned = await owns_tcp_port(
-        42,
-        8822,
-        timeout_seconds=0.6,
-        proc_root=missing_proc,
-        lsof_bin=str(stubborn_lsof),
-    )
-    elapsed = anyio.current_time() - start
-    assert owned is False
-    assert elapsed < 0.75  # noqa: PLR2004  Must stay within budget, not ~2.6s with default grace.
-    pid_text = _read_nonempty(pid_file)
-    assert pid_text is not None
-    await _assert_process_gone(int(pid_text))
+    real_open = anyio.open_process
 
-    # Under the 2.0s cap (timeout_seconds=50.0), total time stays under 2.0s (not 4.0s).
-    pid_file.unlink()
-    start_cap = anyio.current_time()
-    owned_cap = await owns_tcp_port(
-        42,
-        8822,
-        timeout_seconds=50.0,
-        proc_root=missing_proc,
-        lsof_bin=str(stubborn_lsof),
-    )
-    elapsed_cap = anyio.current_time() - start_cap
-    assert owned_cap is False
-    assert elapsed_cap < 2.2  # noqa: PLR2004  Whole probe fits ~2.0s cap, not 4.0s.
-    pid_text_cap = _read_nonempty(pid_file)
-    assert pid_text_cap is not None
-    await _assert_process_gone(int(pid_text_cap))
+    async def _wait_ready(_proc: anyio.abc.Process) -> None:
+        await _wait_for_file(pid_file)
+
+    monkeypatch.setattr(anyio, "open_process", _wrap_open(real_open, _wait_ready))
+    try:
+        # Full 0.6s wait + 0.2s short probe grace (~0.85s), far below default 2.6s.
+        start = anyio.current_time()
+        owned = await owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=0.6,
+            proc_root=missing_proc,
+            lsof_bin=str(stubborn_lsof),
+        )
+        elapsed = anyio.current_time() - start
+        assert owned is False
+        assert elapsed < 1.4  # noqa: PLR2004  Full 0.6s wait + 0.2s short grace, not 2.6s.
+        pid_text = _read_nonempty(pid_file)
+        assert pid_text is not None
+        await _assert_process_gone(int(pid_text))
+
+        # Full 2.0s cap + 0.2s short probe grace (~2.25s), far below default 4.0s.
+        pid_file.unlink()
+        start_cap = anyio.current_time()
+        owned_cap = await owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=50.0,
+            proc_root=missing_proc,
+            lsof_bin=str(stubborn_lsof),
+        )
+        elapsed_cap = anyio.current_time() - start_cap
+        assert owned_cap is False
+        assert elapsed_cap < 3.0  # noqa: PLR2004  Full 2.0s cap + 0.2s short grace, not 4.0s.
+        pid_text_cap = _read_nonempty(pid_file)
+        assert pid_text_cap is not None
+        await _assert_process_gone(int(pid_text_cap))
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open)
 
 
 @pytest.mark.anyio
@@ -932,3 +962,191 @@ async def test_finding_12_fake_fidelity_concurrent_wait_empty_argv_inherit_zero_
     assert handler_calls == 1
     assert observed == [1, 1]
     assert managed.result == ProcessResult(returncode=1, stdout="once", stderr="")
+
+
+@pytest.mark.anyio
+async def test_round3_a_lsof_probe_keeps_normal_spawn_backstop_and_returns_false_on_spawn_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`owns_tcp_port` never shortens the spawn backstop and returns False on spawn timeout."""
+    missing_proc = tmp_path / "no-proc"
+    desc_pid_file = tmp_path / "lsof-desc.pid"
+    lsof_script = tmp_path / "fake-lsof-desc"
+    resolved_desc = str(desc_pid_file.resolve())
+    resolved_tmp = str((tmp_path / "lsof-desc.pid.tmp").resolve())
+    lsof_script.write_text(
+        "#!/bin/sh\n"
+        "PATH=/usr/bin:/bin:$PATH; export PATH\n"
+        "sleep 60 &\n"
+        f"printf '%s\\n' \"$!\" > {shlex.quote(resolved_tmp)} && "
+        f"mv {shlex.quote(resolved_tmp)} {shlex.quote(resolved_desc)}\n"
+        "exec sleep 60\n",
+        encoding="utf-8",
+    )
+    lsof_script.chmod(stat.S_IRWXU)
+
+    # A1. Registration delay (0.55s) exceeds probe cap (0.35s): normal 10s spawn backstop allows
+    # registration to complete so both lsof and its descendant are torn down cleanly.
+    real_open = anyio.open_process
+
+    async def _slow_registration(_proc: anyio.abc.Process) -> None:
+        await _wait_for_file(desc_pid_file)
+        await anyio.sleep(0.55)
+
+    monkeypatch.setattr(anyio, "open_process", _wrap_open(real_open, _slow_registration))
+    try:
+        owned = await owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=0.35,
+            proc_root=missing_proc,
+            lsof_bin=str(lsof_script),
+        )
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open)
+
+    assert owned is False
+    desc_pid_text = _read_nonempty(desc_pid_file)
+    assert desc_pid_text is not None
+    await _assert_process_gone(int(desc_pid_text))
+
+    # A2. If spawn itself times out past the runner's backstop, probe returns False (not raises).
+    async def _hanging_open(*_args: object, **_kwargs: object) -> anyio.abc.Process:
+        await anyio.sleep(60)
+        msg = "unreachable"
+        raise AssertionError(msg)  # pragma: no cover
+
+    monkeypatch.setattr(anyio, "open_process", _hanging_open)
+    short_backstop_runner = AsyncProcessRunner(spawn_timeout_seconds=0.05)
+    try:
+        owned_timeout = await owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=0.5,
+            proc_root=missing_proc,
+            runner=short_backstop_runner,
+            lsof_bin=str(lsof_script),
+        )
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open)
+    assert owned_timeout is False
+
+
+@pytest.mark.anyio
+async def test_round3_b_managed_capture_waits_unshielded_past_teardown_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Managed capture reads run outside the teardown shield and wait for the limiter."""
+    monkeypatch.setattr(async_proc_mod, "_KILL_WAIT_FLOOR_SECONDS", 0.05)
+    monkeypatch.setattr(async_proc_mod, "_CLOSE_TIMEOUT_SECONDS", 0.05)
+
+    # Another task holds the 1-token limiter longer than teardown budget (0.15s);
+    # the capture read waits unshielded and returns the full output instead of empty stdout.
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.05, thread_limiter_tokens=1)
+    limiter = runner.thread_limiter()
+    limiter_held = anyio.Event()
+
+    async def _hold_limiter(duration: float) -> None:
+        async with limiter:
+            limiter_held.set()
+            await anyio.sleep(duration)
+
+    captured_result: list[ProcessResult] = []
+
+    async def _run_child() -> None:
+        await limiter_held.wait()
+        async with runner.start(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", "print('keep-output')"),
+                env={"PATH": "/usr/bin:/bin"},
+            )
+        ) as proc:
+            assert await proc.wait() == 0
+        assert proc.result is not None
+        captured_result.append(proc.result)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_hold_limiter, 0.30)
+        tg.start_soon(_run_child)
+
+    assert captured_result == [
+        ProcessResult(returncode=0, stdout="keep-output\n", stderr="", timed_out=False)
+    ]
+
+
+@pytest.mark.anyio
+async def test_round3_b_managed_capture_cancel_publishes_nothing_and_closes_fds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling during capture read propagates Cancelled, closes both files, publishes None."""
+    real_temp = tempfile.TemporaryFile
+    tracked: list[_WrappedTempFile] = []
+
+    def _track_temp(*, mode: str = "w+b") -> _WrappedTempFile:
+        wrapped = _WrappedTempFile(real_temp(mode=mode))
+        tracked.append(wrapped)
+        return wrapped
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", _track_temp)
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.05, thread_limiter_tokens=1)
+    limiter = runner.thread_limiter()
+    held = anyio.Event()
+    release = anyio.Event()
+    proc_holder: list[AsyncManagedProcess] = []
+
+    async def _hold_until_released() -> None:
+        async with limiter:
+            held.set()
+            await release.wait()
+
+    async def _cancel_during_capture() -> None:
+        await held.wait()
+        try:
+            async with runner.start(
+                ProcessRequest(
+                    argv=(sys.executable, "-I", "-c", "print('keep-output')"),
+                    env={"PATH": "/usr/bin:/bin"},
+                )
+            ) as proc:
+                proc_holder.append(proc)
+                assert await proc.wait() == 0
+                with anyio.move_on_after(0.05) as read_scope:
+                    await proc.terminate()
+                assert read_scope.cancelled_caught is True
+                assert proc.result is None
+        finally:
+            release.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_hold_until_released)
+        tg.start_soon(_cancel_during_capture)
+
+    expected_two = 2
+    assert len(tracked) == expected_two
+    assert all(fh.closed for fh in tracked)
+    assert proc_holder[0].result is None
+
+
+@pytest.mark.anyio
+async def test_round3_c_lsof_probe_gives_full_capped_timeout_like_sync(tmp_path: Path) -> None:
+    """`lsof` gets the full capped caller timeout (e.g. 1.2s wait passes a 0.95s answer)."""
+    missing_proc = tmp_path / "no-proc"
+    slow_answer_lsof = tmp_path / "fake-lsof-095s"
+    slow_answer_lsof.write_text(
+        f"#!{sys.executable}\nimport os, time\ntime.sleep(0.95)\nprint(f'p{{os.getpid()}}')\n",
+        encoding="utf-8",
+    )
+    slow_answer_lsof.chmod(stat.S_IRWXU)
+
+    assert (
+        await owns_tcp_port(
+            42,
+            8822,
+            timeout_seconds=1.2,
+            proc_root=missing_proc,
+            lsof_bin=str(slow_answer_lsof),
+            getpgid_fn=lambda _pid: 42,
+        )
+        is True
+    )
