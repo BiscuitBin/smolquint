@@ -6,9 +6,10 @@ import functools
 import json
 import tempfile
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import NoReturn
 
 import anyio
 
@@ -482,13 +483,22 @@ def _current_time() -> float:
     return anyio.current_time()
 
 
+def _reraise_unwrapped_group(exc_group: BaseExceptionGroup[BaseException]) -> NoReturn:
+    """Re-raise the sole leaf exception from single-exception groups, or the group itself."""
+    current: BaseException = exc_group
+    while isinstance(current, BaseExceptionGroup) and len(current.exceptions) == 1:
+        current = current.exceptions[0]
+    if current is exc_group:
+        raise exc_group
+    raise current from current.__cause__
+
+
 @dataclass
 class _ReadinessState:
     """Mutable outcome flags shared by the server-readiness supervision tasks."""
 
     ready: bool = False
     server_exited: bool = False
-    probe_error: ToolExecutionError | None = None
 
 
 async def _poll_server_port(
@@ -505,12 +515,7 @@ async def _poll_server_port(
         if remaining <= 0:
             cancel_scope.cancel()
             return
-        try:
-            owned = await server.owns_tcp_port(port, timeout_seconds=remaining)
-        except ToolExecutionError as exc:
-            state.probe_error = exc
-            cancel_scope.cancel()
-            return
+        owned = await server.owns_tcp_port(port, timeout_seconds=remaining)
         if owned:
             state.ready = True
             cancel_scope.cancel()
@@ -541,27 +546,28 @@ async def _wait_for_server_ready(
 
     state = _ReadinessState()
     with anyio.move_on_after(initial_remaining):
-        async with anyio.create_task_group() as tg:
+        try:
+            async with anyio.create_task_group() as tg:
 
-            async def _watch_server_exit() -> None:
-                await server.wait()
-                state.server_exited = True
-                tg.cancel_scope.cancel()
+                async def _watch_server_exit() -> None:
+                    await server.wait()
+                    state.server_exited = True
+                    tg.cancel_scope.cancel()
 
-            tg.start_soon(_watch_server_exit)
-            tg.start_soon(
-                functools.partial(
-                    _poll_server_port,
-                    server=server,
-                    port=port,
-                    deadline=deadline,
-                    state=state,
-                    cancel_scope=tg.cancel_scope,
+                tg.start_soon(_watch_server_exit)
+                tg.start_soon(
+                    functools.partial(
+                        _poll_server_port,
+                        server=server,
+                        port=port,
+                        deadline=deadline,
+                        state=state,
+                        cancel_scope=tg.cancel_scope,
+                    )
                 )
-            )
+        except BaseExceptionGroup as exc_group:
+            _reraise_unwrapped_group(exc_group)
 
-    if state.probe_error is not None:
-        raise state.probe_error
     if state.ready and server.returncode is None:
         return True, None
     if state.server_exited or server.returncode is not None:
@@ -652,13 +658,14 @@ async def _finalize_completed_quint(
 
 @dataclass
 class _SupervisionState:
-    """Mutable outcome flags shared by the Quint/server supervision sibling tasks."""
+    """Mutable outcome flags and handshakes shared by Quint/server supervision tasks."""
 
     quint_exited: bool = False
     server_exited: bool = False
     server_lost_port: bool = False
     deadline_expired: bool = False
-    probe_error: ToolExecutionError | None = None
+    stop_probing: anyio.Event = field(default_factory=anyio.Event)
+    probing_done: anyio.Event = field(default_factory=anyio.Event)
 
 
 async def _recheck_server_port(
@@ -669,29 +676,33 @@ async def _recheck_server_port(
     state: _SupervisionState,
     cancel_scope: anyio.CancelScope,
 ) -> None:
-    """Periodically re-verify that `server` still owns `port` until cancelled or deadline."""
-    while True:
-        sleep_for = min(_OWNERSHIP_RECHECK_INTERVAL_SECONDS, max(0.0, deadline - _current_time()))
-        await anyio.sleep(sleep_for)
-        remaining = deadline - _current_time()
-        if remaining <= 0:
-            state.deadline_expired = True
-            cancel_scope.cancel()
-            return
-        try:
+    """Periodically re-verify `server` owns `port` without cancelling in-flight probes."""
+    try:
+        while not state.stop_probing.is_set():
+            sleep_for = min(
+                _OWNERSHIP_RECHECK_INTERVAL_SECONDS,
+                max(0.0, deadline - _current_time()),
+            )
+            with anyio.move_on_after(sleep_for):
+                await state.stop_probing.wait()
+            if state.stop_probing.is_set():
+                return
+            remaining = deadline - _current_time()
+            if remaining <= 0:
+                state.deadline_expired = True
+                cancel_scope.cancel()
+                return
             owned = await server.owns_tcp_port(port, timeout_seconds=remaining)
-        except ToolExecutionError as exc:
-            state.probe_error = exc
-            cancel_scope.cancel()
-            return
-        if not owned:
-            state.server_lost_port = True
-            cancel_scope.cancel()
-            return
-        if deadline - _current_time() <= 0:
-            state.deadline_expired = True
-            cancel_scope.cancel()
-            return
+            if not owned:
+                state.server_lost_port = True
+                cancel_scope.cancel()
+                return
+            if deadline - _current_time() <= 0:
+                state.deadline_expired = True
+                cancel_scope.cancel()
+                return
+    finally:
+        state.probing_done.set()
 
 
 async def _supervise_quint_with_server(
@@ -711,12 +722,18 @@ async def _supervise_quint_with_server(
         return await _timed_out_quint_outcome(quint_proc)
 
     state = _SupervisionState()
-    with anyio.move_on_after(initial_remaining) as deadline_scope:
+    try:
         async with anyio.create_task_group() as tg:
 
             async def _wait_quint() -> None:
-                await quint_proc.wait()
-                state.quint_exited = True
+                with anyio.move_on_after(initial_remaining) as wait_scope:
+                    await quint_proc.wait()
+                if wait_scope.cancelled_caught:
+                    state.deadline_expired = True
+                else:
+                    state.quint_exited = True
+                state.stop_probing.set()
+                await state.probing_done.wait()
                 tg.cancel_scope.cancel()
 
             async def _watch_server() -> None:
@@ -736,16 +753,16 @@ async def _supervise_quint_with_server(
                     cancel_scope=tg.cancel_scope,
                 )
             )
+    except BaseExceptionGroup as exc_group:
+        _reraise_unwrapped_group(exc_group)
 
-    if state.probe_error is not None:
-        raise state.probe_error
     if state.server_exited or server.returncode is not None:
         await quint_proc.terminate()
         return _AttemptOutcome(proc=await server.terminate(), server_died=True)
     if state.server_lost_port:
         await quint_proc.terminate()
         return await _server_lost_outcome(server)
-    if deadline_scope.cancelled_caught or state.deadline_expired:
+    if state.deadline_expired:
         return await _timed_out_quint_outcome(quint_proc)
     assert state.quint_exited  # noqa: S101  Task group exits only when a sibling wins or times out.
     return await _finalize_completed_quint(

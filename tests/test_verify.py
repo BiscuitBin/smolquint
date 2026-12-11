@@ -990,7 +990,7 @@ async def test_verify_competing_listener_triggers_port_retry_and_real_server_own
         apalache_mc=apalache_mc,
         apalache_version="0.62.4",
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.3)
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competing:
         competing.bind(("127.0.0.1", 0))
@@ -1304,7 +1304,7 @@ async def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(
         canary="canary_bad",
         timeout_seconds=10.0,
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as p1:
         p1.bind(("127.0.0.1", 0))
         port1 = p1.getsockname()[1]
@@ -1846,7 +1846,7 @@ async def test_verify_sighup_stops_both_apalache_and_quint_process_groups(
         canary="canary_bad",
         timeout_seconds=15.0,
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -2442,7 +2442,7 @@ async def test_verify_supervised_quint_stops_and_times_out_when_deadline_expires
         max_steps=2,
         invariants=("ok",),
         canary="canary_bad",
-        timeout_seconds=0.15,
+        timeout_seconds=0.04,
     )
 
     quint_handles: list[FakeAsyncManagedProcess] = []

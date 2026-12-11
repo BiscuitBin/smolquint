@@ -923,6 +923,108 @@ def _read_and_validate_mutant_patch(
     return patch_text, property_name
 
 
+async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `verify_mutant`.
+    *,
+    check_id: str,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    runner: AsyncProcessRunnerProtocol,
+    port_allocator: PortAllocator,
+    patch_applier: PatchApplier,
+    configured_specs: tuple[Path, ...],
+    command_ctx: CommandContext | None,
+) -> VerifyCheckResult:
+    """Execute mutant patch loading, temp snapshot, verification, and outcome classification."""
+    loaded = _read_and_validate_mutant_patch(
+        project_root=project_root,
+        instance=instance,
+        mutant=mutant,
+    )
+    if isinstance(loaded, VerifyCheckResult):
+        return loaded
+    patch_text, property_name = loaded
+
+    try:
+        with _mutant_spec_copy(
+            project_root,
+            entry_spec=instance.spec,
+            configured_specs=configured_specs,
+        ) as snapshot:
+            try:
+                patch_applier.apply(
+                    patch_text=patch_text,
+                    target_root=snapshot.copy_root,
+                    patch_path=mutant.patch,
+                    allowed_targets=snapshot.allowed_targets,
+                )
+            except PatchApplyError as exc:
+                return _make_mutant_error(
+                    instance=instance,
+                    mutant=mutant,
+                    target=property_name,
+                    detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
+                )
+
+            if command_ctx is not None:
+                await command_ctx.settle_signals()
+
+            single_prop_instance = replace(
+                instance,
+                spec=snapshot.canonical_entry,
+                invariants=(property_name,),
+                timeout_seconds=mutant.timeout_seconds,
+            )
+            raw_result = await run_verify_check(
+                toolchain=toolchain,
+                project_root=snapshot.copy_root,
+                check=instance_check_spec(single_prop_instance, check_id=check_id),
+                runner=runner,
+                port_allocator=port_allocator,
+                command_ctx=command_ctx,
+            )
+    except _CopySetupError as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"tool error: temporary spec copy setup failed: {exc}",
+        )
+    except _CopyCleanupError as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"tool error: {exc}",
+        )
+
+    outcome, detail = classify_mutant_outcome(
+        raw_result.raw_status,
+        has_trace=raw_result.has_trace,
+        property_name=property_name,
+        raw_detail=raw_result.detail,
+    )
+    return VerifyCheckResult(
+        check_id=check_id,
+        kind=VerifyCheckKind.MUTANT,
+        instance=instance.name,
+        spec=instance.spec,
+        main=instance.main,
+        outcome=outcome,
+        raw_status=raw_result.raw_status,
+        target=property_name,
+        invariants=(property_name,),
+        detail=detail,
+        returncode=raw_result.returncode,
+        port=raw_result.port,
+        attempts=raw_result.attempts,
+        stdout=raw_result.stdout,
+        stderr=raw_result.stderr,
+        has_trace=raw_result.has_trace,
+    )
+
+
 async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_instance`.
     *,
     toolchain: VerifyToolchain,
@@ -943,92 +1045,18 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
         else contextlib.nullcontext()
     )
     with ctx_cm:
-        loaded = _read_and_validate_mutant_patch(
+        result = await _verify_mutant_body(
+            check_id=check_id,
+            toolchain=toolchain,
             project_root=project_root,
             instance=instance,
             mutant=mutant,
+            runner=runner,
+            port_allocator=port_allocator,
+            patch_applier=patch_applier,
+            configured_specs=configured_specs,
+            command_ctx=command_ctx,
         )
-        if isinstance(loaded, VerifyCheckResult):
-            return loaded
-        patch_text, property_name = loaded
-
-        try:
-            with _mutant_spec_copy(
-                project_root,
-                entry_spec=instance.spec,
-                configured_specs=configured_specs,
-            ) as snapshot:
-                try:
-                    patch_applier.apply(
-                        patch_text=patch_text,
-                        target_root=snapshot.copy_root,
-                        patch_path=mutant.patch,
-                        allowed_targets=snapshot.allowed_targets,
-                    )
-                except PatchApplyError as exc:
-                    return _make_mutant_error(
-                        instance=instance,
-                        mutant=mutant,
-                        target=property_name,
-                        detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
-                    )
-
-                if command_ctx is not None:
-                    await command_ctx.settle_signals()
-
-                single_prop_instance = replace(
-                    instance,
-                    spec=snapshot.canonical_entry,
-                    invariants=(property_name,),
-                    timeout_seconds=mutant.timeout_seconds,
-                )
-                raw_result = await run_verify_check(
-                    toolchain=toolchain,
-                    project_root=snapshot.copy_root,
-                    check=instance_check_spec(single_prop_instance, check_id=check_id),
-                    runner=runner,
-                    port_allocator=port_allocator,
-                    command_ctx=command_ctx,
-                )
-        except _CopySetupError as exc:
-            return _make_mutant_error(
-                instance=instance,
-                mutant=mutant,
-                target=property_name,
-                detail=f"tool error: temporary spec copy setup failed: {exc}",
-            )
-        except _CopyCleanupError as exc:
-            return _make_mutant_error(
-                instance=instance,
-                mutant=mutant,
-                target=property_name,
-                detail=f"tool error: {exc}",
-            )
-
         if command_ctx is not None:
             await command_ctx.settle_signals()
-
-        outcome, detail = classify_mutant_outcome(
-            raw_result.raw_status,
-            has_trace=raw_result.has_trace,
-            property_name=property_name,
-            raw_detail=raw_result.detail,
-        )
-        return VerifyCheckResult(
-            check_id=check_id,
-            kind=VerifyCheckKind.MUTANT,
-            instance=instance.name,
-            spec=instance.spec,
-            main=instance.main,
-            outcome=outcome,
-            raw_status=raw_result.raw_status,
-            target=property_name,
-            invariants=(property_name,),
-            detail=detail,
-            returncode=raw_result.returncode,
-            port=raw_result.port,
-            attempts=raw_result.attempts,
-            stdout=raw_result.stdout,
-            stderr=raw_result.stderr,
-            has_trace=raw_result.has_trace,
-        )
+        return result

@@ -20,7 +20,6 @@ from smolquint.errors import (
     MissingMutantPatchesError,
     MissingSpecsError,
     ReceiptError,
-    SmolquintError,
 )
 from smolquint.mutants import PatchApplier, UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import SHIPPED_PINS, PinSet, Platform, detect_platform
@@ -381,8 +380,8 @@ async def _emit_verify_receipt_if_requested(
         try:
             await command_ctx.settle_signals()
         except BaseException:
-            with contextlib.suppress(SmolquintError, OSError):
-                prepare_receipt_output_path(target_path)
+            with contextlib.suppress(OSError):
+                target_path.unlink(missing_ok=True)
             raise
 
 

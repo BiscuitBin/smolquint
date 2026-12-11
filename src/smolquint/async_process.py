@@ -505,7 +505,8 @@ async def _lsof_pgid_owns_tcp_port(  # noqa: PLR0913  Injectable seams for offli
     except _SpawnTimeoutError:
         return False
     except ToolExecutionError as exc:
-        msg = f"Failed to start {lsof_bin} to inspect port {port}: {exc}"
+        detail = str(exc.__cause__) if isinstance(exc.__cause__, OSError) else str(exc)
+        msg = f"Failed to start {lsof_bin} to inspect port {port}: {detail}"
         raise ToolExecutionError(msg) from exc
 
     if result.timed_out:

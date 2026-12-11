@@ -1320,12 +1320,13 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
             probe.bind(("127.0.0.1", 0))
             free_ports.append(probe.getsockname()[1])
 
+    monkeypatch.setattr(verify_module, "_SERVER_POLL_INTERVAL_SECONDS", 0.005)
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "sig-cache",
         downloader=downloader,
         process_runner=FakeProcessRunner(),
-        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.04),
         pins=pins,
         port_allocator=FakePortAllocator(free_ports),
     )
