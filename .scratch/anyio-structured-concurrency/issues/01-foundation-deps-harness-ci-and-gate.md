@@ -23,7 +23,7 @@ Enforcement, all part of `just check`:
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `anyio` and `httpx2` are runtime dependencies with compatible ranges; `trio`, `respx` and `pytest-httpx2` are exact dev pins; `uv.lock` is regenerated, not hand-edited
 - [x] Decision 0024 records the eight rules and the enforcement above and is in the decisions index; the Allium spec states the rules as invariants and `just spec-gate` passes
