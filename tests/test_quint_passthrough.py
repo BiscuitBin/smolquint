@@ -297,69 +297,27 @@ def _write_byte_quietly(fd: int) -> None:
 
 
 @dataclass
-class _BlockingDownloadState:
+class _BlockingHashState:
     started: bool = False
     finished: bool = False
     borrowed_tokens: int = 0
 
-
-class _BlockingCacheDownloader:
-    """Fake downloader blocking on a pipe so tests can observe worker-thread cancellation."""
-
-    def __init__(
-        self,
-        *,
-        pins: PinSet,
-        payloads: tuple[bytes, bytes],
-        runner: FakeAsyncProcessRunner,
-        pipes: tuple[int, int],
-    ) -> None:
-        self._quint_url = pins.quint_for(Platform.LINUX_X86_64).url
-        self._eval_url = pins.evaluator_for(Platform.LINUX_X86_64).url
-        self._quint_bytes, self._eval_tar = payloads
-        self._runner = runner
-        self._started_w, self._release_r = pipes
-        self._state = _BlockingDownloadState()
-
     def is_started(self) -> bool:
-        return self._state.started
+        return self.started
 
     def is_finished(self) -> bool:
-        return self._state.finished
-
-    def borrowed_tokens(self) -> int:
-        return self._state.borrowed_tokens
-
-    def download(self, url: str, destination: Path) -> None:
-        if url == self._quint_url:
-            self._state.started = True
-            self._state.borrowed_tokens = self._runner.thread_limiter().borrowed_tokens
-            os.write(self._started_w, b"1")
-            ready, _, _ = select.select([self._release_r], [], [], 5.0)
-            if not ready:
-                msg = "Timed out waiting for test to release blocking cache downloader"
-                raise DownloadError(msg)
-            os.read(self._release_r, 1)
-            destination.write_bytes(self._quint_bytes)
-            self._state.finished = True
-            return
-        if url == self._eval_url:
-            destination.write_bytes(self._eval_tar)
-            return
-        msg = f"Unexpected URL: {url}"
-        raise DownloadError(msg)
+        return self.finished
 
 
-def _setup_blocking_cache_runtime(
+def _setup_blocking_hash_runtime(
     tmp_path: Path,
 ) -> tuple[
     Path,
     Runtime,
-    _BlockingCacheDownloader,
     FakeAsyncProcessRunner,
     tuple[int, int, int, int],
 ]:
-    project = tmp_path / "cache-bridge-project"
+    project = tmp_path / "cache-hash-project"
     project.mkdir()
     quint_bytes = b"#!/bin/sh\nexit 0\n"
     eval_tar = _build_deterministic_evaluator_tar()
@@ -373,21 +331,18 @@ def _setup_blocking_cache_runtime(
         ),
         thread_limiter_tokens=1,
     )
-    downloader = _BlockingCacheDownloader(
-        pins=pins,
-        payloads=(quint_bytes, eval_tar),
-        runner=runner,
-        pipes=(started_w, release_r),
-    )
+    q_pin = pins.quint_for(Platform.LINUX_X86_64)
+    e_pin = pins.evaluator_for(Platform.LINUX_X86_64)
+    downloader = FakeDownloader({q_pin.url: quint_bytes, e_pin.url: eval_tar})
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
-        cache_dir=tmp_path / "cache-bridge-cache",
+        cache_dir=tmp_path / "cache-hash-cache",
         downloader=downloader,
         process_runner=FakeProcessRunner(),
         async_process_runner=runner,
         pins=pins,
     )
-    return project, runtime, downloader, runner, (started_r, started_w, release_r, release_w)
+    return project, runtime, runner, (started_r, started_w, release_r, release_w)
 
 
 # ---------------- Byte-for-byte CLI entrypoint & direct passthrough ---------
@@ -840,14 +795,53 @@ async def test_duplicate_signals_on_untrapped_child_still_exit_128_plus_sig_with
         _kill_fixture_group(ready_file)
 
 
+def _install_blocking_verify_digest(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    runner: FakeAsyncProcessRunner,
+    started_w: int,
+    release_r: int,
+) -> _BlockingHashState:
+    """Patch `smolquint.cache._verify_digest` to block on a pipe for the `quint` pin."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Patch internal hashing worker.
+
+    state = _BlockingHashState()
+    real_verify_digest = cache_module._verify_digest  # noqa: SLF001  Delegate after unblock.
+
+    def blocking_verify_digest(path: Path, pin: ArtifactPin) -> None:
+        if pin.name == "quint":
+            state.started = True
+            state.borrowed_tokens = runner.thread_limiter().borrowed_tokens
+            os.write(started_w, b"1")
+            ready, _, _ = select.select([release_r], [], [], 5.0)
+            if not ready:
+                msg = "Timed out waiting for test to release blocking cache hashing worker"
+                raise DownloadError(msg)
+            os.read(release_r, 1)
+            real_verify_digest(path, pin)
+            state.finished = True
+            return
+        real_verify_digest(path, pin)
+
+    monkeypatch.setattr(cache_module, "_verify_digest", blocking_verify_digest)
+    return state
+
+
 @pytest.mark.anyio
-async def test_quint_cache_offload_uses_runner_limiter_and_cancels_before_spawn(
+async def test_quint_cache_hashing_uses_runner_limiter_and_cancels_before_spawn(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`run_quint` offloads cache prep with the runner limiter and cancels cleanly before spawn."""
-    project, runtime, downloader, runner, pipes = _setup_blocking_cache_runtime(tmp_path)
-    started_r, _started_w, _release_r, release_w = pipes
+    """`run_quint` runs cache hashing on the runner limiter and cancels cleanly before spawn."""
+    project, runtime, runner, pipes = _setup_blocking_hash_runtime(tmp_path)
+    started_r, started_w, release_r, release_w = pipes
+    state = _install_blocking_verify_digest(
+        monkeypatch,
+        runner=runner,
+        started_w=started_w,
+        release_r=release_r,
+    )
     body_done = anyio.Event()
     stop_heartbeat = anyio.Event()
     heartbeat = [0]
@@ -871,19 +865,19 @@ async def test_quint_cache_offload_uses_runner_limiter_and_cancels_before_spawn(
                 async with runner.thread_limiter():
                     tg.start_soon(_run_quint_task)
                     await anyio.sleep(0.05)
-                    assert not downloader.is_started()
+                    assert not state.started
 
                 await anyio.to_thread.run_sync(
                     _wait_fd_byte, started_r, limiter=anyio.CapacityLimiter(1)
                 )
-                assert (downloader.is_started(), downloader.borrowed_tokens()) == (True, 1)
+                assert (state.started, state.borrowed_tokens) == (True, 1)
                 ticks_before = heartbeat[0]
                 await anyio.sleep(0.05)
                 assert heartbeat[0] > ticks_before
 
                 os.kill(os.getpid(), signal.SIGTERM)
                 await anyio.sleep(0.08)
-                assert not downloader.is_finished()
+                assert not state.finished
                 assert not body_done.is_set()
 
                 os.write(release_w, b"1")
@@ -894,8 +888,11 @@ async def test_quint_cache_offload_uses_runner_limiter_and_cancels_before_spawn(
     finally:
         _close_fds(pipes)
 
-    assert downloader.is_finished()
-    assert runner.started_calls == []
+    assert (
+        state.is_finished(),
+        runner.started_calls,
+        list((runtime.cache_dir / "staging").iterdir()),
+    ) == (True, [], [])
     assert len(caught) == 1
     assert (caught[0].sig, str(caught[0])) == (signal.SIGTERM, "Quint interrupted by SIGTERM.")
 

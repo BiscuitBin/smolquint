@@ -31,28 +31,36 @@ class DownloadCall:
 
 
 class FakeDownloader:
-    """In-memory Downloader fake backed by URL payloads and optional scripted errors."""
+    """In-memory async Downloader fake backed by URL payloads and optional scripted errors."""
 
     def __init__(
         self,
         payloads: Mapping[str, bytes] | None = None,
         *,
         errors: Mapping[str, Exception] | None = None,
+        handler: Callable[[str, Path], Awaitable[None] | None] | None = None,
     ) -> None:
-        """Configure canned URL payloads and optional exceptions per URL."""
+        """Configure canned URL payloads, optional errors per URL, or an async/sync handler."""
         self._payloads: dict[str, bytes] = {} if payloads is None else dict(payloads)
         self._errors: dict[str, Exception] = {} if errors is None else dict(errors)
+        self._handler = handler
         self.calls: list[DownloadCall] = []
 
-    def download(self, url: str, destination: Path) -> None:
+    async def download(self, url: str, destination: Path) -> None:
         """Record the call and write the canned payload or raise the configured error."""
+        await _fake_checkpoint()
         self.calls.append(DownloadCall(url=url, destination=destination))
+        if self._handler is not None:
+            result = self._handler(url, destination)
+            if inspect.isawaitable(result):
+                await result
+            return
         if url in self._errors:
             raise self._errors[url]
         if url not in self._payloads:
             msg = f"Unexpected download URL in FakeDownloader: {url}"
             raise DownloadError(msg)
-        destination.write_bytes(self._payloads[url])
+        destination.write_bytes(self._payloads[url])  # noqa: ASYNC240  In-memory test fake bytes.
 
 
 class FakeManagedProcess:

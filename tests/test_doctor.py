@@ -200,13 +200,32 @@ def _make_doctor_runtime(
 
 def _install_fake_quint(cache_dir: Path, pins: PinSet, platform: Platform) -> Path:
     pin = pins.quint_for(platform)
-    cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader({pin.url: FAKE_QUINT_BYTES}))
-    return cache.ensure_binary(pin)
+    cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader())
+    target = cache.binary_path(pin)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(FAKE_QUINT_BYTES)
+    target.chmod(0o755)
+    return target
 
 
 def _install_fake_archive(cache_dir: Path, pin: ArtifactPin, archive_bytes: bytes) -> Path:
-    cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader({pin.url: archive_bytes}))
-    return cache.ensure_archive(pin, required_executables=pin.required_executables)
+    import smolquint.cache as cache_module  # noqa: PLC0415  Seed extracted archive synchronously.
+
+    cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader())
+    target = cache.archive_dir(pin)
+    target.mkdir(parents=True, exist_ok=True)
+    archive_file = cache_dir / f".seed-{pin.name}-{pin.sha256[:8]}.tar.gz"
+    archive_file.write_bytes(archive_bytes)
+    try:
+        cache_module._extract_archive_safely(  # noqa: SLF001  Sync archive seed for CLI tests.
+            archive_file,
+            target,
+            pin=pin,
+            required_executables=pin.required_executables,
+        )
+    finally:
+        archive_file.unlink(missing_ok=True)
+    return target
 
 
 # ---------------------------------------------------------------------------
@@ -914,7 +933,7 @@ async def test_doctor_routes_inspection_through_tool_cache_inspect(
     runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
     observed: list[str] = []
 
-    def fake_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
+    async def fake_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
         del self
         observed.append(pin.name)
         if pin.name == "rust-evaluator":
@@ -950,6 +969,51 @@ def _doctor_json_tools_by_name() -> dict[str, dict[str, object]]:
     return {str(entry["name"]): entry for entry in tools}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("platform", "jre_archive"),
+    [
+        (Platform.LINUX_X86_64, FAKE_LINUX_JRE_TAR),
+        (Platform.DARWIN_ARM64, FAKE_DARWIN_JRE_TAR),
+    ],
+)
+async def test_tool_cache_inspect_reports_jre_and_apalache_missing_valid_and_corrupt(
+    tmp_path: Path,
+    platform: Platform,
+    jre_archive: bytes,
+) -> None:
+    """Async `ToolCache.inspect` reports JRE and Apalache missing, valid, and corrupt read-only."""
+    pins = _test_pin_set()
+    cache_dir = tmp_path / "user-cache"
+    jre_pin = pins.jre_for(platform)
+    apalache_pin = pins.apalache
+    readonly_cache = ToolCache(cache_dir=cache_dir, downloader=FakeDownloader())
+
+    assert await readonly_cache.inspect(jre_pin) == CacheInspection(state=CacheState.MISSING)
+    assert await readonly_cache.inspect(apalache_pin) == CacheInspection(state=CacheState.MISSING)
+    assert not cache_dir.exists()
+
+    jre_dir = _install_fake_archive(cache_dir, jre_pin, jre_archive)
+    apalache_dir = _install_fake_archive(cache_dir, apalache_pin, FAKE_APALACHE_TAR)
+    assert await readonly_cache.inspect(jre_pin) == CacheInspection(state=CacheState.VALID)
+    assert await readonly_cache.inspect(apalache_pin) == CacheInspection(state=CacheState.VALID)
+
+    java_exe = jre_dir / jre_pin.required_executables[0]
+    java_exe.chmod(NON_EXEC_FILE_MODE)
+    jar_path = apalache_dir / "apalache" / "lib" / "apalache.jar"
+    jar_path.write_bytes(b"corrupted-jar")
+
+    jre_corrupt = await readonly_cache.inspect(jre_pin)
+    assert jre_corrupt.state is CacheState.CORRUPT
+    assert jre_corrupt.reason is not None
+    assert "not executable" in jre_corrupt.reason
+
+    ap_corrupt = await readonly_cache.inspect(apalache_pin)
+    assert ap_corrupt.state is CacheState.CORRUPT
+    assert ap_corrupt.reason is not None
+    assert "checksum" in ap_corrupt.reason.lower()
+
+
 @pytest.mark.parametrize(
     ("platform", "jre_archive"),
     [
@@ -963,7 +1027,7 @@ def test_doctor_reports_jre_and_apalache_missing_and_valid(
     platform: Platform,
     jre_archive: bytes,
 ) -> None:
-    """`ToolCache.inspect` and `smolquint doctor` report JRE and Apalache missing and valid."""
+    """`smolquint doctor` reports JRE and Apalache missing and valid read-only."""
     host = HostPlatform.from_platform(platform)
     runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
     assert runtime.cache_dir is not None
@@ -971,12 +1035,8 @@ def test_doctor_reports_jre_and_apalache_missing_and_valid(
 
     jre_pin = runtime.pins.jre_for(platform)
     apalache_pin = runtime.pins.apalache
-    readonly_cache = ToolCache(cache_dir=runtime.cache_dir, downloader=FakeDownloader())
 
     # 1. Missing: fresh cache reports both JRE and Apalache missing without creating cache_dir.
-    assert readonly_cache.inspect(jre_pin) == CacheInspection(state=CacheState.MISSING)
-    assert readonly_cache.inspect(apalache_pin) == CacheInspection(state=CacheState.MISSING)
-
     missing_by_name = _doctor_json_tools_by_name()
     for name in ("jre", "apalache"):
         assert missing_by_name[name]["state"] == "missing"
@@ -986,11 +1046,9 @@ def test_doctor_reports_jre_and_apalache_missing_and_valid(
         assert missing_by_name[name]["error"] is None
     assert not runtime.cache_dir.exists()
 
-    # 2. Valid: install JRE and Apalache via shared ToolCache.ensure_archive -> valid in doctor.
+    # 2. Valid: install JRE and Apalache into cache -> valid in doctor.
     jre_dir = _install_fake_archive(runtime.cache_dir, jre_pin, jre_archive)
     apalache_dir = _install_fake_archive(runtime.cache_dir, apalache_pin, FAKE_APALACHE_TAR)
-    assert readonly_cache.inspect(jre_pin) == CacheInspection(state=CacheState.VALID)
-    assert readonly_cache.inspect(apalache_pin) == CacheInspection(state=CacheState.VALID)
 
     valid_human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
     assert valid_human.exit_code == 0, valid_human.output
@@ -1022,7 +1080,7 @@ def test_doctor_reports_jre_and_apalache_corrupt_without_mutating_cache(
     platform: Platform,
     jre_archive: bytes,
 ) -> None:
-    """`ToolCache.inspect` and `smolquint doctor` flag corrupt JRE and Apalache read-only."""
+    """`smolquint doctor` flags corrupt JRE and Apalache read-only without mutating cache."""
     host = HostPlatform.from_platform(platform)
     runtime, _probe = _make_doctor_runtime(tmp_path, host=host, virt_available=False)
     assert runtime.cache_dir is not None
@@ -1030,7 +1088,6 @@ def test_doctor_reports_jre_and_apalache_corrupt_without_mutating_cache(
 
     jre_pin = runtime.pins.jre_for(platform)
     apalache_pin = runtime.pins.apalache
-    readonly_cache = ToolCache(cache_dir=runtime.cache_dir, downloader=FakeDownloader())
     jre_dir = _install_fake_archive(runtime.cache_dir, jre_pin, jre_archive)
     apalache_dir = _install_fake_archive(runtime.cache_dir, apalache_pin, FAKE_APALACHE_TAR)
 
@@ -1038,16 +1095,6 @@ def test_doctor_reports_jre_and_apalache_corrupt_without_mutating_cache(
     java_exe.chmod(NON_EXEC_FILE_MODE)
     jar_path = apalache_dir / "apalache" / "lib" / "apalache.jar"
     jar_path.write_bytes(b"corrupted-jar")
-
-    jre_corrupt = readonly_cache.inspect(jre_pin)
-    assert jre_corrupt.state is CacheState.CORRUPT
-    assert jre_corrupt.reason is not None
-    assert "not executable" in jre_corrupt.reason
-
-    ap_corrupt = readonly_cache.inspect(apalache_pin)
-    assert ap_corrupt.state is CacheState.CORRUPT
-    assert ap_corrupt.reason is not None
-    assert "checksum" in ap_corrupt.reason.lower()
 
     corrupt_human = _cli_runner().invoke(cli_module.app, ["doctor"], prog_name="smolquint")
     assert corrupt_human.exit_code == 0, corrupt_human.output
