@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Foundation)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `AsyncProcessRunner.run` returns captured stdout and stderr (drained concurrently, bounded drain after exit) and supports inherited stdio; `async with AsyncProcessRunner.start(...)` yields an `AsyncManagedProcess` and always tears its group down on exit
 - [x] Teardown is SIGTERM to the group, a bounded wait, then SIGKILL, run inside a shielded scope with a time limit; the PR cites the anyio source showing its own terminate/kill/aclose signal only the leader
