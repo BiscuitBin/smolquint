@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for `smolquint verify`, Apalache lifecycle, ports, and exit codes."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -69,7 +70,10 @@ def _cli_runner() -> CliRunner:
 def _build_archive(files: dict[str, tuple[bytes, int]]) -> bytes:
     """Create a `.tar.gz` archive containing regular files with explicit modes."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for rel, (content, mode) in files.items():
             info = tarfile.TarInfo(name=rel)
             info.type = tarfile.REGTYPE
@@ -98,6 +102,16 @@ def _fake_apalache_archive() -> bytes:
             "apalache/lib/apalache.jar": (b"fake-jar", 0o644),
         }
     )
+
+
+def test_fake_archives_are_byte_identical_across_clock_ticks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pins and payloads built in separate calls must agree even if a second ticks between them."""
+    monkeypatch.setattr(time, "time", lambda: 1_000_000_000.0)
+    before = _fake_evaluator_archive()
+    monkeypatch.setattr(time, "time", lambda: 1_000_000_001.0)
+    assert _fake_evaluator_archive() == before
 
 
 def _test_verify_pin_set(

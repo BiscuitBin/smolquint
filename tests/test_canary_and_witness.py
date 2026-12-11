@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for canary and witness verification checks (ticket 08, decision 0021)."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -76,7 +77,10 @@ def _cli_runner() -> CliRunner:
 def _build_archive(files: dict[str, tuple[bytes, int]]) -> bytes:
     """Create a `.tar.gz` archive containing regular files with explicit modes."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for rel, (content, mode) in files.items():
             info = tarfile.TarInfo(name=rel)
             info.type = tarfile.REGTYPE

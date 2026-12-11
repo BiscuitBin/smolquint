@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for both installation routes (`uvx` and Python dev dependency) using fakes."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -35,7 +36,10 @@ FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
 def _build_fake_evaluator_tar() -> bytes:
     buf = io.BytesIO()
     binary_bytes = b"#!/bin/sh\nexit 0\n"
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         info = tarfile.TarInfo(name="quint_evaluator")
         info.type = tarfile.REGTYPE
         info.mode = 0o755

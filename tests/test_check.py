@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for `smolquint init` and `smolquint check` through fake seams."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -30,7 +31,10 @@ EXPECTED_THREE_SPECS = 3
 def _build_fake_evaluator_tar() -> bytes:
     buf = io.BytesIO()
     payload = b"#!/bin/sh\nexit 0\n"
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         info = tarfile.TarInfo(name="quint_evaluator")
         info.type = tarfile.REGTYPE
         info.mode = 0o755

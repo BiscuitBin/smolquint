@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for `smolquint quint` passthrough and `smolquint check` spec tests."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -34,7 +35,10 @@ EXPECTED_SIGNAL_EXIT = 128 + signal.SIGTERM
 
 def _build_fake_evaluator_tar(binary_bytes: bytes = b"#!/bin/sh\nexit 0\n") -> bytes:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         info = tarfile.TarInfo(name="quint_evaluator")
         info.type = tarfile.REGTYPE
         info.mode = 0o755

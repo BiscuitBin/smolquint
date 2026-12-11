@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for `smolquint doctor`, virtualization probing, and Studio capability checks."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -44,7 +45,10 @@ def _build_tar_gz(
 ) -> bytes:
     """Create a `.tar.gz` archive containing regular files and optional relative symlinks."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for rel, (content, mode) in files.items():
             info = tarfile.TarInfo(name=rel)
             info.type = tarfile.REGTYPE
