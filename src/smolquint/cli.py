@@ -1,7 +1,6 @@
 # Copyright 2026 Steven Cutting
 """Command-line interface for smolquint."""
 
-import contextlib
 import functools
 import signal
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -25,7 +24,6 @@ from smolquint.doctor import (
 )
 from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, PinSet
-from smolquint.process import CancellationError, cancellation_scope
 from smolquint.quint import SIGNAL_EXIT_OFFSET, SpecTestResult, TypecheckSpecResult
 from smolquint.split import (
     VerifyJoinReport,
@@ -519,8 +517,7 @@ def check_command() -> None:
 def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
     """Remove any smolquint receipt written by an interrupted verify run before exiting 3."""
     if receipt_path is not None:
-        with contextlib.suppress(SmolquintError, OSError):
-            prepare_receipt_output_path(receipt_path)
+        prepare_receipt_output_path(receipt_path)
 
 
 @verify_app.callback(invoke_without_command=True)
@@ -559,27 +556,32 @@ def verify_command(
             msg = "`--part` requires `--receipt PATH` to write the verification receipt."
             raise typer.BadParameter(msg, param_hint="'--receipt'")
 
+    cwd = Path.cwd()
     prepared_receipt: Path | None = None
-    try:
-        with cancellation_scope():
-            cwd = Path.cwd()
-            if receipt is not None:
-                prepare_receipt_output_path(receipt)
-                prepared_receipt = receipt
-            runtime = _build_runtime()
-            report = run_verify(cwd, runtime, part=parsed_part, receipt_path=receipt)
-            _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except CancellationError as exc:
-        _cleanup_cancelled_receipt(prepared_receipt)
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except KeyboardInterrupt as exc:
-        _cleanup_cancelled_receipt(prepared_receipt)
-        typer.echo("Error: Verification interrupted.", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+
+    async def _run(cmd_ctx: CommandContext) -> None:
+        nonlocal prepared_receipt
+        if receipt is not None:
+            prepare_receipt_output_path(receipt)
+            prepared_receipt = receipt
+        runtime = _build_runtime()
+        report = await run_verify(
+            cwd,
+            runtime,
+            part=parsed_part,
+            receipt_path=receipt,
+            command_ctx=cmd_ctx,
+        )
+        await cmd_ctx.settle_signals()
+        _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
+
+    run_command(
+        _run,
+        command_label="Verification",
+        error_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        on_cancel=lambda: _cleanup_cancelled_receipt(prepared_receipt),
+    )
 
 
 @verify_app.command("join")
@@ -592,19 +594,20 @@ def verify_join_command(
     ],
 ) -> None:
     """Validate and join split-verify receipts offline against the current config and pin set."""
-    try:
-        with cancellation_scope():
-            report = run_verify_join(Path.cwd(), receipts, pins=_build_pin_set())
-            _emit_verify_join_report(report)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except CancellationError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except KeyboardInterrupt as exc:
-        typer.echo("Error: Verification join interrupted.", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    cwd = Path.cwd()
+
+    async def _run(cmd_ctx: CommandContext) -> None:
+        report = await run_verify_join(cwd, receipts, pins=_build_pin_set())
+        await cmd_ctx.settle_signals()
+        _emit_verify_join_report(report)
+
+    run_command(
+        _run,
+        command_label="Verification",
+        error_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        keyboard_interrupt_label="Verification join",
+    )
 
 
 @app.command("doctor")

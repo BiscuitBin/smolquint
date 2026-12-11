@@ -49,23 +49,11 @@ ban-relative-imports = "all"
 "src/smolquint/process.py" = [
   "TID251", # Legacy sync SubprocessRunner and signal machinery; removed by ticket 08.
 ]
-"src/smolquint/verify.py" = [
-  "TID251", # Legacy time.sleep supervision loops; removed by ticket 06.
-]
 "tests/test_quint.py" = [
   "TID251", # Legacy subprocess signal-passthrough test harness; removed by ticket 04.
 ]
 "tests/test_doctor.py" = [
   "TID251", # Legacy subprocess doctor test harness; removed by ticket 05.
-]
-"tests/test_canary_and_witness.py" = [
-  "TID251", # Legacy threading helper in canary/witness tests; removed by ticket 06.
-]
-"tests/test_split_verify.py" = [
-  "TID251", # Legacy subprocess helper in split-verify tests; removed by ticket 06.
-]
-"tests/test_verify.py" = [
-  "TID251", # Legacy threading/subprocess helpers in verify tests; removed by ticket 06.
 ]
 "tests/test_cache.py" = [
   "TID251", # Legacy threading lock-contention tests; removed by ticket 07.
