@@ -55,9 +55,6 @@ ban-relative-imports = "all"
 "tests/test_quint.py" = [
   "TID251", # Legacy subprocess signal-passthrough test harness; removed by ticket 04.
 ]
-"tests/test_doctor.py" = [
-  "TID251", # Legacy subprocess doctor test harness; removed by ticket 05.
-]
 "tests/test_canary_and_witness.py" = [
   "TID251", # Legacy threading helper in canary/witness tests; removed by ticket 06.
 ]
