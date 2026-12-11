@@ -404,3 +404,38 @@ def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
     )
     assert result.returncode != 0
     assert "deliberately broken cli" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("injected_req", "expected_name"),
+    [
+        ("trio>=0.35.0", "trio"),
+        ("pytest-httpx2==1.0.0", "pytest-httpx2"),
+    ],
+)
+def test_smoke_fails_on_dev_only_requires_dist(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+    injected_req: str,
+    expected_name: str,
+) -> None:
+    """A prebuilt wheel declaring a dev-only Requires-Dist fails wheel_smoke metadata checks."""
+    _dist_dir, wheel, _sdist = built_dist
+    with zipfile.ZipFile(wheel, "r") as zf:
+        metadata_entries = [name for name in zf.namelist() if name.endswith(".dist-info/METADATA")]
+        assert len(metadata_entries) == 1, metadata_entries
+        metadata_name = metadata_entries[0]
+        original_metadata = zf.read(metadata_name)
+
+    header, sep, body = original_metadata.partition(b"\n\n")
+    patched_header = header + f"\nRequires-Dist: {injected_req}".encode()
+    patched_metadata = patched_header + sep + body
+
+    bad_wheel = _repack_wheel(
+        wheel,
+        tmp_path / wheel.name,
+        replace={metadata_name: patched_metadata},
+    )
+    result = _run_smoke("--wheel", str(bad_wheel))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert expected_name in result.stderr

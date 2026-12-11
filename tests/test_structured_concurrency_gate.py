@@ -155,10 +155,10 @@ def test_ruff_toml_has_banned_apis_and_commented_legacy_allowlist() -> None:
         for path, rules in per_file.items()
         if "TID251" in rules and (path.startswith(("src/", "tests/")))
     ]
-    assert legacy_tid251_paths, "expected current legacy src/tests files on TID251 allowlist"
 
     for path in legacy_tid251_paths:
-        # Each legacy allowlist entry must name the ticket that removes it.
+        # Each remaining legacy allowlist entry must name the ticket that removes it.
+        # An empty list is valid once ticket 08 finishes the migration.
         pattern = re.compile(
             rf'"{re.escape(path)}"\s*=\s*\[[^\]]*"TID251"[^\n]*#\s*.*ticket\s+0\d'
         )
@@ -166,7 +166,7 @@ def test_ruff_toml_has_banned_apis_and_commented_legacy_allowlist() -> None:
 
 
 def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> None:
-    """Clean structured-concurrency idioms (and `anyio.run` inside `cli.py`) pass the AST gate."""
+    """Clean structured-concurrency idioms (and one asyncio `anyio.run` in `cli.py`) pass."""
     gate = _load_gate_module()
 
     cli_file = tmp_path / "src" / "smolquint" / "cli.py"
@@ -179,12 +179,16 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
         "    del tg, scope\n"
         "    await anyio.sleep(0)\n"
         "\n"
-        "async def _body() -> None:\n"
+        "async def _body(limit: float) -> None:\n"
         "    limiter = anyio.CapacityLimiter(2)\n"
         "    await anyio.to_thread.run_sync(int, '1', limiter=limiter, abandon_on_cancel=False)\n"
         "    async with anyio.create_task_group() as tg:\n"
         "        with anyio.move_on_after(5.0, shield=True) as scope:\n"
         "            tg.start_soon(_worker, tg, scope)\n"
+        "    with anyio.fail_after(limit, True):\n"
+        "        await anyio.sleep(0)\n"
+        "    with anyio.move_on_at(anyio.current_time() + 2.0, True):\n"
+        "        await anyio.sleep(0)\n"
         "    with anyio.CancelScope(deadline=anyio.current_time() + 2.0, shield=True):\n"
         "        await anyio.sleep(0)\n"
         "    with anyio.CancelScope(shield=True), anyio.move_on_after(2.0):\n"
@@ -194,7 +198,7 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
         "            await anyio.sleep(0)\n"
         "\n"
         "def entrypoint() -> None:\n"
-        '    anyio.run(_body, backend="asyncio")\n',
+        '    anyio.run(_body, 1.0, backend="asyncio")\n',
         encoding="utf-8",
     )
 
@@ -203,15 +207,52 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
     assert gate.main(["--root", str(tmp_path), str(cli_file)]) == 0
 
 
+def test_ast_gate_respects_lexical_scope_for_local_imports_and_shadowing(tmp_path: Path) -> None:
+    """Parameters shadowing `anyio` and local imports in sibling functions do not cross scopes."""
+    gate = _load_gate_module()
+
+    clean_shadow = tmp_path / "src" / "smolquint" / "shadow.py"
+    clean_shadow.parent.mkdir(parents=True)
+    clean_shadow.write_text(
+        "from typing import Any\n"
+        "\n"
+        "def uses_local_anyio() -> None:\n"
+        "    import anyio as aio\n"
+        "    _ = aio.CapacityLimiter(1)\n"
+        "\n"
+        "def shadows_with_param(aio: Any, anyio: Any) -> Any:\n"
+        "    aio.run()\n"
+        '    return getattr(anyio, "run")\n',
+        encoding="utf-8",
+    )
+    assert gate.check_file(clean_shadow, root=tmp_path) == []
+
+    bad_local = tmp_path / "src" / "smolquint" / "bad_local.py"
+    bad_local.write_text(
+        "async def _noop() -> None:\n"
+        "    pass\n"
+        "\n"
+        "def calls_local_anyio_run() -> None:\n"
+        "    import anyio as aio\n"
+        '    aio.run(_noop, backend="asyncio")\n',
+        encoding="utf-8",
+    )
+    assert [v.code for v in gate.check_file(bad_local, root=tmp_path)] == ["SC006"]
+
+
 @pytest.mark.parametrize(
     ("rel_path", "source", "expected_code"),
     [
+        # SC001: abandon_on_cancel, deprecated cancellable=, and **mapping on to_thread.run_sync
         (
             "src/smolquint/mod.py",
             (
                 "import anyio\n"
                 "async def f() -> None:\n"
-                "    await anyio.to_thread.run_sync(int, '1', abandon_on_cancel=True)\n"
+                "    lim = anyio.CapacityLimiter(1)\n"
+                "    await anyio.to_thread.run_sync(\n"
+                "        int, '1', limiter=lim, abandon_on_cancel=True\n"
+                "    )\n"
             ),
             "SC001",
         ),
@@ -220,10 +261,54 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
             (
                 "import anyio\n"
                 "async def f(flag: bool) -> None:\n"
-                "    await anyio.to_thread.run_sync(int, '1', abandon_on_cancel=flag)\n"
+                "    lim = anyio.CapacityLimiter(1)\n"
+                "    await anyio.to_thread.run_sync(\n"
+                "        int, '1', limiter=lim, abandon_on_cancel=flag\n"
+                "    )\n"
             ),
             "SC001",
         ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    lim = anyio.CapacityLimiter(1)\n"
+                "    await anyio.to_thread.run_sync(int, '1', limiter=lim, cancellable=True)\n"
+            ),
+            "SC001",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f(flag: bool) -> None:\n"
+                "    lim = anyio.CapacityLimiter(1)\n"
+                "    await anyio.to_thread.run_sync(int, '1', limiter=lim, cancellable=flag)\n"
+            ),
+            "SC001",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    lim = anyio.CapacityLimiter(1)\n"
+                "    await anyio.to_thread.run_sync(int, '1', limiter=lim, cancellable=None)\n"
+            ),
+            "SC001",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f(opts: dict[str, object]) -> None:\n"
+                "    lim = anyio.CapacityLimiter(1)\n"
+                "    await anyio.to_thread.run_sync(int, '1', limiter=lim, **opts)\n"
+            ),
+            "SC001",
+        ),
+        # Rule SC002 forbids importing or referencing anyio.from_thread.
         (
             "src/smolquint/mod.py",
             "import anyio.from_thread\n",
@@ -244,6 +329,7 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
             "import anyio\ndef f() -> None:\n    anyio.from_thread.run(int)\n",
             "SC002",
         ),
+        # Rule SC003 forbids importing or referencing anyio.lowlevel.
         (
             "src/smolquint/mod.py",
             "import anyio.lowlevel\n",
@@ -264,6 +350,7 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
             "import anyio\nasync def f() -> None:\n    await anyio.lowlevel.checkpoint()\n",
             "SC003",
         ),
+        # SC004: bare TaskGroup/CancelScope and restricted callables used as values
         (
             "src/smolquint/mod.py",
             (
@@ -317,6 +404,47 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
         (
             "src/smolquint/mod.py",
             (
+                "from functools import partial\n"
+                "import anyio\n"
+                "def f() -> object:\n"
+                "    return partial(anyio.CancelScope, shield=True)\n"
+            ),
+            "SC004",
+        ),
+        (
+            "src/smolquint/mod.py",
+            "import anyio\ndef f() -> object:\n    return anyio.move_on_after\n",
+            "SC004",
+        ),
+        (
+            "src/smolquint/mod.py",
+            "import anyio\ndef f() -> object:\n    return anyio.fail_after\n",
+            "SC004",
+        ),
+        (
+            "src/smolquint/mod.py",
+            "import anyio\ndef f() -> object:\n    return anyio.move_on_at\n",
+            "SC004",
+        ),
+        (
+            "src/smolquint/mod.py",
+            "import anyio\ndef f() -> object:\n    return anyio.fail_at\n",
+            "SC004",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "from functools import partial\n"
+                "import anyio\n"
+                "def f() -> object:\n"
+                "    return partial(anyio.create_task_group)\n"
+            ),
+            "SC004",
+        ),
+        # SC005: unbounded shield, positional args, non-finite literals, **mapping, scope mutation
+        (
+            "src/smolquint/mod.py",
+            (
                 "import anyio\n"
                 "async def f() -> None:\n"
                 "    with anyio.CancelScope(shield=True):\n"
@@ -330,6 +458,67 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
                 "import anyio\n"
                 "async def f() -> None:\n"
                 "    with anyio.move_on_after(None, shield=True):\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(None, True):\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.fail_after(None, True):\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_at(None, True):\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import math\n"
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.fail_at(math.inf, True):\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.CancelScope(deadline=1e309, shield=True):\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(1e309, True):\n"
                 "        await anyio.sleep(0)\n"
             ),
             "SC005",
@@ -351,6 +540,36 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
                 "import anyio\n"
                 "async def f() -> None:\n"
                 '    with anyio.CancelScope(deadline=float("inf"), shield=True):\n'
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                '    with anyio.CancelScope(**{"shield": True}):\n'
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f(opts: dict[str, object]) -> None:\n"
+                "    with anyio.move_on_after(5.0, **opts):\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f(args: tuple[object, ...]) -> None:\n"
+                "    with anyio.fail_after(*args):\n"
                 "        await anyio.sleep(0)\n"
             ),
             "SC005",
@@ -400,6 +619,62 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
             "SC005",
         ),
         (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        scope.shield = False\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        scope.shield: bool = True\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        scope.deadline = 1e309\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        scope.deadline: float = 10.0\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        scope.deadline += 10.0\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        # SC006: anyio.run outside cli.py, as a value, multiple calls or wrong backend in cli.py
+        (
             "src/smolquint/other.py",
             (
                 "import anyio\n"
@@ -433,6 +708,23 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
             "SC006",
         ),
         (
+            "src/smolquint/other.py",
+            (
+                "from functools import partial\n"
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "def f() -> object:\n"
+                "    return partial(anyio.run, _noop)\n"
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/other.py",
+            "import anyio\ndef f() -> object:\n    start = anyio.run\n    return start\n",
+            "SC006",
+        ),
+        (
             "tests/test_other.py",
             (
                 "import anyio\n"
@@ -442,6 +734,111 @@ def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> N
                 "    anyio.run(_noop)\n"
             ),
             "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "def f() -> None:\n"
+                "    anyio.run(_noop)\n"
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "def f() -> None:\n"
+                '    anyio.run(_noop, backend="trio")\n'
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "def f(name: str) -> None:\n"
+                "    anyio.run(_noop, backend=name)\n"
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "def f(opts: dict[str, object]) -> None:\n"
+                "    anyio.run(_noop, **opts)\n"
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "def f() -> None:\n"
+                '    anyio.run(_noop, backend="asyncio")\n'
+                "def g() -> None:\n"
+                '    anyio.run(_noop, backend="asyncio")\n'
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            "import anyio\ndef f() -> object:\n    return anyio.run\n",
+            "SC006",
+        ),
+        # SC007: missing or None limiter= on anyio.to_thread.run_sync
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    await anyio.to_thread.run_sync(int, '1')\n"
+            ),
+            "SC007",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    await anyio.to_thread.run_sync(int, '1', limiter=None)\n"
+            ),
+            "SC007",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "from anyio.to_thread import run_sync\n"
+                "async def f() -> None:\n"
+                "    await run_sync(int, '1')\n"
+            ),
+            "SC007",
+        ),
+        # SC008: getattr() on anyio module or submodule
+        (
+            "src/smolquint/mod.py",
+            'import anyio\ndef f() -> object:\n    return getattr(anyio, "run")\n',
+            "SC008",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "def f() -> object:\n"
+                '    return getattr(anyio.to_thread, "run_sync")\n'
+            ),
+            "SC008",
         ),
     ],
 )
@@ -478,7 +875,8 @@ def test_ast_gate_legacy_allowlist_mechanism_and_empty_default(tmp_path: Path) -
     target.write_text(
         "import anyio.lowlevel\n"
         "async def f() -> None:\n"
-        "    await anyio.to_thread.run_sync(int, '1', abandon_on_cancel=True)\n",
+        "    lim = anyio.CapacityLimiter(1)\n"
+        "    await anyio.to_thread.run_sync(int, '1', limiter=lim, abandon_on_cancel=True)\n",
         encoding="utf-8",
     )
 

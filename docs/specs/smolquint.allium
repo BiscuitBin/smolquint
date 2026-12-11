@@ -293,6 +293,15 @@ enum AsyncBackend { asyncio | trio }
 
 enum SignalPolicy { cancel_command_scope | forward_to_process_group }
 
+enum AsyncCommandKind {
+    cmd_check
+    | cmd_quint
+    | cmd_doctor
+    | cmd_verify
+    | cmd_verify_part
+    | cmd_verify_join
+}
+
 ------------------------------------------------------------
 -- Value types
 ------------------------------------------------------------
@@ -597,6 +606,7 @@ entity VerifyJoinInvocation {
 -- (decision 0024).
 entity AsyncCommandRun {
     operator: Operator
+    command_kind: AsyncCommandKind
     event_loop_count: Integer
     entrypoint_in_cli: Boolean
     production_backend: AsyncBackend
@@ -2458,60 +2468,132 @@ rule VerifyJoinInterruptedExitsToolError {
         -- `SIGTERM`, and `SIGHUP` exit 3 rather than `128 + signal`.
 }
 
-rule ExecuteAsyncCommandBoundary {
-    when: OperatorRunsAsyncCommand(operator, signal_policy)
-    requires: signal_policy = cancel_command_scope or signal_policy = forward_to_process_group
-    ensures: run = AsyncCommandRun.created(
+rule StartCancelScopedAsyncCommand {
+    when: OperatorStartsAsyncCommand(operator, command_kind)
+    requires:
+        command_kind = cmd_check
+        or command_kind = cmd_doctor
+        or command_kind = cmd_verify
+        or command_kind = cmd_verify_part
+        or command_kind = cmd_verify_join
+    ensures: AsyncCommandRun.created(
         operator: operator,
+        command_kind: command_kind,
         event_loop_count: 1,
         entrypoint_in_cli: true,
         production_backend: asyncio,
         signal_receiver_count: 1,
-        signal_policy: signal_policy,
+        signal_policy: cancel_command_scope,
         checks_sequential: true,
         behaviour_preserved: true
     )
+
+    @guidance
+        -- `check`, `doctor`, `verify`, `verify --part`, and `verify join`
+        -- enter one `anyio.run(..., backend="asyncio")` boundary in `cli.py`
+        -- with one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` task that
+        -- cancels the command scope on signal delivery.
+}
+
+rule StartPassthroughAsyncCommand {
+    when: OperatorStartsAsyncCommand(operator, command_kind)
+    requires: command_kind = cmd_quint
+    ensures: AsyncCommandRun.created(
+        operator: operator,
+        command_kind: cmd_quint,
+        event_loop_count: 1,
+        entrypoint_in_cli: true,
+        production_backend: asyncio,
+        signal_receiver_count: 1,
+        signal_policy: forward_to_process_group,
+        checks_sequential: true,
+        behaviour_preserved: true
+    )
+
+    @guidance
+        -- `smolquint quint` enters one `anyio.run(..., backend="asyncio")`
+        -- boundary in `cli.py` with one `open_signal_receiver` task that
+        -- forwards `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group.
+}
+
+rule SpawnScopedChildProcess {
+    when: CommandSpawnsChildProcess(command_run)
+    requires: command_run.command_kind != cmd_verify_join
     ensures: ScopedChildProcess.created(
-        command_run: run,
+        command_run: command_run,
         owned_by_scope: true,
         own_process_group: true,
         teardown_shielded: true,
         teardown_time_bounded: true,
         group_torn_down_on_exit: true
     )
+
+    @guidance
+        -- Only operations that launch external processes (`check`, `quint`,
+        -- `doctor` probes, `verify`, `verify --part`) create a
+        -- `ScopedChildProcess`; every spawned child runs in its own session
+        -- and tears its process group down under a shielded, time-bounded scope.
+}
+
+rule RunStructuredWait {
+    when: CommandRunsStructuredWait(command_run)
+    requires: command_run.command_kind != cmd_verify_join
     ensures: StructuredWaitScope.created(
-        command_run: run,
+        command_run: command_run,
         has_deadline_scope: true,
         uses_task_group: true,
         first_finish_cancels_siblings: true
     )
+
+    @guidance
+        -- Operations that supervise processes or wait on readiness/time
+        -- replace polling loops with task groups under a deadline scope.
+}
+
+rule OffloadWorkerThread {
+    when: CommandOffloadsDiskWork(command_run)
+    requires: command_run.command_kind != cmd_verify_join
     ensures: WorkerThreadOperation.created(
-        command_run: run,
+        command_run: command_run,
         via_to_thread: true,
         has_capacity_limiter: true,
         abandon_on_cancel: false
     )
+
+    @guidance
+        -- Heavy blocking disk operations (SHA-256 hashing, archive extraction)
+        -- offload through `anyio.to_thread.run_sync` with an explicit non-None
+        -- `CapacityLimiter` and never `abandon_on_cancel=True`.
+}
+
+rule AcquireArtifactLock {
+    when: CommandAcquiresArtifactLock(command_run)
+    requires:
+        command_run.command_kind = cmd_check
+        or command_run.command_kind = cmd_quint
+        or command_run.command_kind = cmd_verify
+        or command_run.command_kind = cmd_verify_part
     ensures: ArtifactLockWait.created(
-        command_run: run,
+        command_run: command_run,
         non_blocking_flock: true,
         cancellable_backoff: true
     )
+
+    @guidance
+        -- Cache-populating commands acquire per-artifact locks with
+        -- non-blocking `flock` and cancellable `anyio.sleep` back-off.
+}
+
+rule ExecutePureDomainLogic {
+    when: CommandRunsPureLogic(command_run)
     ensures: PureLogicBoundary.created(
-        command_run: run,
+        command_run: command_run,
         synchronous_only: true
     )
 
     @guidance
-        -- Enforces decision 0024: one `anyio.run` event loop per command in
-        -- `cli.py` (`backend="asyncio"` in production, tested on both
-        -- `asyncio` and `trio`), scope-owned child process groups with
-        -- shielded time-bounded `os.killpg` SIGTERM-then-SIGKILL teardown,
-        -- one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` task per
-        -- command, task-group waiting under deadline scopes, limited
-        -- `anyio.to_thread.run_sync` workers never abandoned on cancel,
-        -- non-blocking cancellable `flock` back-off, synchronous pure logic,
-        -- and unchanged sequential check behaviour, exit codes, messages,
-        -- and receipts.
+        -- Configuration parsing, Quint output classification, receipt
+        -- validation, and patch application stay synchronous.
 }
 
 ------------------------------------------------------------
@@ -2664,9 +2746,16 @@ invariant ChildTeardownShieldedAndTimeBounded {
 invariant OneSignalReceiverPerCommand {
     for r in AsyncCommandRuns:
         r.signal_receiver_count = 1
+        and (r.command_kind = cmd_quint implies r.signal_policy = forward_to_process_group)
         and (
-            r.signal_policy = cancel_command_scope
-            or r.signal_policy = forward_to_process_group
+            (
+                r.command_kind = cmd_verify
+                or r.command_kind = cmd_verify_part
+                or r.command_kind = cmd_verify_join
+                or r.command_kind = cmd_check
+                or r.command_kind = cmd_doctor
+            )
+            implies r.signal_policy = cancel_command_scope
         )
 }
 
@@ -2739,7 +2828,12 @@ surface CliCommands {
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
         CheckStudioCapability(host)
-        OperatorRunsAsyncCommand(operator, signal_policy)
+        OperatorStartsAsyncCommand(operator, command_kind)
+        CommandSpawnsChildProcess(command_run)
+        CommandRunsStructuredWait(command_run)
+        CommandOffloadsDiskWork(command_run)
+        CommandAcquiresArtifactLock(command_run)
+        CommandRunsPureLogic(command_run)
 
     @guarantee EqualInstallRoutes
         -- Invoking `smolquint` as a standalone tool (`uvx` or `pipx`,
@@ -3235,6 +3329,7 @@ surface AsyncCommandRunView {
     context run: AsyncCommandRun where operator = operator
 
     exposes:
+        run.command_kind
         run.event_loop_count
         run.entrypoint_in_cli
         run.production_backend

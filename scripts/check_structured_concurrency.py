@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import math
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ TASK_GROUP_CALLS = frozenset(
         "anyio.TaskGroup",
     }
 )
-TIMEOUT_SCOPE_CALLS = frozenset(
+POSITIONAL_TIMEOUT_SCOPE_CALLS = frozenset(
     {
         "anyio.move_on_after",
         "anyio.move_on_at",
@@ -26,7 +27,8 @@ TIMEOUT_SCOPE_CALLS = frozenset(
         "anyio.fail_at",
     }
 )
-CANCEL_SCOPE_CALLS = frozenset({"anyio.CancelScope", *TIMEOUT_SCOPE_CALLS})
+CANCEL_SCOPE_CALLS = frozenset({"anyio.CancelScope", *POSITIONAL_TIMEOUT_SCOPE_CALLS})
+RESTRICTED_CALLABLE_VALUES = frozenset({*TASK_GROUP_CALLS, *CANCEL_SCOPE_CALLS})
 TIMEOUT_KW_BY_CALL: dict[str, str] = {
     "anyio.CancelScope": "deadline",
     "anyio.move_on_after": "delay",
@@ -34,6 +36,12 @@ TIMEOUT_KW_BY_CALL: dict[str, str] = {
     "anyio.move_on_at": "deadline",
     "anyio.fail_at": "deadline",
 }
+MUTATED_SCOPE_ATTRS = frozenset({"shield", "deadline"})
+FORBIDDEN_THREAD_KWS = frozenset({"abandon_on_cancel", "cancellable"})
+NON_FINITE_FLOAT_STRINGS = frozenset(
+    {"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"}
+)
+SHIELD_POSITIONAL_INDEX = 2
 
 # Legacy allowlist mapping repo-relative POSIX paths to allowed rule codes.
 # Every entry must be commented with the ticket that removes it; ticket 08
@@ -56,35 +64,9 @@ class Violation:
         return f"{self.path}:{self.lineno}:{self.col}: {self.code} {self.message}"
 
 
-def _collect_aliases(tree: ast.AST) -> dict[str, str]:
-    """Map imported local identifiers to their canonical dotted module/symbol names."""
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname is not None:
-                    aliases[alias.asname] = alias.name
-                else:
-                    top = alias.name.partition(".")[0]
-                    aliases[top] = top
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None:
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                local = alias.asname or alias.name
-                aliases[local] = f"{node.module}.{alias.name}"
-    return aliases
-
-
-def _resolve_expr(node: ast.expr, aliases: Mapping[str, str]) -> str | None:
-    """Resolve an AST name or attribute chain using module import aliases."""
-    if isinstance(node, ast.Name):
-        return aliases.get(node.id)
-    if isinstance(node, ast.Attribute):
-        prefix = _resolve_expr(node.value, aliases)
-        if prefix is not None:
-            return f"{prefix}.{node.attr}"
-    return None
+def _is_module_or_child(name: str, root_module: str) -> bool:
+    """Return True if `name` equals `root_module` or is a submodule of it."""
+    return name == root_module or name.startswith(f"{root_module}.")
 
 
 def _is_false_constant(expr: ast.expr) -> bool:
@@ -92,77 +74,131 @@ def _is_false_constant(expr: ast.expr) -> bool:
     return isinstance(expr, ast.Constant) and expr.value is False
 
 
-def _is_unbounded_limit(expr: ast.expr, aliases: Mapping[str, str]) -> bool:
-    """Return True when a deadline/delay expression statically represents no time limit."""
-    if isinstance(expr, ast.Constant) and expr.value is None:
-        return True
-    if _resolve_expr(expr, aliases) == "math.inf":
-        return True
-    return (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Name)
-        and expr.func.id == "float"
-        and len(expr.args) == 1
-        and isinstance(expr.args[0], ast.Constant)
-        and isinstance(expr.args[0].value, str)
-        and expr.args[0].value.strip().lower() in {"inf", "+inf", "infinity", "+infinity"}
+def _is_none_constant(expr: ast.expr) -> bool:
+    """Return True only when `expr` is the literal `None`."""
+    return isinstance(expr, ast.Constant) and expr.value is None
+
+
+def _has_star_or_kw_expansion(call: ast.Call) -> bool:
+    """Return True if `call` uses `*args` or `**mapping` unpacking."""
+    return any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+        kw.arg is None for kw in call.keywords
     )
 
 
-def _call_has_shield_enabled(call: ast.Call) -> bool:
-    """Return True if a cancel-scope call passes `shield=` with anything other than `False`."""
-    return any(kw.arg == "shield" and not _is_false_constant(kw.value) for kw in call.keywords)
-
-
-def _extract_limit_arg(call: ast.Call, call_name: str) -> ast.expr | None:
-    """Return the deadline/delay expression passed to a cancel-scope call, if any."""
-    kw_name = TIMEOUT_KW_BY_CALL[call_name]
+def _keyword_value(call: ast.Call, name: str) -> ast.expr | None:
+    """Return the last expression passed for keyword `name`, or `None` if absent."""
+    found: ast.expr | None = None
     for kw in call.keywords:
-        if kw.arg == kw_name:
-            return kw.value
-    if call.args:
-        return call.args[0]
-    return None
+        if kw.arg == name:
+            found = kw.value
+    return found
 
 
-def _call_has_finite_limit(
-    call: ast.Call,
-    call_name: str,
-    aliases: Mapping[str, str],
-) -> bool:
-    """Return True if a cancel-scope call provides a non-None, non-infinite time limit."""
-    limit_expr = _extract_limit_arg(call, call_name)
-    if limit_expr is None:
-        return False
-    return not _is_unbounded_limit(limit_expr, aliases)
+def _bind_scope_args(call: ast.Call, call_name: str) -> tuple[ast.expr | None, ast.expr | None]:
+    """Bind `(limit_expr, shield_expr)` for a cancel-scope constructor call."""
+    limit_kw = TIMEOUT_KW_BY_CALL[call_name]
+    if call_name == "anyio.CancelScope":
+        return _keyword_value(call, limit_kw), _keyword_value(call, "shield")
+
+    limit_expr = call.args[0] if call.args else _keyword_value(call, limit_kw)
+    shield_expr = (
+        call.args[1]
+        if len(call.args) >= SHIELD_POSITIONAL_INDEX
+        else _keyword_value(call, "shield")
+    )
+    return limit_expr, shield_expr
 
 
-def _with_item_is_finite_scope(item: ast.withitem, aliases: Mapping[str, str]) -> bool:
-    """Return True when a `with` item creates a finite-limit cancel scope."""
-    if not isinstance(item.context_expr, ast.Call):
-        return False
-    call_name = _resolve_expr(item.context_expr.func, aliases)
-    if call_name not in CANCEL_SCOPE_CALLS:
-        return False
-    return _call_has_finite_limit(item.context_expr, call_name, aliases)
+def _iter_assign_targets(target: ast.expr) -> list[ast.expr]:
+    """Flatten nested tuple/list assignment targets."""
+    if isinstance(target, (ast.Tuple, ast.List)):
+        flattened: list[ast.expr] = []
+        for elt in target.elts:
+            flattened.extend(_iter_assign_targets(elt))
+        return flattened
+    return [target]
 
 
-def _shield_is_bounded_in_with(
-    node: ast.With,
-    shield_index: int,
-    aliases: Mapping[str, str],
-) -> bool:
-    """Return True if a shielded scope in `node.items[shield_index]` has an inner finite limit."""
-    # Any later item in the same `with` header enters inside the shielded scope.
-    for inner_item in node.items[shield_index + 1 :]:
-        if _with_item_is_finite_scope(inner_item, aliases):
-            return True
+def _collect_param_names(args: ast.arguments) -> list[str]:
+    """Return every parameter identifier bound by a function or lambda signature."""
+    names = [arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
+    if args.vararg is not None:
+        names.append(args.vararg.arg)
+    if args.kwarg is not None:
+        names.append(args.kwarg.arg)
+    return names
 
-    # Otherwise, the entire body must be a single `with` establishing a finite limit.
-    if len(node.body) == 1 and isinstance(node.body[0], ast.With):
-        inner_with = node.body[0]
-        return any(_with_item_is_finite_scope(item, aliases) for item in inner_with.items)
-    return False
+
+def _mark_subtree(node: ast.AST | None, target_set: set[int]) -> None:
+    """Record AST node IDs for `node` and all of its descendants."""
+    if node is None:
+        return
+    for child in ast.walk(node):
+        target_set.add(id(child))
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    """Return True when an `if` condition is `TYPE_CHECKING` or `<mod>.TYPE_CHECKING`."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _collect_annotation_node_ids(tree: ast.AST) -> frozenset[int]:
+    """Collect AST node IDs belonging to type annotations or `if TYPE_CHECKING:` blocks."""
+    ids: set[int] = set()
+    type_alias_cls = getattr(ast, "TypeAlias", None)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _mark_subtree(node.returns, ids)
+        elif isinstance(node, (ast.arg, ast.AnnAssign)):
+            _mark_subtree(node.annotation, ids)
+        elif type_alias_cls is not None and isinstance(node, type_alias_cls):
+            _mark_subtree(node.value, ids)
+        elif isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            for stmt in node.body:
+                _mark_subtree(stmt, ids)
+    return frozenset(ids)
+
+
+def _bind_import_in_scope(node: ast.Import | ast.ImportFrom, scope: dict[str, str | None]) -> None:
+    """Record bindings created by an `import` or `from ... import` node in `scope`."""
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.asname is not None:
+                scope[alias.asname] = alias.name
+            else:
+                top = alias.name.partition(".")[0]
+                scope[top] = top
+    elif node.level == 0 and node.module is not None:
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            local = alias.asname or alias.name
+            scope[local] = f"{node.module}.{alias.name}"
+
+
+def _collect_module_level_imports(tree: ast.Module) -> dict[str, str | None]:
+    """Pre-collect module-scope imports without descending into functions or classes."""
+    scope: dict[str, str | None] = {}
+
+    def _scan_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                _bind_import_in_scope(stmt, scope)
+            elif isinstance(stmt, (ast.If, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor)):
+                _scan_stmts(stmt.body)
+                _scan_stmts(getattr(stmt, "orelse", []))
+            elif isinstance(stmt, ast.Try):
+                _scan_stmts(stmt.body)
+                for handler in stmt.handlers:
+                    _scan_stmts(handler.body)
+                _scan_stmts(stmt.orelse)
+                _scan_stmts(stmt.finalbody)
+
+    _scan_stmts(tree.body)
+    return scope
 
 
 def _rel_posix(path: Path, root: Path) -> str:
@@ -174,304 +210,365 @@ def _rel_posix(path: Path, root: Path) -> str:
     return path.as_posix()
 
 
-def _is_module_or_child(name: str, root_module: str) -> bool:
-    """Return True if `name` equals `root_module` or is a submodule of it."""
-    return name == root_module or name.startswith(f"{root_module}.")
+class _ConcurrencyVisitor(ast.NodeVisitor):
+    """Lexical-scope-aware AST checker for decision 0024 structured-concurrency rules."""
 
-
-def _check_imports(
-    tree: ast.AST,
-    rel_path: str,
-    *,
-    allow_anyio_run: bool,
-) -> list[Violation]:
-    """Check `import` and `from ... import` statements for forbidden AnyIO modules/symbols."""
-    violations: list[Violation] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if _is_module_or_child(alias.name, "anyio.from_thread"):
-                    violations.append(
-                        Violation(
-                            rel_path,
-                            node.lineno,
-                            node.col_offset + 1,
-                            "SC002",
-                            "importing `anyio.from_thread` is forbidden (decision 0024)",
-                        )
-                    )
-                elif _is_module_or_child(alias.name, "anyio.lowlevel"):
-                    violations.append(
-                        Violation(
-                            rel_path,
-                            node.lineno,
-                            node.col_offset + 1,
-                            "SC003",
-                            "importing `anyio.lowlevel` is forbidden (decision 0024)",
-                        )
-                    )
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None:
-            violations.extend(
-                _check_import_from(
-                    node,
-                    node.module,
-                    rel_path,
-                    allow_anyio_run=allow_anyio_run,
-                )
-            )
-    return violations
-
-
-def _check_import_from(
-    node: ast.ImportFrom,
-    module: str,
-    rel_path: str,
-    *,
-    allow_anyio_run: bool,
-) -> list[Violation]:
-    """Inspect one `from <module> import ...` statement."""
-    violations: list[Violation] = []
-
-    if _is_module_or_child(module, "anyio.from_thread"):
-        violations.append(
-            Violation(
-                rel_path,
-                node.lineno,
-                node.col_offset + 1,
-                "SC002",
-                "importing from `anyio.from_thread` is forbidden (decision 0024)",
-            )
+    def __init__(self, tree: ast.Module, rel_path: str) -> None:
+        self._rel_path = rel_path
+        self._allow_anyio_run = rel_path == ALLOWED_RUN_PATH
+        self._scopes: list[dict[str, str | None]] = [_collect_module_level_imports(tree)]
+        self._annotation_ids = _collect_annotation_node_ids(tree)
+        self._all_call_func_ids = frozenset(
+            id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)
         )
-        return violations
-
-    if _is_module_or_child(module, "anyio.lowlevel"):
-        violations.append(
-            Violation(
-                rel_path,
-                node.lineno,
-                node.col_offset + 1,
-                "SC003",
-                "importing from `anyio.lowlevel` is forbidden (decision 0024)",
-            )
-        )
-        return violations
-
-    if module == "anyio":
-        for alias in node.names:
-            if alias.name == "from_thread":
-                violations.append(
-                    Violation(
-                        rel_path,
-                        node.lineno,
-                        node.col_offset + 1,
-                        "SC002",
-                        "importing `anyio.from_thread` is forbidden (decision 0024)",
-                    )
-                )
-            elif alias.name == "lowlevel":
-                violations.append(
-                    Violation(
-                        rel_path,
-                        node.lineno,
-                        node.col_offset + 1,
-                        "SC003",
-                        "importing `anyio.lowlevel` is forbidden (decision 0024)",
-                    )
-                )
-            elif alias.name == "run" and not allow_anyio_run:
-                violations.append(
-                    Violation(
-                        rel_path,
-                        node.lineno,
-                        node.col_offset + 1,
-                        "SC006",
-                        f"`anyio.run` is allowed only in {ALLOWED_RUN_PATH} (decision 0024)",
-                    )
-                )
-    return violations
-
-
-def _check_attributes_and_assignments(
-    tree: ast.AST,
-    aliases: Mapping[str, str],
-    rel_path: str,
-) -> list[Violation]:
-    """Flag attribute accesses to `anyio.from_thread`/`anyio.lowlevel` and `.shield = True`."""
-    violations: list[Violation] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute):
-            resolved = _resolve_expr(node, aliases)
-            if resolved == "anyio.from_thread":
-                violations.append(
-                    Violation(
-                        rel_path,
-                        node.lineno,
-                        node.col_offset + 1,
-                        "SC002",
-                        "using `anyio.from_thread` is forbidden (decision 0024)",
-                    )
-                )
-            elif resolved == "anyio.lowlevel":
-                violations.append(
-                    Violation(
-                        rel_path,
-                        node.lineno,
-                        node.col_offset + 1,
-                        "SC003",
-                        "using `anyio.lowlevel` is forbidden (decision 0024)",
-                    )
-                )
-        elif isinstance(node, ast.Assign) and not _is_false_constant(node.value):
-            violations.extend(
-                Violation(
-                    rel_path,
-                    node.lineno,
-                    node.col_offset + 1,
-                    "SC005",
-                    "setting `.shield = True` dynamically is forbidden; "
-                    "use a time-bounded shielded scope (decision 0024)",
-                )
-                for target in node.targets
-                if isinstance(target, ast.Attribute) and target.attr == "shield"
-            )
-    return violations
-
-
-def _check_cancel_scope_call(
-    node: ast.Call,
-    call_name: str,
-    aliases: Mapping[str, str],
-    rel_path: str,
-    with_loc: tuple[ast.With, int] | None,
-) -> list[Violation]:
-    """Validate context-manager ownership and bounded shielding for one cancel-scope call."""
-    violations: list[Violation] = []
-    if with_loc is None:
-        violations.append(
-            Violation(
-                rel_path,
-                node.lineno,
-                node.col_offset + 1,
-                "SC004",
-                f"`{call_name}` must be entered directly via `with` (decision 0024)",
-            )
-        )
-    if _call_has_shield_enabled(node) and not _call_has_finite_limit(node, call_name, aliases):
-        bounded = with_loc is not None and _shield_is_bounded_in_with(
-            with_loc[0], with_loc[1], aliases
-        )
-        if not bounded:
-            violations.append(
-                Violation(
-                    rel_path,
-                    node.lineno,
-                    node.col_offset + 1,
-                    "SC005",
-                    "`shield=True` requires a finite time limit on the same scope "
-                    "or an inner deadline scope covering the entire body (decision 0024)",
-                )
-            )
-    return violations
-
-
-@dataclass(frozen=True)
-class _CallCheckContext:
-    """Shared context for validating calls within one parsed module."""
-
-    aliases: Mapping[str, str]
-    rel_path: str
-    allow_anyio_run: bool
-    valid_async_with_calls: frozenset[int]
-    valid_with_calls: Mapping[int, tuple[ast.With, int]]
-
-
-def _check_single_call(node: ast.Call, ctx: _CallCheckContext) -> list[Violation]:
-    """Validate one `ast.Call` node against rules SC001, SC004, SC005, and SC006."""
-    violations: list[Violation] = [
-        Violation(
-            ctx.rel_path,
-            node.lineno,
-            node.col_offset + 1,
-            "SC001",
-            "`abandon_on_cancel` must not be True or non-False (decision 0024)",
-        )
-        for kw in node.keywords
-        if kw.arg == "abandon_on_cancel" and not _is_false_constant(kw.value)
-    ]
-
-    call_name = _resolve_expr(node.func, ctx.aliases)
-    if call_name is None:
-        return violations
-
-    if call_name == "anyio.run" and not ctx.allow_anyio_run:
-        violations.append(
-            Violation(
-                ctx.rel_path,
-                node.lineno,
-                node.col_offset + 1,
-                "SC006",
-                f"`anyio.run` is allowed only in {ALLOWED_RUN_PATH} (decision 0024)",
-            )
-        )
-
-    if call_name in TASK_GROUP_CALLS and id(node) not in ctx.valid_async_with_calls:
-        violations.append(
-            Violation(
-                ctx.rel_path,
-                node.lineno,
-                node.col_offset + 1,
-                "SC004",
-                f"`{call_name}` must be entered directly via `async with` (decision 0024)",
-            )
-        )
-
-    if call_name in CANCEL_SCOPE_CALLS:
-        violations.extend(
-            _check_cancel_scope_call(
-                node,
-                call_name,
-                ctx.aliases,
-                ctx.rel_path,
-                ctx.valid_with_calls.get(id(node)),
-            )
-        )
-
-    return violations
-
-
-def _check_calls_and_scopes(
-    tree: ast.AST,
-    aliases: Mapping[str, str],
-    rel_path: str,
-    *,
-    allow_anyio_run: bool,
-) -> list[Violation]:
-    """Check calls for `abandon_on_cancel`, bare TaskGroup/CancelScope, shield, and `anyio.run`."""
-    ctx = _CallCheckContext(
-        aliases=aliases,
-        rel_path=rel_path,
-        allow_anyio_run=allow_anyio_run,
-        valid_async_with_calls=frozenset(
+        self._valid_async_with_calls = frozenset(
             id(item.context_expr)
             for node in ast.walk(tree)
             if isinstance(node, ast.AsyncWith)
             for item in node.items
             if isinstance(item.context_expr, ast.Call)
-        ),
-        valid_with_calls={
+        )
+        self._valid_with_calls: dict[int, tuple[ast.With, int]] = {
             id(item.context_expr): (node, idx)
             for node in ast.walk(tree)
             if isinstance(node, ast.With)
             for idx, item in enumerate(node.items)
             if isinstance(item.context_expr, ast.Call)
-        },
-    )
+        }
+        self._cli_run_count = 0
+        self.violations: list[Violation] = []
 
-    violations: list[Violation] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            violations.extend(_check_single_call(node, ctx))
-    return violations
+    def _add(self, node: ast.AST, code: str, message: str) -> None:
+        lineno = getattr(node, "lineno", 1)
+        col = getattr(node, "col_offset", 0) + 1
+        self.violations.append(Violation(self._rel_path, lineno, col, code, message))
+
+    def _lookup(self, name: str) -> str | None:
+        for scope in reversed(self._scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def _is_shadowed_builtin(self, name: str) -> bool:
+        for scope in reversed(self._scopes):
+            if name in scope:
+                return scope[name] != f"builtins.{name}"
+        return False
+
+    def _resolve_expr(self, node: ast.expr) -> str | None:
+        if isinstance(node, ast.Name):
+            return self._lookup(node.id)
+        if isinstance(node, ast.Attribute):
+            prefix = self._resolve_expr(node.value)
+            if prefix is not None:
+                return f"{prefix}.{node.attr}"
+        return None
+
+    def _is_unbounded_limit(self, expr: ast.expr | None) -> bool:
+        if expr is None or _is_none_constant(expr):
+            return True
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, float):
+            return not math.isfinite(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+            return self._is_unbounded_limit(expr.operand)
+        if self._resolve_expr(expr) in {"math.inf", "math.nan"}:
+            return True
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "float"
+            and not self._is_shadowed_builtin("float")
+            and len(expr.args) == 1
+            and isinstance(expr.args[0], ast.Constant)
+            and isinstance(expr.args[0].value, str)
+            and expr.args[0].value.strip().lower() in NON_FINITE_FLOAT_STRINGS
+        )
+
+    def _with_item_is_finite_scope(self, item: ast.withitem) -> bool:
+        if not isinstance(item.context_expr, ast.Call):
+            return False
+        call = item.context_expr
+        if _has_star_or_kw_expansion(call):
+            return False
+        call_name = self._resolve_expr(call.func)
+        if call_name not in CANCEL_SCOPE_CALLS:
+            return False
+        limit_expr, _shield_expr = _bind_scope_args(call, call_name)
+        return not self._is_unbounded_limit(limit_expr)
+
+    def _shield_is_bounded_in_with(self, node: ast.With, shield_index: int) -> bool:
+        for inner_item in node.items[shield_index + 1 :]:
+            if self._with_item_is_finite_scope(inner_item):
+                return True
+        if len(node.body) == 1 and isinstance(node.body[0], ast.With):
+            return any(self._with_item_is_finite_scope(item) for item in node.body[0].items)
+        return False
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for default in (*node.args.defaults, *node.args.kw_defaults):
+            if default is not None:
+                self.visit(default)
+        func_scope: dict[str, str | None] = dict.fromkeys(_collect_param_names(node.args), None)
+        self._scopes.append(func_scope)
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._scopes.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in (*node.args.defaults, *node.args.kw_defaults):
+            if default is not None:
+                self.visit(default)
+        lambda_scope: dict[str, str | None] = dict.fromkeys(_collect_param_names(node.args), None)
+        self._scopes.append(lambda_scope)
+        try:
+            self.visit(node.body)
+        finally:
+            self._scopes.pop()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw.value)
+        self._scopes.append({})
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._scopes.pop()
+
+    def visit_Import(self, node: ast.Import) -> None:
+        _bind_import_in_scope(node, self._scopes[-1])
+        for alias in node.names:
+            if _is_module_or_child(alias.name, "anyio.from_thread"):
+                self._add(
+                    node, "SC002", "importing `anyio.from_thread` is forbidden (decision 0024)"
+                )
+            elif _is_module_or_child(alias.name, "anyio.lowlevel"):
+                self._add(node, "SC003", "importing `anyio.lowlevel` is forbidden (decision 0024)")
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        _bind_import_in_scope(node, self._scopes[-1])
+        if node.level != 0 or node.module is None:
+            return
+        module = node.module
+        if _is_module_or_child(module, "anyio.from_thread"):
+            self._add(
+                node, "SC002", "importing from `anyio.from_thread` is forbidden (decision 0024)"
+            )
+            return
+        if _is_module_or_child(module, "anyio.lowlevel"):
+            self._add(
+                node, "SC003", "importing from `anyio.lowlevel` is forbidden (decision 0024)"
+            )
+            return
+        if module == "anyio":
+            self._check_from_anyio_names(node)
+
+    def _check_from_anyio_names(self, node: ast.ImportFrom) -> None:
+        for alias in node.names:
+            if alias.name == "from_thread":
+                self._add(
+                    node, "SC002", "importing `anyio.from_thread` is forbidden (decision 0024)"
+                )
+            elif alias.name == "lowlevel":
+                self._add(node, "SC003", "importing `anyio.lowlevel` is forbidden (decision 0024)")
+            elif alias.name == "run" and not self._allow_anyio_run:
+                self._add(
+                    node,
+                    "SC006",
+                    f"`anyio.run` is allowed only in {ALLOWED_RUN_PATH} (decision 0024)",
+                )
+
+    def _check_mutated_attr_target(self, node: ast.AST, target: ast.expr) -> None:
+        for item in _iter_assign_targets(target):
+            if isinstance(item, ast.Attribute) and item.attr in MUTATED_SCOPE_ATTRS:
+                self._add(
+                    node,
+                    "SC005",
+                    f"mutating `.{item.attr}` after construction is forbidden; "
+                    "pass shield and deadline at scope construction (decision 0024)",
+                )
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            self._check_mutated_attr_target(node, target)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._check_mutated_attr_target(node, node.target)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self._check_mutated_attr_target(node, node.target)
+        self.generic_visit(node)
+
+    def _check_value_reference(self, node: ast.Name | ast.Attribute) -> None:
+        if id(node) in self._annotation_ids or id(node) in self._all_call_func_ids:
+            return
+        if not isinstance(node.ctx, ast.Load):
+            return
+        resolved = self._resolve_expr(node)
+        if resolved is None:
+            return
+        if resolved == "anyio.run":
+            self._add(
+                node,
+                "SC006",
+                "`anyio.run` must not be referenced as a value; call it directly "
+                f"once in {ALLOWED_RUN_PATH} (decision 0024)",
+            )
+        elif resolved in RESTRICTED_CALLABLE_VALUES:
+            self._add(
+                node,
+                "SC004",
+                f"`{resolved}` must be called directly inside `with`/`async with`, "
+                "not referenced as a value (decision 0024)",
+            )
+
+    def visit_Name(self, node: ast.Name) -> None:
+        self._check_value_reference(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        resolved = self._resolve_expr(node)
+        if resolved == "anyio.from_thread":
+            self._add(node, "SC002", "using `anyio.from_thread` is forbidden (decision 0024)")
+        elif resolved == "anyio.lowlevel":
+            self._add(node, "SC003", "using `anyio.lowlevel` is forbidden (decision 0024)")
+        self._check_value_reference(node)
+        self.generic_visit(node)
+
+    def _check_anyio_run_call(self, node: ast.Call) -> None:
+        if not self._allow_anyio_run:
+            self._add(
+                node,
+                "SC006",
+                f"`anyio.run` is allowed only in {ALLOWED_RUN_PATH} (decision 0024)",
+            )
+            return
+        self._cli_run_count += 1
+        if self._cli_run_count > 1:
+            self._add(
+                node,
+                "SC006",
+                f"{ALLOWED_RUN_PATH} may contain at most one `anyio.run` call (decision 0024)",
+            )
+        if any(kw.arg is None for kw in node.keywords):
+            self._add(
+                node,
+                "SC006",
+                "`**mapping` expansion is forbidden on `anyio.run`; "
+                'pass literal `backend="asyncio"` (decision 0024)',
+            )
+            return
+        backend_expr = _keyword_value(node, "backend")
+        if not (isinstance(backend_expr, ast.Constant) and backend_expr.value == "asyncio"):
+            self._add(
+                node,
+                "SC006",
+                '`anyio.run` in cli.py must pass literal `backend="asyncio"` (decision 0024)',
+            )
+
+    def _check_to_thread_run_sync(self, node: ast.Call) -> None:
+        if any(kw.arg is None for kw in node.keywords):
+            self._add(
+                node,
+                "SC001",
+                "`**mapping` expansion is forbidden on `anyio.to_thread.run_sync` "
+                "(could carry `abandon_on_cancel`/`cancellable` or omit `limiter`, decision 0024)",
+            )
+        limiter_expr = _keyword_value(node, "limiter")
+        if limiter_expr is None or _is_none_constant(limiter_expr):
+            self._add(
+                node,
+                "SC007",
+                "`anyio.to_thread.run_sync` requires an explicit non-None `limiter=` "
+                "(decision 0024)",
+            )
+
+    def _check_cancel_scope_call(self, node: ast.Call, call_name: str) -> None:
+        with_loc = self._valid_with_calls.get(id(node))
+        if with_loc is None:
+            self._add(
+                node,
+                "SC004",
+                f"`{call_name}` must be entered directly via `with` (decision 0024)",
+            )
+        if _has_star_or_kw_expansion(node):
+            self._add(
+                node,
+                "SC005",
+                f"`*args`/`**mapping` expansion is forbidden on `{call_name}` (decision 0024)",
+            )
+            return
+        limit_expr, shield_expr = _bind_scope_args(node, call_name)
+        shield_enabled = shield_expr is not None and not _is_false_constant(shield_expr)
+        if shield_enabled and self._is_unbounded_limit(limit_expr):
+            bounded = with_loc is not None and self._shield_is_bounded_in_with(
+                with_loc[0], with_loc[1]
+            )
+            if not bounded:
+                self._add(
+                    node,
+                    "SC005",
+                    "`shield=True` requires a finite time limit on the same scope "
+                    "or an inner deadline scope covering the entire body (decision 0024)",
+                )
+
+    def _check_getattr_on_anyio(self, node: ast.Call) -> None:
+        is_getattr = (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and not self._is_shadowed_builtin("getattr")
+        ) or self._resolve_expr(node.func) == "builtins.getattr"
+        if not is_getattr or not node.args:
+            return
+        target_name = self._resolve_expr(node.args[0])
+        if target_name is not None and _is_module_or_child(target_name, "anyio"):
+            self._add(
+                node,
+                "SC008",
+                f"`getattr()` on `{target_name}` is forbidden (decision 0024)",
+            )
+
+    def visit_Call(self, node: ast.Call) -> None:
+        for kw in node.keywords:
+            if kw.arg in FORBIDDEN_THREAD_KWS and not _is_false_constant(kw.value):
+                self._add(
+                    node,
+                    "SC001",
+                    f"`{kw.arg}` must not be True or non-False (decision 0024)",
+                )
+
+        self._check_getattr_on_anyio(node)
+
+        call_name = self._resolve_expr(node.func)
+        if call_name == "anyio.run":
+            self._check_anyio_run_call(node)
+        elif call_name == "anyio.to_thread.run_sync":
+            self._check_to_thread_run_sync(node)
+        elif call_name in TASK_GROUP_CALLS and id(node) not in self._valid_async_with_calls:
+            self._add(
+                node,
+                "SC004",
+                f"`{call_name}` must be entered directly via `async with` (decision 0024)",
+            )
+        elif call_name in CANCEL_SCOPE_CALLS:
+            self._check_cancel_scope_call(node, call_name)
+
+        self.generic_visit(node)
 
 
 def check_file(
@@ -485,17 +582,12 @@ def check_file(
     rel_path = _rel_posix(path, root)
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
-    aliases = _collect_aliases(tree)
-    allow_anyio_run = rel_path == ALLOWED_RUN_PATH
 
-    raw_violations = [
-        *_check_imports(tree, rel_path, allow_anyio_run=allow_anyio_run),
-        *_check_attributes_and_assignments(tree, aliases, rel_path),
-        *_check_calls_and_scopes(tree, aliases, rel_path, allow_anyio_run=allow_anyio_run),
-    ]
+    visitor = _ConcurrencyVisitor(tree, rel_path)
+    visitor.visit(tree)
 
     allowed_codes = effective_allowlist.get(rel_path, frozenset())
-    filtered = [v for v in raw_violations if v.code not in allowed_codes]
+    filtered = [v for v in visitor.violations if v.code not in allowed_codes]
     filtered.sort(key=lambda v: (v.path, v.lineno, v.col, v.code))
     return filtered
 
