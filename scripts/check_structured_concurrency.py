@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import importlib.util
 import math
 import sys
 from collections.abc import Mapping
@@ -42,6 +43,40 @@ NON_FINITE_FLOAT_STRINGS = frozenset(
     {"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"}
 )
 SHIELD_POSITIONAL_INDEX = 2
+
+_FALLBACK_ANYIO_MODULES = frozenset(
+    {
+        "anyio",
+        "anyio.abc",
+        "anyio.from_thread",
+        "anyio.functools",
+        "anyio.itertools",
+        "anyio.lowlevel",
+        "anyio.pytest_plugin",
+        "anyio.streams",
+        "anyio.to_interpreter",
+        "anyio.to_process",
+        "anyio.to_thread",
+    }
+)
+
+
+def _discover_anyio_modules() -> frozenset[str]:
+    """Return dotted names of the installed `anyio` package and all of its submodules."""
+    spec = importlib.util.find_spec("anyio")
+    if spec is None or spec.origin is None:
+        return _FALLBACK_ANYIO_MODULES
+    root = Path(spec.origin).parent
+    modules = {"anyio"}
+    for py_file in root.rglob("*.py"):
+        rel = py_file.relative_to(root).with_suffix("")
+        parts = rel.parts[:-1] if rel.name == "__init__" else rel.parts
+        if parts:
+            modules.add("anyio." + ".".join(parts))
+    return frozenset(modules)
+
+
+ANYIO_MODULE_NAMES = _discover_anyio_modules()
 
 # Legacy allowlist mapping repo-relative POSIX paths to allowed rule codes.
 # Every entry must be commented with the ticket that removes it; ticket 08
@@ -108,16 +143,6 @@ def _bind_scope_args(call: ast.Call, call_name: str) -> tuple[ast.expr | None, a
         else _keyword_value(call, "shield")
     )
     return limit_expr, shield_expr
-
-
-def _iter_assign_targets(target: ast.expr) -> list[ast.expr]:
-    """Flatten nested tuple/list assignment targets."""
-    if isinstance(target, (ast.Tuple, ast.List)):
-        flattened: list[ast.expr] = []
-        for elt in target.elts:
-            flattened.extend(_iter_assign_targets(elt))
-        return flattened
-    return [target]
 
 
 def _collect_param_names(args: ast.arguments) -> list[str]:
@@ -392,29 +417,6 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
                     f"`anyio.run` is allowed only in {ALLOWED_RUN_PATH} (decision 0024)",
                 )
 
-    def _check_mutated_attr_target(self, node: ast.AST, target: ast.expr) -> None:
-        for item in _iter_assign_targets(target):
-            if isinstance(item, ast.Attribute) and item.attr in MUTATED_SCOPE_ATTRS:
-                self._add(
-                    node,
-                    "SC005",
-                    f"mutating `.{item.attr}` after construction is forbidden; "
-                    "pass shield and deadline at scope construction (decision 0024)",
-                )
-
-    def visit_Assign(self, node: ast.Assign) -> None:
-        for target in node.targets:
-            self._check_mutated_attr_target(node, target)
-        self.generic_visit(node)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        self._check_mutated_attr_target(node, node.target)
-        self.generic_visit(node)
-
-    def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        self._check_mutated_attr_target(node, node.target)
-        self.generic_visit(node)
-
     def _check_value_reference(self, node: ast.Name | ast.Attribute) -> None:
         if id(node) in self._annotation_ids or id(node) in self._all_call_func_ids:
             return
@@ -430,6 +432,13 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
                 "`anyio.run` must not be referenced as a value; call it directly "
                 f"once in {ALLOWED_RUN_PATH} (decision 0024)",
             )
+        elif resolved == "anyio.to_thread.run_sync":
+            self._add(
+                node,
+                "SC001",
+                "`anyio.to_thread.run_sync` must be called directly with an explicit "
+                "`limiter=`, not referenced as a value (decision 0024)",
+            )
         elif resolved in RESTRICTED_CALLABLE_VALUES:
             self._add(
                 node,
@@ -442,6 +451,13 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
         self._check_value_reference(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Store) and node.attr in MUTATED_SCOPE_ATTRS:
+            self._add(
+                node,
+                "SC005",
+                f"mutating `.{node.attr}` after construction is forbidden; "
+                "pass shield and deadline at scope construction (decision 0024)",
+            )
         resolved = self._resolve_expr(node)
         if resolved == "anyio.from_thread":
             self._add(node, "SC002", "using `anyio.from_thread` is forbidden (decision 0024)")
@@ -482,6 +498,14 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
             )
 
     def _check_to_thread_run_sync(self, node: ast.Call) -> None:
+        for kw in node.keywords:
+            if kw.arg in FORBIDDEN_THREAD_KWS and not _is_false_constant(kw.value):
+                self._add(
+                    node,
+                    "SC001",
+                    f"`{kw.arg}` must not be True or non-False on `anyio.to_thread.run_sync` "
+                    "(decision 0024)",
+                )
         if any(kw.arg is None for kw in node.keywords):
             self._add(
                 node,
@@ -536,7 +560,7 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
         if not is_getattr or not node.args:
             return
         target_name = self._resolve_expr(node.args[0])
-        if target_name is not None and _is_module_or_child(target_name, "anyio"):
+        if target_name in ANYIO_MODULE_NAMES:
             self._add(
                 node,
                 "SC008",
@@ -544,14 +568,6 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
             )
 
     def visit_Call(self, node: ast.Call) -> None:
-        for kw in node.keywords:
-            if kw.arg in FORBIDDEN_THREAD_KWS and not _is_false_constant(kw.value):
-                self._add(
-                    node,
-                    "SC001",
-                    f"`{kw.arg}` must not be True or non-False (decision 0024)",
-                )
-
         self._check_getattr_on_anyio(node)
 
         call_name = self._resolve_expr(node.func)

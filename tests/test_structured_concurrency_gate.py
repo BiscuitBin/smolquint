@@ -240,10 +240,39 @@ def test_ast_gate_respects_lexical_scope_for_local_imports_and_shadowing(tmp_pat
     assert [v.code for v in gate.check_file(bad_local, root=tmp_path)] == ["SC006"]
 
 
+def test_ast_gate_avoids_false_positives_for_unrelated_cancellable_and_anyio_class_getattr(
+    tmp_path: Path,
+) -> None:
+    """Unrelated `cancellable=` calls and `getattr()` on `anyio` classes are allowed."""
+    gate = _load_gate_module()
+
+    unrelated = tmp_path / "src" / "smolquint" / "unrelated.py"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text(
+        "def helper(*, cancellable: bool = False, abandon_on_cancel: bool = False) -> bool:\n"
+        "    return cancellable or abandon_on_cancel\n"
+        "\n"
+        "def caller() -> bool:\n"
+        "    return helper(cancellable=True, abandon_on_cancel=True)\n",
+        encoding="utf-8",
+    )
+    assert gate.check_file(unrelated, root=tmp_path) == []
+
+    class_getattr = tmp_path / "src" / "smolquint" / "class_getattr.py"
+    class_getattr.write_text(
+        "from anyio.abc import Process\n"
+        "\n"
+        "def inspect_process() -> object:\n"
+        '    return getattr(Process, "aclose")\n',
+        encoding="utf-8",
+    )
+    assert gate.check_file(class_getattr, root=tmp_path) == []
+
+
 @pytest.mark.parametrize(
     ("rel_path", "source", "expected_code"),
     [
-        # SC001: abandon_on_cancel, deprecated cancellable=, and **mapping on to_thread.run_sync
+        # SC001: abandon_on_cancel, cancellable=, **mapping, and value refs on to_thread.run_sync
         (
             "src/smolquint/mod.py",
             (
@@ -305,6 +334,36 @@ def test_ast_gate_respects_lexical_scope_for_local_imports_and_shadowing(tmp_pat
                 "async def f(opts: dict[str, object]) -> None:\n"
                 "    lim = anyio.CapacityLimiter(1)\n"
                 "    await anyio.to_thread.run_sync(int, '1', limiter=lim, **opts)\n"
+            ),
+            "SC001",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "def f() -> object:\n"
+                "    offload = anyio.to_thread.run_sync\n"
+                "    return offload\n"
+            ),
+            "SC001",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "from anyio import to_thread\n"
+                "def f() -> object:\n"
+                "    offload = to_thread.run_sync\n"
+                "    return offload\n"
+            ),
+            "SC001",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "from functools import partial\n"
+                "from anyio.to_thread import run_sync\n"
+                "def f() -> object:\n"
+                "    return partial(run_sync, int)\n"
             ),
             "SC001",
         ),
@@ -669,6 +728,41 @@ def test_ast_gate_respects_lexical_scope_for_local_imports_and_shadowing(tmp_pat
                 "async def f() -> None:\n"
                 "    with anyio.move_on_after(5.0) as scope:\n"
                 "        scope.deadline += 10.0\n"
+                "        await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import math\n"
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        for scope.deadline in (math.inf,):\n"
+                "            await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "from contextlib import nullcontext\n"
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        with nullcontext(True) as scope.shield:\n"
+                "            await anyio.sleep(0)\n"
+            ),
+            "SC005",
+        ),
+        (
+            "src/smolquint/mod.py",
+            (
+                "import anyio\n"
+                "async def f() -> None:\n"
+                "    with anyio.move_on_after(5.0) as scope:\n"
+                "        scope.deadline: float\n"
                 "        await anyio.sleep(0)\n"
             ),
             "SC005",
