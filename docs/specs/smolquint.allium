@@ -561,6 +561,7 @@ entity DoctorInvocation {
     verify_can_run: Boolean
     studio_can_run: Boolean
     has_cache_error: Boolean
+    interrupted: Boolean
     exit_code: ExitCode
 }
 
@@ -1464,6 +1465,7 @@ rule DoctorReportsSupportedHost {
         verify_can_run: true,
         studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
         has_cache_error: false,
+        interrupted: false,
         exit_code: ok
     )
     ensures: DoctorToolReport.created(
@@ -1475,16 +1477,27 @@ rule DoctorReportsSupportedHost {
     )
 
     @guidance
-        -- Read-only inspection: never downloads binaries or mutates the cache
-        -- or working directory, and inspects cached paths non-blockingly
-        -- (`lstat` regular-file check plus `O_NOFOLLOW | O_NONBLOCK` and
-        -- `fstat`) so FIFOs or symlinks are reported as `corrupt` without
-        -- blocking. Reports platform, virtualization availability via the
-        -- probe seam, each pinned tool's installation, pin-match status
-        -- (`missing`, `valid`, or `corrupt`), and diagnostic `reason` when
-        -- corrupt, and whether `check`, `verify`, and `studio` can run on this
-        -- host. Writes human-readable text by default or structured JSON when
-        -- `--json` is passed, writes nothing to stderr, and exits 0.
+        -- Runs async through the `cli.py` `run_command` AnyIO boundary
+        -- (settling signals before rendering human or JSON output inside the
+        -- boundary). Read-only inspection: never downloads binaries or mutates
+        -- the cache or working directory, and inspects cached paths
+        -- sequentially via limited non-abandoned `anyio.to_thread.run_sync`
+        -- workers (taking the `CapacityLimiter` from the async runner until
+        -- cache migration) using non-blocking checks (`lstat` regular-file
+        -- check plus `O_NOFOLLOW | O_NONBLOCK` and `fstat`) so FIFOs or
+        -- symlinks are reported as `corrupt` without blocking. Reports
+        -- platform, virtualization availability via the async probe seam
+        -- (passing the macOS `sysctl` timeout on `ProcessRequest.timeout_seconds`
+        -- so `AsyncProcessRunner` enforces it with a finite `anyio.move_on_after`
+        -- cancel scope around the process wait only while keeping group teardown
+        -- separately bounded — tearing down any hanging child process group and
+        -- reporting virtualization unavailable on timeout, without misclassifying
+        -- a timely answer whose descendant outlives `SIGTERM`), each pinned tool's
+        -- installation, pin-match status (`missing`, `valid`, or `corrupt`),
+        -- and diagnostic `reason` when corrupt, and whether `check`, `verify`,
+        -- and `studio` can run on this host. Writes human-readable text by
+        -- default or structured JSON when `--json` is passed, writes nothing
+        -- to stderr, and exits 0.
 }
 
 rule DoctorReportsSupportedHostCacheError {
@@ -1499,6 +1512,7 @@ rule DoctorReportsSupportedHostCacheError {
         verify_can_run: true,
         studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
         has_cache_error: true,
+        interrupted: false,
         exit_code: failed
     )
     ensures: DoctorToolReport.created(
@@ -1512,9 +1526,10 @@ rule DoctorReportsSupportedHostCacheError {
     @guidance
         -- When resolving the cache directory or inspecting a pinned tool fails
         -- on a supported host (for example `SMOLQUINT_CACHE_DIR=~nonexistent-user`
-        -- or an override pointing at a regular file), doctor still prints the
-        -- full human or JSON report with tool state `error` and its diagnostic
-        -- reason, then exits 1.
+        -- or an override pointing at a regular file), doctor still settles
+        -- signals and prints the full human or JSON report inside the command
+        -- boundary with tool state `error` and its diagnostic reason, then
+        -- exits 1.
 }
 
 rule DoctorReportsUnsupportedHost {
@@ -1528,6 +1543,7 @@ rule DoctorReportsUnsupportedHost {
         verify_can_run: false,
         studio_can_run: false,
         has_cache_error: false,
+        interrupted: false,
         exit_code: ok
     )
 
@@ -1535,9 +1551,36 @@ rule DoctorReportsUnsupportedHost {
         -- On an unsupported host platform, cache directory resolution is
         -- best-effort so a broken cache override never prevents doctor from
         -- printing its report. Reports the platform as unsupported, probes
-        -- virtualization availability, lists no pinned tools for the platform,
-        -- marks `check`, `verify`, and `studio` unavailable with clear
-        -- reasons, writes nothing to stderr, and exits 0.
+        -- virtualization availability asynchronously, lists no pinned tools
+        -- for the platform, marks `check`, `verify`, and `studio` unavailable
+        -- with clear reasons, settles signals before rendering inside the
+        -- command boundary, writes nothing to stderr, and exits 0.
+}
+
+rule DoctorInterruptedStopsProbe {
+    when: OperatorInterruptsDoctor(operator, host, output_format)
+    ensures: DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: host.host_platform != unsupported,
+        verify_can_run: host.host_platform != unsupported,
+        studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: false,
+        interrupted: true,
+        exit_code: failed
+    )
+
+    @guidance
+        -- When `SIGINT`, `SIGTERM`, or `SIGHUP` arrives while `smolquint doctor`
+        -- is running (including right before report rendering), the `cli.py`
+        -- `run_command` boundary cancels the command scope, allows shielded
+        -- time-bounded process-group teardown (`SIGTERM` -> `SIGKILL`) to
+        -- finish for any active probe child process group, awaits any
+        -- in-flight limited `to_thread` cache inspection without abandoning
+        -- it, drains pending signal deliveries, emits nothing to stdout,
+        -- writes `Error: Doctor interrupted by <SIG>.` to stderr, and exits
+        -- with `128 + signal` (`130`/`143`/`129`).
 }
 
 rule EvaluateStudioCapabilityAllowed {
@@ -1551,7 +1594,11 @@ rule EvaluateStudioCapabilityAllowed {
 
     @guidance
         -- Studio is allowed only on macOS arm64 (`darwin-arm64`) when hardware
-        -- virtualization (Apple Hypervisor.framework) is available.
+        -- virtualization (Apple Hypervisor.framework) is available. The public
+        -- capability helpers (`assess_capabilities`, `check_studio_capability`,
+        -- `require_studio_capability`) are async on `VirtualizationProbe` with
+        -- stable keyword-only signatures for reuse inside async Studio
+        -- commands, and probe timeouts are enforced with AnyIO cancel scopes.
 }
 
 rule EvaluateStudioCapabilityRefused {
@@ -1563,10 +1610,11 @@ rule EvaluateStudioCapabilityRefused {
     )
 
     @guidance
-        -- Reusable public capability check for Studio commands: refuses on
-        -- Linux, on unsupported platforms, and on macOS arm64 without hardware
-        -- virtualization, providing a clear refusal reason naming the platform
-        -- or missing virtualization.
+        -- Reusable public async capability check for Studio commands: refuses
+        -- on Linux, on unsupported platforms, and on macOS arm64 without
+        -- hardware virtualization (including when the virtualization probe
+        -- exceeds its cancel-scope timeout), providing a clear refusal reason
+        -- naming the platform or missing virtualization.
 }
 
 rule VerifyFailsOnInvalidOrEmptyConfig {
@@ -2846,8 +2894,8 @@ invariant SupportedInstallRoutes {
 
 invariant DoctorExitCodeMatchesCacheErrors {
     for d in DoctorInvocations:
-        (not d.has_cache_error and d.exit_code = ok)
-        or (d.has_cache_error and d.exit_code = failed)
+        (not d.has_cache_error and not d.interrupted and d.exit_code = ok)
+        or ((d.has_cache_error or d.interrupted) and d.exit_code = failed)
 }
 
 invariant DoctorCheckAndVerifyRequireSupportedPlatform {
@@ -2995,6 +3043,7 @@ surface CliCommands {
         OperatorRunsDoctor(operator, host, platform, cache, output_format)
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
+        OperatorInterruptsDoctor(operator, host, output_format)
         CheckStudioCapability(host)
         OperatorStartsAsyncCommand(operator, command_kind)
         CommandSpawnsChildProcess(command_run, stdio_mode)
@@ -3190,23 +3239,30 @@ surface CliCommands {
         -- mismatched, interrupted, or tool-errored check or receipt.
 
     @guarantee DoctorReadOnlyReport
-        -- `smolquint doctor` is read-only (never downloads or modifies files,
-        -- and never blocks on a FIFO at a cache path), works outside a
-        -- project, supports human-readable and `--json` machine-readable
-        -- output, always prints a report (best-effort cache resolution on
-        -- unsupported hosts; tool state `error` with reason and exit 1 on
-        -- supported hosts with cache errors), and reports platform,
+        -- `smolquint doctor` runs async through `cli.py`'s `run_command`
+        -- boundary (settling signals before rendering human or JSON output
+        -- inside the boundary, and tearing down any active probe process group
+        -- on `SIGINT`/`SIGTERM`/`SIGHUP`), is read-only (never downloads or
+        -- modifies files, never blocks on a FIFO at a cache path, and offloads
+        -- sequential `ToolCache.inspect` hashing onto limited non-abandoned
+        -- worker threads until cache migration), works outside a project,
+        -- enforces virtualization probe timeouts with AnyIO cancel scopes,
+        -- always prints a report when not interrupted (best-effort cache
+        -- resolution on unsupported hosts; tool state `error` with reason and
+        -- exit 1 on supported hosts with cache errors), and reports platform,
         -- virtualization availability, each pinned tool's (Quint, Rust
         -- evaluator, JRE, Apalache) installation and pin-match status, and
         -- whether `check`, `verify`, and `studio` can run here.
 
     @guarantee StudioCapabilityPolicy
-        -- The reusable Studio capability check allows Studio only on macOS
-        -- arm64 (`darwin-arm64`) with hardware virtualization available, and
-        -- refuses with a clear diagnostic message on Linux, unsupported
-        -- platforms, or macOS arm64 without virtualization; `check` and
-        -- `verify` still run directly on Linux and macOS arm64 without
-        -- virtualization.
+        -- The reusable async Studio capability check (`assess_capabilities`,
+        -- `check_studio_capability`, `require_studio_capability`) keeps its
+        -- keyword-only signature, enforces probe timeouts via AnyIO cancel
+        -- scopes, allows Studio only on macOS arm64 (`darwin-arm64`) with
+        -- hardware virtualization available, and refuses with a clear
+        -- diagnostic message on Linux, unsupported platforms, or macOS arm64
+        -- without virtualization; `check` and `verify` still run directly on
+        -- Linux and macOS arm64 without virtualization.
 
     @guarantee StructuredConcurrencyContract
         -- Every async CLI command enters the single `run_command` boundary in
@@ -3479,6 +3535,7 @@ surface DoctorOutput {
         invocation.verify_can_run
         invocation.studio_can_run
         invocation.has_cache_error
+        invocation.interrupted
         invocation.exit_code
 }
 

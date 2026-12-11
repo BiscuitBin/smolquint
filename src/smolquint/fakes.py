@@ -468,8 +468,9 @@ class FakeVirtualizationProbe:
         )
         self.calls: list[str] = []
 
-    def probe(self, *, system: str) -> VirtualizationStatus:
+    async def probe(self, *, system: str) -> VirtualizationStatus:
         """Record the probed OS name and return the scripted VirtualizationStatus."""
+        await _fake_checkpoint()
         self.calls.append(system)
         return VirtualizationStatus(available=self._available, detail=self._detail)
 
