@@ -441,15 +441,22 @@ def quint_command(ctx: typer.Context) -> None:
     """Run the pinned Quint binary with isolated QUINT_HOME and arguments passed through."""
     cwd = Path.cwd()
     args = list(ctx.args)
+    command_ctx_box: list[CommandContext] = []
 
-    async def _run(command_ctx: CommandContext) -> None:
+    async def _run(command_ctx: CommandContext) -> int:
+        command_ctx_box.append(command_ctx)
         runtime = _build_runtime()
         exit_code = await run_quint(cwd, args, runtime, command_context=command_ctx)
         await command_ctx.settle_signals()
-        if exit_code != 0:
-            raise typer.Exit(code=exit_code)
+        if command_ctx.post_exit_signal is not None:
+            return SIGNAL_EXIT_OFFSET + int(command_ctx.post_exit_signal)
+        return exit_code
 
-    run_command(_run, command_label="Quint")
+    exit_code = run_command(_run, command_label="Quint")
+    if command_ctx_box and command_ctx_box[0].post_exit_signal is not None:
+        exit_code = SIGNAL_EXIT_OFFSET + int(command_ctx_box[0].post_exit_signal)
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
 
 
 def _echo_spec_result(item: TypecheckSpecResult) -> None:

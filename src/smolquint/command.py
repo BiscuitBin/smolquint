@@ -48,11 +48,22 @@ class CommandContext:
         self._active_check_id: str | None = None
         self._signal_forwarder: Callable[[signal.Signals], None] | None = None
         self._signal_drainer = signal_drainer
+        self._post_exit_signal: signal.Signals | None = None
 
     @property
     def active_check_id(self) -> str | None:
         """Return the identifier of the check currently executing, if any."""
         return self._active_check_id
+
+    @property
+    def post_exit_signal(self) -> signal.Signals | None:
+        """Return the first signal absorbed by a post-exit passthrough forwarder, if any."""
+        return self._post_exit_signal
+
+    def record_post_exit_signal(self, sig: signal.Signals) -> None:
+        """Record the first signal absorbed after a passthrough child exits."""
+        if self._post_exit_signal is None:
+            self._post_exit_signal = sig
 
     @contextlib.contextmanager
     def check_context(self, check_id: str) -> Iterator[None]:

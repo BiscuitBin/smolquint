@@ -466,18 +466,26 @@ class _PassthroughSignalForwarder:
         buffering signals until `start()` yields the handle.
     - `FORWARDING`: replays buffered signals to `proc.send_signal()` and forwards live signals.
     - `TEARDOWN`: entered when a live process group requires teardown after `proc.wait()` returns;
-        records the first signal received during active teardown (`teardown_signal`) for
-        `128 + signal` exit-code parity while forwarding to the group.
-    - `FINISHED`: no-op once the child group is gone; remains installed on `CommandContext` until
-        `run_command_async` closes its signal receiver so late signals never add wrapper stderr or
-        drop the child's exit code.
+        records the first signal received during active teardown for `128 + signal` exit-code
+        parity while forwarding to the group.
+    - `FINISHED`: post-exit state once the child group is gone; remains installed on
+        `CommandContext` until `run_command_async` closes its signal receiver, absorbing signals
+        without cancelling or emitting wrapper stderr and recording the first absorbed signal so
+        the command exits `128 + signal`.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, command_context: CommandContext | None = None) -> None:
+        self._command_context = command_context
         self._state = _ForwarderState.BUFFERING
         self._buffered: list[signal.Signals] = []
         self._proc: AsyncManagedProcess | None = None
-        self.teardown_signal: signal.Signals | None = None
+        self.interrupt_signal: signal.Signals | None = None
+
+    def _record_interrupt(self, sig: signal.Signals) -> None:
+        if self.interrupt_signal is None:
+            self.interrupt_signal = sig
+        if self._command_context is not None:
+            self._command_context.record_post_exit_signal(sig)
 
     def __call__(self, sig: signal.Signals) -> None:
         if self._state is _ForwarderState.BUFFERING:
@@ -488,10 +496,11 @@ class _PassthroughSignalForwarder:
                 self._proc.send_signal(sig)
             return
         if self._state is _ForwarderState.TEARDOWN:
-            if self.teardown_signal is None:
-                self.teardown_signal = sig
+            self._record_interrupt(sig)
             if self._proc is not None:
                 self._proc.send_signal(sig)
+            return
+        self._record_interrupt(sig)
 
     def attach_process(self, proc: AsyncManagedProcess) -> None:
         """Bind `proc`, switch to live forwarding, and replay any buffered signals in order."""
@@ -507,7 +516,7 @@ class _PassthroughSignalForwarder:
         self._state = _ForwarderState.TEARDOWN
 
     def mark_finished(self) -> None:
-        """Switch to no-op mode once the child process group is gone."""
+        """Switch to post-exit recording mode once the child process group is gone."""
         self._state = _ForwarderState.FINISHED
         self._proc = None
         self._buffered.clear()
@@ -532,11 +541,11 @@ def _resolve_passthrough_exit_code(
     returncode: int,
     timed_out: bool,
     timeout_seconds: float | None,
-    teardown_signal: signal.Signals | None,
+    interrupt_signal: signal.Signals | None,
 ) -> int:
-    """Map passthrough child exit, wait timeout, or teardown signal to the CLI exit code."""
-    if teardown_signal is not None:
-        return SIGNAL_EXIT_OFFSET + int(teardown_signal)
+    """Map passthrough child exit, wait timeout, or teardown/post-exit signal to the exit code."""
+    if interrupt_signal is not None:
+        return SIGNAL_EXIT_OFFSET + int(interrupt_signal)
     if timed_out:
         assert timeout_seconds is not None  # noqa: S101  `timed_out` is only set with a timeout.
         msg = f"quint timed out after {timeout_seconds:g}s"
@@ -556,7 +565,7 @@ async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match 
     timeout_seconds: float | None = None,
 ) -> int:
     """Run the pinned Quint binary with inherited stdio and isolated environment."""
-    forwarder = _PassthroughSignalForwarder()
+    forwarder = _PassthroughSignalForwarder(command_context)
     previous_forwarder: Callable[[signal.Signals], None] | None = None
     returncode = -1
     timed_out = False
@@ -590,6 +599,8 @@ async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match 
                 if needs_teardown:
                     forwarder.enter_teardown()
                 else:
+                    if command_context is not None:
+                        await command_context.settle_signals()
                     forwarder.mark_finished()
 
             if needs_teardown and command_context is not None:
@@ -602,9 +613,12 @@ async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match 
             if launched:
                 forwarder.mark_finished()
 
+    if command_context is not None:
+        await command_context.settle_signals()
+
     return _resolve_passthrough_exit_code(
         returncode=returncode,
         timed_out=timed_out,
         timeout_seconds=timeout_seconds,
-        teardown_signal=forwarder.teardown_signal,
+        interrupt_signal=forwarder.interrupt_signal,
     )

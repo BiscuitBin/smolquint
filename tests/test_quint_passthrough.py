@@ -1343,24 +1343,29 @@ async def test_review04_1b_signal_between_spawn_and_start_yield_is_forwarded_not
 
 
 @pytest.mark.anyio
-async def test_review04_2_late_signal_after_child_exit_keeps_exit_code_and_empty_stderr(
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+async def test_review04_5_post_exit_signal_during_scratch_cleanup_exits_128_plus_sig_empty_stderr(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    sig: signal.Signals,
 ) -> None:
-    """Signals during temp-dir cleanup, `cli.py:444`, and final drain are no-ops after exit."""
-    project = tmp_path / "post-exit-project"
+    """Post-exit SIGINT/SIGTERM/SIGHUP during scratch cleanup exits 128+sig with empty stderr."""
+    project = tmp_path / f"post-exit-project-{sig.name}"
     project.mkdir()
-    quint_home = tmp_path / "post-exit-qh"
+    quint_home = tmp_path / f"post-exit-qh-{sig.name}"
     quint_home.mkdir()
-    quint_bin = tmp_path / "quint-exit-37"
+    quint_bin = tmp_path / f"quint-exit-37-{sig.name}"
     quint_bin.write_text(f"#!{sys.executable}\nimport sys\nsys.exit({LEADER_NONZERO_EXIT})\n")
     quint_bin.chmod(0o755)
 
-    # 1. Signal arriving during `TemporaryDirectory` cleanup (after `runner.start()` exited).
+    # 1. Signal arriving during `TemporaryDirectory` cleanup (after child exited 37) must be
+    # absorbed without cancelling/stderr and return 128+sig; a second signal later must not
+    # overwrite the first recorded signal.
     real_cleanup = tempfile.TemporaryDirectory.__exit__
     injected = [False]
+    second_sig = signal.SIGTERM if sig is not signal.SIGTERM else signal.SIGINT
 
-    def _cleanup_with_late_signal(
+    def _cleanup_with_post_exit_signal(
         self: tempfile.TemporaryDirectory[str],
         exc: type[BaseException] | None,
         value: BaseException | None,
@@ -1368,29 +1373,40 @@ async def test_review04_2_late_signal_after_child_exit_keeps_exit_code_and_empty
     ) -> None:
         if not injected[0]:
             injected[0] = True
-            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), sig)
         real_cleanup(self, exc, value, tb)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(tempfile.TemporaryDirectory, "__exit__", _cleanup_with_late_signal)
+    async def _passthrough_then_second_signal(ctx: CommandContext) -> int:
+        rc_inner = await run_quint_passthrough(
+            toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+            cwd=project,
+            args=("check",),
+            runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+            command_context=ctx,
+        )
+        os.kill(os.getpid(), second_sig)
+        await ctx.settle_signals()
+        return rc_inner
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "__exit__", _cleanup_with_post_exit_signal)
     try:
         rc = await cli_module.run_command_async(
-            lambda ctx: run_quint_passthrough(
-                toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
-                cwd=project,
-                args=("check",),
-                runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
-                command_context=ctx,
-            ),
+            _passthrough_then_second_signal,
             command_label="Quint",
         )
     finally:
         monkeypatch.setattr(tempfile.TemporaryDirectory, "__exit__", real_cleanup)
 
     assert injected[0] is True
-    assert rc == LEADER_NONZERO_EXIT
+    assert rc == SIGNAL_EXIT_OFFSET + int(sig)
 
-    # 2. Signal arriving between `run_quint_passthrough` returning and `cli.py:444` / final drain.
-    async def _cli_like_body(ctx: CommandContext) -> int:
+    # 2. Signal arriving between `run_quint_passthrough` returning and the command boundary
+    # closing (e.g. before `cli.py`'s settle / final drain) is recorded on `CommandContext`
+    # without cancelling or adding stderr, and maps to 128+sig.
+    ctx_box: list[CommandContext] = []
+
+    async def _post_return_signal_body(ctx: CommandContext) -> int:
+        ctx_box.append(ctx)
         exit_code = await run_quint_passthrough(
             toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
             cwd=project,
@@ -1398,12 +1414,47 @@ async def test_review04_2_late_signal_after_child_exit_keeps_exit_code_and_empty
             runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
             command_context=ctx,
         )
-        os.kill(os.getpid(), signal.SIGINT)
+        os.kill(os.getpid(), sig)
         await ctx.settle_signals()
+        if ctx.post_exit_signal is not None:
+            return SIGNAL_EXIT_OFFSET + int(ctx.post_exit_signal)
         return exit_code
 
-    rc_after = await cli_module.run_command_async(_cli_like_body, command_label="Quint")
-    assert rc_after == LEADER_NONZERO_EXIT
+    rc_after = await cli_module.run_command_async(_post_return_signal_body, command_label="Quint")
+    assert rc_after == SIGNAL_EXIT_OFFSET + int(sig)
+    assert ctx_box[0].post_exit_signal is sig
+
+    # 3. End-to-end `cli_module.app(['quint', 'check'])` exits 128+sig with empty stderr when
+    # `sig` arrives during scratch-dir cleanup.
+    fake_quint = f"#!{sys.executable}\nimport sys\nsys.exit({LEADER_NONZERO_EXIT})\n".encode()
+    eval_tar = _build_deterministic_evaluator_tar()
+    driver_lines = [
+        "import tempfile",
+        *_build_driver_setup(
+            project=project,
+            cache_dir=tmp_path / f"post-exit-cli-cache-{sig.name}",
+            fake_quint=fake_quint,
+            eval_tar=eval_tar,
+        ),
+        "_real_exit = tempfile.TemporaryDirectory.__exit__",
+        "_sent = [False]",
+        "def _hook(self, exc, val, tb):",
+        "    if not _sent[0]:",
+        "        _sent[0] = True",
+        f"        os.kill(os.getpid(), {int(sig)})",
+        "    return _real_exit(self, exc, val, tb)",
+        "tempfile.TemporaryDirectory.__exit__ = _hook",
+        "cli_module.app(['quint', 'check'], prog_name='smolquint')",
+    ]
+    completed = await anyio.run_process(
+        [sys.executable, "-c", "\n".join(driver_lines)],
+        cwd=project,
+        env=_subprocess_env(),
+        check=False,
+    )
+    assert completed.returncode == SIGNAL_EXIT_OFFSET + int(sig), completed.stderr
+    assert completed.stdout == b""
+    assert completed.stderr == b""
 
 
 @pytest.mark.anyio

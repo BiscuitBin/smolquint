@@ -1354,13 +1354,16 @@ rule RunQuintPassthroughSucceeds {
         -- `--help`, `--version`, and `--`) and replaying any post-decision
         -- signals (including those arriving between spawn and `start()`
         -- yielding the handle) to `proc.send_signal` rather than turning them
-        -- into a teardown. Once the child group is gone, keeps the forwarder
-        -- installed as a no-op until `run_command_async` closes the signal
-        -- receiver so late signals never add wrapper stderr or drop the child's
-        -- exit code. Runs inside a controlled environment (`PATH`, `HOME`,
-        -- `TMPDIR`, `QUINT_HOME`, plus allow-listed terminal/locale variables),
-        -- spending the shielded teardown budget at most once, and returns exit
-        -- code 0 (even if a lingering descendant outlives the teardown budget).
+        -- into a teardown. Once the child group is gone, keeps a post-exit
+        -- forwarder installed until `run_command_async` closes the signal
+        -- receiver, recording the first absorbed post-exit signal (exiting
+        -- `128 + signal` with empty stderr if one arrives after Quint exits,
+        -- while signals forwarded while the child was alive still yield the
+        -- child's own outcome). Runs inside a controlled environment (`PATH`,
+        -- `HOME`, `TMPDIR`, `QUINT_HOME`, plus allow-listed terminal/locale
+        -- variables), spending the shielded teardown budget at most once, and
+        -- returns exit code 0 (even if a lingering descendant outlives the
+        -- teardown budget).
 }
 
 rule RunQuintPassthroughNonZero {
@@ -1382,14 +1385,14 @@ rule RunQuintPassthroughNonZero {
     @guidance
         -- Returns Quint's exact non-zero exit code, or `128 + signal` when
         -- terminated by a POSIX signal (including after forwarding
-        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group) or when
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group), when
         -- `SIGINT`/`SIGTERM`/`SIGHUP` arrives during active descendant
         -- teardown after the leader exits (matching base `process.py` exit
-        -- status parity while still completing shielded teardown), without
-        -- modifying stdout or stderr. Keeps the forwarder installed as a no-op
-        -- once the child group is gone until `run_command_async` closes the
-        -- signal receiver so late signals preserve both the exit code and empty
-        -- stderr.
+        -- status parity while still completing shielded teardown), or when the
+        -- post-exit forwarder absorbs a signal arriving after Quint exits
+        -- before the command boundary closes (with empty stderr; signals
+        -- forwarded while the child was alive still yield the child's own
+        -- outcome).
 }
 
 rule QuintFailsOnCacheInsideProject {
@@ -2674,9 +2677,11 @@ rule StartPassthroughAsyncCommand {
         -- signals before commit cancel without spawning; signals from commit
         -- onward are buffered until the handle exists and replayed to
         -- `proc.send_signal` (recording `128 + signal` if a signal arrives
-        -- during active descendant teardown), and the forwarder stays installed
-        -- as a no-op once the group is gone until `run_command_async` closes
-        -- the signal receiver and restores prior host dispositions.
+        -- during active descendant teardown), and keeping a post-exit
+        -- forwarder installed once the group is gone until `run_command_async`
+        -- closes the signal receiver (recording the first absorbed post-exit
+        -- signal so the command exits `128 + signal` with empty stderr) before
+        -- restoring prior host dispositions.
 }
 
 rule SpawnCapturedScopedChildProcess {
@@ -3143,10 +3148,12 @@ surface CliCommands {
         -- boundary on `AsyncProcessRunner.start` in inherited-stdio mode,
         -- passing its arguments, stdin/stdout/stderr (byte for byte), and exit
         -- code (`0`, non-zero, or `128 + signal`, including signals received
-        -- during active descendant teardown) through unchanged, using one
+        -- during active descendant teardown or absorbed post-exit before the
+        -- command boundary closes) through unchanged, using one
         -- spawn decision point (cancelling without spawning before commit;
         -- buffering and forwarding `SIGINT`/`SIGTERM`/`SIGHUP` after commit and
-        -- keeping a no-op forwarder until the receiver closes), spending the
+        -- keeping a post-exit forwarder that records the first absorbed signal
+        -- until the receiver closes), spending the
         -- shielded teardown budget at most once, raising timeout errors only
         -- when the wait scope itself expires, and restoring prior host signal
         -- dispositions.
