@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Command boundary and check)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `smolquint quint` runs through the command boundary on the async runner with inherited stdio, and stdin, stdout and stderr pass through byte for byte
 - [x] SIGINT, SIGTERM and SIGHUP are forwarded to the child group, and the exit code is 128+signal
