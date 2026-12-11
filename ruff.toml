@@ -49,9 +49,6 @@ ban-relative-imports = "all"
 "src/smolquint/process.py" = [
   "TID251", # Legacy sync SubprocessRunner and signal machinery; removed by ticket 08.
 ]
-"tests/test_quint.py" = [
-  "TID251", # Legacy subprocess signal-passthrough test harness; removed by ticket 04.
-]
 "tests/test_cache.py" = [
   "TID251", # Legacy threading lock-contention tests; removed by ticket 07.
 ]

@@ -232,6 +232,10 @@ class FakeAsyncManagedProcess:
             return
         self.signals.append(int(sig))
 
+    def process_group_alive(self) -> bool:
+        """Return True iff this fake process has not exited or been terminated."""
+        return not self.terminated and self._exit_result is None
+
     async def owns_tcp_port(
         self,
         port: int,

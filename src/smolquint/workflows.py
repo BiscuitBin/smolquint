@@ -202,15 +202,22 @@ async def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
     return CheckReport(specs=spec_results, tests=test_results)
 
 
-def run_quint(cwd: Path, args: Sequence[str], runtime: Runtime) -> int:
+async def run_quint(
+    cwd: Path,
+    args: Sequence[str],
+    runtime: Runtime,
+    *,
+    command_context: CommandContext | None = None,
+) -> int:
     """Prepare the pinned Quint toolchain and pass `args` through with inherited stdio."""
     project_root = find_project_root(cwd)
-    toolchain = _prepare_quint_toolchain(project_root, runtime)
-    return run_quint_passthrough(
+    toolchain = await _prepare_quint_toolchain_async(project_root, runtime)
+    return await run_quint_passthrough(
         toolchain=toolchain,
         cwd=cwd,
         args=args,
-        runner=runtime.process_runner,
+        runner=runtime.async_process_runner,
+        command_context=command_context,
     )
 
 

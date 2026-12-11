@@ -209,13 +209,16 @@ async def run_command_async(
                             continue
                         received_signal = sig
                         cancelled_check_id = ctx.active_check_id
-                        await scope_ready.wait()
+                        if not command_scope_box:
+                            await scope_ready.wait()
                         command_scope_box[0].cancel()
 
                 await tg.start(_watch_signals)
                 try:
                     with anyio.CancelScope() as command_scope:
                         command_scope_box.append(command_scope)
+                        if received_signal is not None:
+                            command_scope.cancel()
                         scope_ready.set()
                         body_result.append(await body(ctx))
                 except BaseException as exc:
@@ -450,13 +453,22 @@ def init_command() -> None:
 @app.command("quint", cls=_PassthroughCommand)
 def quint_command(ctx: typer.Context) -> None:
     """Run the pinned Quint binary with isolated QUINT_HOME and arguments passed through."""
-    try:
-        runtime = _build_runtime()
-        exit_code = run_quint(Path.cwd(), ctx.args, runtime)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    cwd = Path.cwd()
+    args = list(ctx.args)
+    command_ctx_box: list[CommandContext] = []
 
+    async def _run(command_ctx: CommandContext) -> int:
+        command_ctx_box.append(command_ctx)
+        runtime = _build_runtime()
+        exit_code = await run_quint(cwd, args, runtime, command_context=command_ctx)
+        await command_ctx.settle_signals()
+        if command_ctx.post_exit_signal is not None:
+            return SIGNAL_EXIT_OFFSET + int(command_ctx.post_exit_signal)
+        return exit_code
+
+    exit_code = run_command(_run, command_label="Quint")
+    if command_ctx_box and command_ctx_box[0].post_exit_signal is not None:
+        exit_code = SIGNAL_EXIT_OFFSET + int(command_ctx_box[0].post_exit_signal)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
 

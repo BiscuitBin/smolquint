@@ -48,11 +48,22 @@ class CommandContext:
         self._active_check_id: str | None = None
         self._signal_forwarder: Callable[[signal.Signals], None] | None = None
         self._signal_drainer = signal_drainer
+        self._post_exit_signal: signal.Signals | None = None
 
     @property
     def active_check_id(self) -> str | None:
         """Return the identifier of the check currently executing, if any."""
         return self._active_check_id
+
+    @property
+    def post_exit_signal(self) -> signal.Signals | None:
+        """Return the first signal absorbed by a post-exit passthrough forwarder, if any."""
+        return self._post_exit_signal
+
+    def record_post_exit_signal(self, sig: signal.Signals) -> None:
+        """Record the first signal absorbed after a passthrough child exits."""
+        if self._post_exit_signal is None:
+            self._post_exit_signal = sig
 
     @contextlib.contextmanager
     def check_context(self, check_id: str) -> Iterator[None]:
@@ -64,18 +75,26 @@ class CommandContext:
         finally:
             self._active_check_id = previous
 
+    def set_signal_forwarder(
+        self,
+        forwarder: Callable[[signal.Signals], None] | None,
+    ) -> Callable[[signal.Signals], None] | None:
+        """Install `forwarder` on this command context and return the previous one."""
+        previous = self._signal_forwarder
+        self._signal_forwarder = forwarder
+        return previous
+
     @contextlib.contextmanager
     def forward_signals_to(
         self,
         forwarder: Callable[[signal.Signals], None],
     ) -> Iterator[None]:
         """Forward handled OS signals to `forwarder` instead of cancelling the command scope."""
-        previous = self._signal_forwarder
-        self._signal_forwarder = forwarder
+        previous = self.set_signal_forwarder(forwarder)
         try:
             yield
         finally:
-            self._signal_forwarder = previous
+            self.set_signal_forwarder(previous)
 
     def forward_signal(self, sig: signal.Signals) -> bool:
         """Dispatch `sig` to the active forwarder if installed; return True if forwarded."""
