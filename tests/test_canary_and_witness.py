@@ -10,35 +10,29 @@ import signal
 import socket
 import sys
 import tarfile
-import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 
+import anyio
 import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
+import smolquint.verify as verify_module
+from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner
+from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
 from smolquint.fakes import (
+    FakeAsyncManagedProcess,
+    FakeAsyncProcessRunner,
     FakeDownloader,
-    FakeManagedProcess,
     FakePortAllocator,
     FakeProcessRunner,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import (
-    CancellationError,
-    ManagedProcess,
-    ProcessRequest,
-    ProcessResult,
-    SubprocessRunner,
-    cancellation_check_context,
-    cancellation_scope,
-    defer_cancellation,
-)
+from smolquint.process import ProcessRequest, ProcessResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -107,33 +101,33 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-class _VerifyFakeRunner(FakeProcessRunner):
-    """Fake runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
+class _VerifyFakeRunner(FakeAsyncProcessRunner):
+    """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
     def __init__(
         self,
         quint_handler: Callable[[ProcessRequest], ProcessResult],
         *,
-        server_handler: Callable[[ProcessRequest], ManagedProcess] | None = None,
+        server_handler: Callable[[ProcessRequest], AsyncManagedProcess] | None = None,
     ) -> None:
         self._quint_handler = quint_handler
         self._server_handler = server_handler
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
-        self.server_handles: list[FakeManagedProcess] = []
+        self.server_handles: list[FakeAsyncManagedProcess] = []
         super().__init__(start_handler=self._dispatch_start)
 
-    def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
+    def _dispatch_start(self, request: ProcessRequest) -> AsyncManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             self.server_calls.append(request)
             if self._server_handler is not None:
                 return self._server_handler(request)
             port = int(_extract_flag(request.argv, "--port="))
-            handle = FakeManagedProcess(owned_ports={port})
+            handle = FakeAsyncManagedProcess(owned_ports={port})
             self.server_handles.append(handle)
             return handle
         self.quint_calls.append(request)
-        return FakeManagedProcess(exit_result=self._quint_handler(request))
+        return FakeAsyncManagedProcess(exit_result=self._quint_handler(request))
 
 
 def _make_runtime(
@@ -239,7 +233,8 @@ def _make_runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "user-cache",
         downloader=downloader,
-        process_runner=process_runner,
+        process_runner=FakeProcessRunner(),
+        async_process_runner=process_runner,
         pins=pins,
         port_allocator=ports,
     )
@@ -477,7 +472,8 @@ def test_classify_witness_outcome_matrix(
         assert detail_fragment in detail
 
 
-def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_with_trace(
+@pytest.mark.anyio
+async def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_with_trace(
     tmp_path: Path,
 ) -> None:
     """`verify_canary` passes exactly one `--invariant=<canary>` flag and checks trace."""
@@ -499,7 +495,7 @@ def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_w
     runner = _VerifyFakeRunner(handle)
     ports = FakePortAllocator(start=46_000)
 
-    res = verify_canary(
+    res = await verify_canary(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -535,7 +531,8 @@ def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_w
     assert as_dict["has_trace"] is True
 
 
-def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> None:
     """Missing trace is TOOL_ERROR and deadlock is VIOLATED — neither passes a canary."""
     inst = _sample_instance()
     toolchain = _make_toolchain(tmp_path)
@@ -552,7 +549,7 @@ def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> Non
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
 
-    no_trace_res = verify_canary(
+    no_trace_res = await verify_canary(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -575,7 +572,7 @@ def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> Non
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
 
-    deadlock_res = verify_canary(
+    deadlock_res = await verify_canary(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -589,7 +586,10 @@ def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> Non
     assert "deadlock" in deadlock_res.detail
 
 
-def test_verify_witness_runs_single_observation_flag_and_checks_reached(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_verify_witness_runs_single_observation_flag_and_checks_reached(
+    tmp_path: Path,
+) -> None:
     """`verify_witness` passes `--no-invariant` + single `--observation=<witness>`."""
     inst = _sample_instance(witnesses=("reached_three", "other_w"))
     toolchain = _make_toolchain(tmp_path)
@@ -607,7 +607,7 @@ def test_verify_witness_runs_single_observation_flag_and_checks_reached(tmp_path
         return ProcessResult(returncode=0, stdout="", stderr="")
 
     runner = _VerifyFakeRunner(handle)
-    res = verify_witness(
+    res = await verify_witness(
         toolchain=toolchain,
         project_root=tmp_path,
         target=WitnessTarget(instance=inst, witness="reached_three"),
@@ -642,7 +642,8 @@ def test_verify_witness_runs_single_observation_flag_and_checks_reached(tmp_path
     assert as_dict["witness_reached"] is True
 
 
-def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
+@pytest.mark.anyio
+async def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
     tmp_path: Path,
 ) -> None:
     """`verify_instance_checks` emits instance, canary, and each witness result in order."""
@@ -674,7 +675,7 @@ def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
 
     runner = _VerifyFakeRunner(handle)
     ports = FakePortAllocator(start=46_400)
-    results = verify_instance_checks(
+    results = await verify_instance_checks(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -1091,32 +1092,31 @@ def test_cli_verify_witness_exits_3_when_deadline_crosses_during_final_ownership
     monkeypatch.chdir(project)
 
     now = [1000.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(verify_module, "_current_time", lambda: now[0])
 
     server_index = [0]
 
-    class _SlowFinalProbeServer(FakeManagedProcess):
+    class _SlowFinalProbeServer(FakeAsyncManagedProcess):
         """Returns True on final ownership probe after advancing clock past the deadline."""
 
         def __init__(self, port: int) -> None:
             super().__init__(owned_ports={port})
             self._probes = 0
 
-        def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
+        async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
             del port, timeout_seconds
             self._probes += 1
             if self._probes > 1:
                 now[0] += 6.0
             return True
 
-    def start_server(request: ProcessRequest) -> FakeManagedProcess:
+    def start_server(request: ProcessRequest) -> FakeAsyncManagedProcess:
         server_index[0] += 1
         port = int(_extract_flag(request.argv, "--port="))
         expected_witness_server_idx = 3
         if server_index[0] == expected_witness_server_idx:
             return _SlowFinalProbeServer(port)
-        return FakeManagedProcess(owned_ports={port})
+        return FakeAsyncManagedProcess(owned_ports={port})
 
     def handle(request: ProcessRequest) -> ProcessResult:
         if _has_flag_prefix(request.argv, "--observation="):
@@ -1324,11 +1324,13 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
             probe.bind(("127.0.0.1", 0))
             free_ports.append(probe.getsockname()[1])
 
+    monkeypatch.setattr(verify_module, "_SERVER_POLL_INTERVAL_SECONDS", 0.005)
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "sig-cache",
         downloader=downloader,
-        process_runner=SubprocessRunner(terminate_grace_seconds=0.15),
+        process_runner=FakeProcessRunner(),
+        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.04),
         pins=pins,
         port_allocator=FakePortAllocator(free_ports),
     )
@@ -1346,28 +1348,21 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
             os.kill(pid, 0)
 
 
-def test_cancellation_check_context_preserves_check_id_across_defer_and_worker_thread() -> None:
-    """Deferred cancellation keeps the active check id and non-main threads treat it as no-op."""
-    with cancellation_scope():
-        with (
-            pytest.raises(CancellationError) as exc_info,
-            cancellation_check_context("canary:counter:canary_moves"),
-            defer_cancellation(),
-        ):
-            os.kill(os.getpid(), signal.SIGHUP)
-        assert exc_info.value.signal_name == "SIGHUP"
-        assert exc_info.value.check_id == "canary:counter:canary_moves"
-        assert "SIGHUP" in str(exc_info.value)
-        assert "canary:counter:canary_moves" in str(exc_info.value)
+@pytest.mark.anyio
+async def test_command_context_preserves_check_id_across_shielded_teardown_on_sighup() -> None:
+    """CommandContext preserves active check_id across shielded teardown on real SIGHUP."""
 
-    worker_ran = False
+    async def _body(ctx: CommandContext) -> None:
+        with ctx.check_context("canary:counter:canary_moves"):
+            with anyio.move_on_after(2.0, shield=True):
+                os.kill(os.getpid(), signal.SIGHUP)
+                await anyio.sleep(0.02)
+            await ctx.settle_signals()
 
-    def _worker() -> None:
-        nonlocal worker_ran
-        with cancellation_check_context("witness:counter:reached_three"):
-            worker_ran = True
+    with pytest.raises(CommandCancelledError) as exc_info:
+        await cli_module.run_command_async(_body, command_label="Verification")
 
-    thread = threading.Thread(target=_worker)
-    thread.start()
-    thread.join(timeout=5)
-    assert worker_ran
+    assert exc_info.value.signal_name == "SIGHUP"
+    assert exc_info.value.check_id == "canary:counter:canary_moves"
+    assert "SIGHUP" in str(exc_info.value)
+    assert "canary:counter:canary_moves" in str(exc_info.value)

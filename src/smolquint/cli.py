@@ -1,10 +1,10 @@
 # Copyright 2026 Steven Cutting
 """Command-line interface for smolquint."""
 
-import contextlib
 import functools
 import signal
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import Annotated, NoReturn, TypeVar
@@ -26,7 +26,6 @@ from smolquint.doctor import (
 )
 from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, PinSet
-from smolquint.process import CancellationError, cancellation_scope
 from smolquint.quint import SIGNAL_EXIT_OFFSET, SpecTestResult, TypecheckSpecResult
 from smolquint.split import (
     VerifyJoinReport,
@@ -332,9 +331,14 @@ def _format_verify_details(result: VerifyCheckResult) -> str:
     return "\n".join(parts)
 
 
-def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
-    """Print per-check verify results to stdout (held) or stderr (violated/tool error)."""
+async def _emit_verify_checks(
+    checks: Sequence[VerifyCheckResult],
+    *,
+    ctx: CommandContext,
+) -> None:
+    """Print per-check verify results one item at a time, settling signals between lines."""
     for item in checks:
+        await ctx.settle_signals()
         label = f"{item.check_id} ({item.spec.as_posix()} :: {item.main})"
         if item.outcome is VerifyOutcome.HELD:
             typer.echo(f"HELD {label}")
@@ -344,20 +348,24 @@ def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
             details = _format_verify_details(item)
             if details:
                 for line in details.splitlines():
+                    await ctx.settle_signals()
                     typer.echo(f"  {line}", err=True)
 
 
-def _emit_verify_report(
+async def _emit_verify_report(
     report: VerifyReport,
     *,
+    ctx: CommandContext,
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
 ) -> None:
-    """Print per-check verify results and summary, raising `typer.Exit` on non-zero exit."""
-    _emit_verify_checks(report.checks)
+    """Print per-check verify results and summary, settling signals between outputs."""
+    await _emit_verify_checks(report.checks, ctx=ctx)
     if receipt_path is not None:
+        await ctx.settle_signals()
         typer.echo(f"Wrote receipt {receipt_path}")
 
+    await ctx.settle_signals()
     if part is None:
         summary = (
             f"Verified {len(report.checks)} check(s): "
@@ -379,12 +387,18 @@ def _emit_verify_report(
     raise typer.Exit(code=exit_code)
 
 
-def _emit_verify_join_report(report: VerifyJoinReport) -> None:
-    """Print joined verify check results, join errors, and summary, exiting with status code."""
-    _emit_verify_checks(report.checks)
+async def _emit_verify_join_report(
+    report: VerifyJoinReport,
+    *,
+    ctx: CommandContext,
+) -> None:
+    """Print joined verify check results, join errors, and summary, settling between outputs."""
+    await _emit_verify_checks(report.checks, ctx=ctx)
     for issue in report.issues:
+        await ctx.settle_signals()
         typer.echo(f"JOIN_ERROR {issue}", err=True)
 
+    await ctx.settle_signals()
     summary = (
         f"Joined {len(report.receipts)} receipt(s), "
         f"{len(report.checks)}/{report.expected_check_count} check(s): "
@@ -529,11 +543,51 @@ def check_command() -> None:
     run_command(_run, command_label="Check")
 
 
+@dataclass
+class _VerifyReceiptState:
+    """Tracks whether this `smolquint verify` run wrote a receipt to unlink on cancellation."""
+
+    written_path: Path | None = None
+
+
 def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
-    """Remove any smolquint receipt written by an interrupted verify run before exiting 3."""
+    """Directly unlink a receipt written by this interrupted verify run without re-reading it."""
     if receipt_path is not None:
-        with contextlib.suppress(SmolquintError, OSError):
-            prepare_receipt_output_path(receipt_path)
+        receipt_path.unlink(missing_ok=True)
+
+
+async def _verify_command_body(
+    cmd_ctx: CommandContext,
+    *,
+    cwd: Path,
+    parsed_part: VerifyPart | None,
+    receipt: Path | None,
+    receipt_state: _VerifyReceiptState,
+) -> None:
+    """Execute `smolquint verify`, track any written receipt, and render with signal checks."""
+    if receipt is not None:
+        prepare_receipt_output_path(receipt)
+    runtime = _build_runtime()
+    report = await run_verify(
+        cwd,
+        runtime,
+        part=parsed_part,
+        receipt_path=receipt,
+        command_ctx=cmd_ctx,
+    )
+    receipt_state.written_path = receipt
+    await _emit_verify_report(report, ctx=cmd_ctx, part=parsed_part, receipt_path=receipt)
+
+
+async def _verify_join_command_body(
+    cmd_ctx: CommandContext,
+    *,
+    cwd: Path,
+    receipts: Sequence[Path],
+) -> None:
+    """Execute `smolquint verify join` and render the report with per-line signal settling."""
+    report = await run_verify_join(cwd, receipts, pins=_build_pin_set())
+    await _emit_verify_join_report(report, ctx=cmd_ctx)
 
 
 @verify_app.callback(invoke_without_command=True)
@@ -572,27 +626,22 @@ def verify_command(
             msg = "`--part` requires `--receipt PATH` to write the verification receipt."
             raise typer.BadParameter(msg, param_hint="'--receipt'")
 
-    prepared_receipt: Path | None = None
-    try:
-        with cancellation_scope():
-            cwd = Path.cwd()
-            if receipt is not None:
-                prepare_receipt_output_path(receipt)
-                prepared_receipt = receipt
-            runtime = _build_runtime()
-            report = run_verify(cwd, runtime, part=parsed_part, receipt_path=receipt)
-            _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except CancellationError as exc:
-        _cleanup_cancelled_receipt(prepared_receipt)
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except KeyboardInterrupt as exc:
-        _cleanup_cancelled_receipt(prepared_receipt)
-        typer.echo("Error: Verification interrupted.", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    cwd = Path.cwd()
+    receipt_state = _VerifyReceiptState()
+
+    run_command(
+        functools.partial(
+            _verify_command_body,
+            cwd=cwd,
+            parsed_part=parsed_part,
+            receipt=receipt,
+            receipt_state=receipt_state,
+        ),
+        command_label="Verification",
+        error_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        on_cancel=lambda: _cleanup_cancelled_receipt(receipt_state.written_path),
+    )
 
 
 @verify_app.command("join")
@@ -605,19 +654,15 @@ def verify_join_command(
     ],
 ) -> None:
     """Validate and join split-verify receipts offline against the current config and pin set."""
-    try:
-        with cancellation_scope():
-            report = run_verify_join(Path.cwd(), receipts, pins=_build_pin_set())
-            _emit_verify_join_report(report)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except CancellationError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except KeyboardInterrupt as exc:
-        typer.echo("Error: Verification join interrupted.", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    cwd = Path.cwd()
+
+    run_command(
+        functools.partial(_verify_join_command_body, cwd=cwd, receipts=receipts),
+        command_label="Verification",
+        error_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        keyboard_interrupt_label="Verification join",
+    )
 
 
 def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> None:

@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
+import contextlib
 import functools
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -27,7 +28,6 @@ from smolquint.process import (
     PortAllocator,
     ProcessRunner,
     SubprocessRunner,
-    cancellation_scope,
 )
 from smolquint.quint import (
     QuintToolchain,
@@ -297,144 +297,200 @@ def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToo
     )
 
 
-def _run_planned_verify_check(
+async def _prepare_verify_toolchain_async(
+    project_root: Path,
+    runtime: Runtime,
+) -> VerifyToolchain:
+    """Prepare verify tools in a limited worker thread until ticket 07 makes cache async."""
+    limiter = runtime.async_process_runner.thread_limiter()
+    toolchain = await anyio.to_thread.run_sync(
+        functools.partial(_prepare_verify_toolchain, project_root, runtime),
+        limiter=limiter,
+    )
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+    return toolchain
+
+
+async def _run_planned_verify_check(
     check: PlannedVerifyCheck,
     *,
     toolchain: VerifyToolchain,
     config: ProjectConfig,
     runtime: Runtime,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
     """Execute one planned instance, canary, witness, or mutant check."""
     if check.kind is VerifyCheckKind.INSTANCE:
-        return verify_instance(
+        return await verify_instance(
             toolchain=toolchain,
             project_root=config.root,
             instance=check.instance,
-            runner=runtime.process_runner,
+            runner=runtime.async_process_runner,
             port_allocator=runtime.port_allocator,
+            command_ctx=command_ctx,
         )
     if check.kind is VerifyCheckKind.CANARY:
-        return verify_canary(
+        return await verify_canary(
             toolchain=toolchain,
             project_root=config.root,
             instance=check.instance,
-            runner=runtime.process_runner,
+            runner=runtime.async_process_runner,
             port_allocator=runtime.port_allocator,
+            command_ctx=command_ctx,
         )
     if check.kind is VerifyCheckKind.WITNESS:
         assert check.target is not None  # noqa: S101  Witness checks always carry a target name.
-        return verify_witness(
+        return await verify_witness(
             toolchain=toolchain,
             project_root=config.root,
             target=WitnessTarget(instance=check.instance, witness=check.target),
-            runner=runtime.process_runner,
+            runner=runtime.async_process_runner,
             port_allocator=runtime.port_allocator,
+            command_ctx=command_ctx,
         )
     assert check.mutant is not None  # noqa: S101  Mutant checks always carry a mutant config.
-    return verify_mutant(
+    return await verify_mutant(
         toolchain=toolchain,
         project_root=config.root,
         instance=check.instance,
         mutant=check.mutant,
-        runner=runtime.process_runner,
+        runner=runtime.async_process_runner,
         port_allocator=runtime.port_allocator,
         patch_applier=runtime.patch_applier,
         configured_specs=config.specs,
+        command_ctx=command_ctx,
     )
 
 
-def run_verify(
+async def _emit_verify_receipt_if_requested(
+    *,
+    receipt_target: tuple[Path, ReceiptIdentity] | None,
+    platform: Platform,
+    effective_part: VerifyPart,
+    report: VerifyReport,
+    command_ctx: CommandContext | None,
+) -> None:
+    """Settle signals before writing the receipt and remove it if cancelled during write."""
+    if receipt_target is None:
+        return
+    target_path, identity = receipt_target
+    receipt = build_verify_receipt(
+        identity=identity,
+        platform=platform,
+        part=effective_part,
+        report=report,
+    )
+    if command_ctx is not None:
+        await command_ctx.settle_signals()
+    write_verify_receipt(target_path, receipt)
+    if command_ctx is not None:
+        try:
+            await command_ctx.settle_signals()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                target_path.unlink(missing_ok=True)
+            raise
+
+
+async def run_verify(
     project_dir: Path,
     runtime: Runtime,
     *,
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyReport:
     """Validate verify config, cache tools, run all (or one part's) checks, and emit a receipt."""
     if part is not None and receipt_path is None:
         msg = "`--part` requires a receipt output path (`--receipt PATH`)."
         raise ReceiptError(msg)
 
-    with cancellation_scope():
-        if receipt_path is not None:
-            prepare_receipt_output_path(receipt_path)
+    if receipt_path is not None:
+        prepare_receipt_output_path(receipt_path)
 
-        config = _preflight_verify_config(project_dir)
-        receipt_target: tuple[Path, ReceiptIdentity] | None = None
-        if receipt_path is not None:
-            receipt_target = (
-                receipt_path,
-                ReceiptIdentity.capture(config, pins=runtime.pins),
-            )
+    config = _preflight_verify_config(project_dir)
+    receipt_target: tuple[Path, ReceiptIdentity] | None = None
+    if receipt_path is not None:
+        receipt_target = (
+            receipt_path,
+            ReceiptIdentity.capture(config, pins=runtime.pins),
+        )
 
-        if part is not None:
-            planned = plan_verify_checks(config)
-            selected = select_verify_part(planned, part)
-            if not selected:
-                ensure_cache_outside_project(runtime.cache_dir, config.root)
-                report = VerifyReport(checks=())
-            else:
-                toolchain = _prepare_verify_toolchain(config.root, runtime)
-                results = tuple(
-                    _run_planned_verify_check(
+    if command_ctx is not None:
+        await command_ctx.settle_signals()
+
+    if part is not None:
+        planned = plan_verify_checks(config)
+        selected = select_verify_part(planned, part)
+        if not selected:
+            ensure_cache_outside_project(runtime.cache_dir, config.root)
+            report = VerifyReport(checks=())
+        else:
+            toolchain = await _prepare_verify_toolchain_async(config.root, runtime)
+            results = tuple(
+                [
+                    await _run_planned_verify_check(
                         check,
                         toolchain=toolchain,
                         config=config,
                         runtime=runtime,
+                        command_ctx=command_ctx,
                     )
                     for check in selected
-                )
-                report = VerifyReport(checks=results)
-            effective_part = part
-        else:
-            toolchain = _prepare_verify_toolchain(config.root, runtime)
-            instances_by_name = {inst.name: inst for inst in config.verify.instances}
-            instance_results = tuple(
-                result
-                for inst in config.verify.instances
-                for result in verify_instance_checks(
+                ]
+            )
+            report = VerifyReport(checks=results)
+        effective_part = part
+    else:
+        toolchain = await _prepare_verify_toolchain_async(config.root, runtime)
+        instances_by_name = {inst.name: inst for inst in config.verify.instances}
+        instance_results: list[VerifyCheckResult] = []
+        for inst in config.verify.instances:
+            instance_results.extend(
+                await verify_instance_checks(
                     toolchain=toolchain,
                     project_root=config.root,
                     instance=inst,
-                    runner=runtime.process_runner,
+                    runner=runtime.async_process_runner,
                     port_allocator=runtime.port_allocator,
+                    command_ctx=command_ctx,
                 )
             )
-            mutant_results = tuple(
-                verify_mutant(
+        mutant_results = tuple(
+            [
+                await verify_mutant(
                     toolchain=toolchain,
                     project_root=config.root,
                     instance=instances_by_name[mutant.instance],
                     mutant=mutant,
-                    runner=runtime.process_runner,
+                    runner=runtime.async_process_runner,
                     port_allocator=runtime.port_allocator,
                     patch_applier=runtime.patch_applier,
                     configured_specs=config.specs,
+                    command_ctx=command_ctx,
                 )
                 for mutant in config.verify.mutants
-            )
-            report = VerifyReport(checks=(*instance_results, *mutant_results))
-            effective_part = VerifyPart(index=1, total=1)
+            ]
+        )
+        report = VerifyReport(checks=(*instance_results, *mutant_results))
+        effective_part = VerifyPart(index=1, total=1)
 
-        if receipt_target is not None:
-            target_path, identity = receipt_target
-            receipt = build_verify_receipt(
-                identity=identity,
-                platform=runtime.platform,
-                part=effective_part,
-                report=report,
-            )
-            write_verify_receipt(target_path, receipt)
-
-        return report
+    await _emit_verify_receipt_if_requested(
+        receipt_target=receipt_target,
+        platform=runtime.platform,
+        effective_part=effective_part,
+        report=report,
+        command_ctx=command_ctx,
+    )
+    return report
 
 
-def run_verify_join(
+async def run_verify_join(
     project_dir: Path,
     receipt_paths: Sequence[Path],
     *,
     pins: PinSet = SHIPPED_PINS,
 ) -> VerifyJoinReport:
     """Validate and join verification receipts against the current config and pin set offline."""
-    with cancellation_scope():
-        return join_verify_receipts(project_dir, receipt_paths, pins=pins)
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+    return join_verify_receipts(project_dir, receipt_paths, pins=pins)

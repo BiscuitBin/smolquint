@@ -1029,12 +1029,39 @@ def test_sigterm_deferred_during_defer_cancellation_block_raises_on_exit() -> No
         _trigger()
     assert reached_after_signal is True
 
+    # Legacy cancellation_check_context and is_cancellation_pending remain covered until ticket 08.
+    from smolquint.process import (  # noqa: PLC0415  Legacy helpers removed in ticket 08.
+        cancellation_check_context,
+        is_cancellation_pending,
+    )
+
+    seen_pending = False
+
+    def _trigger_with_check_id() -> None:
+        nonlocal seen_pending
+        with (
+            cancellation_check_context("canary:counter:canary_moves"),
+            defer_cancellation(),
+        ):
+            assert is_cancellation_pending() is False
+            os.kill(os.getpid(), signal.SIGHUP)
+            seen_pending = is_cancellation_pending()
+
+    with cancellation_scope(), pytest.raises(CancellationError) as check_exc:
+        _trigger_with_check_id()
+    assert seen_pending is True
+    assert check_exc.value.check_id == "canary:counter:canary_moves"
+
     worker_ok = False
 
     def _worker() -> None:
         nonlocal worker_ok
-        with defer_cancellation():
-            worker_ok = True
+        with (
+            cancellation_scope(),
+            cancellation_check_context("witness:counter:reached_three"),
+            defer_cancellation(),
+        ):
+            worker_ok = not is_cancellation_pending()
 
     thread = threading.Thread(target=_worker)
     thread.start()

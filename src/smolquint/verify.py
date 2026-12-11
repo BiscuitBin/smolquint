@@ -2,25 +2,22 @@
 """Apalache verification runner, `--out` parser, and result model (decisions 0011, 0019-0021)."""
 
 import contextlib
+import functools
 import json
 import tempfile
-import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import NoReturn
 
+import anyio
+
+from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunnerProtocol
+from smolquint.command import CommandContext
 from smolquint.config import VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
-from smolquint.process import (
-    ManagedProcess,
-    PortAllocator,
-    ProcessRequest,
-    ProcessResult,
-    ProcessRunner,
-    cancellation_check_context,
-    defer_cancellation,
-)
+from smolquint.process import PortAllocator, ProcessRequest, ProcessResult
 from smolquint.quint import build_quint_env, describe_signal, normalize_path
 
 VERIFY_EXIT_OK = 0
@@ -481,27 +478,101 @@ def _is_bind_conflict(result: ProcessResult) -> bool:
     return any(marker in combined for marker in _BIND_CONFLICT_MARKERS)
 
 
-def _wait_for_server_ready(
+def _current_time() -> float:
+    """Return the active AnyIO backend's monotonic clock in seconds."""
+    return anyio.current_time()
+
+
+def _reraise_unwrapped_group(exc_group: BaseExceptionGroup[BaseException]) -> NoReturn:
+    """Re-raise the sole leaf exception from single-exception groups, or the group itself."""
+    current: BaseException = exc_group
+    while isinstance(current, BaseExceptionGroup) and len(current.exceptions) == 1:
+        current = current.exceptions[0]
+    if current is exc_group:
+        raise exc_group
+    raise current from current.__cause__
+
+
+@dataclass
+class _ReadinessState:
+    """Mutable outcome flags shared by the server-readiness supervision tasks."""
+
+    ready: bool = False
+    server_exited: bool = False
+
+
+async def _poll_server_port(
     *,
-    server: ManagedProcess,
+    server: AsyncManagedProcess,
+    port: int,
+    deadline: float,
+    state: _ReadinessState,
+    cancel_scope: anyio.CancelScope,
+) -> None:
+    """Poll TCP port ownership until ready, server exit, probe error, or deadline expiry."""
+    while True:
+        remaining = deadline - _current_time()
+        if remaining <= 0:
+            cancel_scope.cancel()
+            return
+        owned = await server.owns_tcp_port(port, timeout_seconds=remaining)
+        if owned:
+            state.ready = True
+            cancel_scope.cancel()
+            return
+        if server.returncode is not None:
+            state.server_exited = True
+            cancel_scope.cancel()
+            return
+        sleep_for = min(_SERVER_POLL_INTERVAL_SECONDS, deadline - _current_time())
+        if sleep_for <= 0:
+            cancel_scope.cancel()
+            return
+        await anyio.sleep(sleep_for)
+
+
+async def _wait_for_server_ready(
+    *,
+    server: AsyncManagedProcess,
     port: int,
     deadline: float,
 ) -> tuple[bool, ProcessResult | None]:
     """Wait until `server` owns TCP `port`, exits early, or `deadline` expires."""
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if server.poll() is not None:
-                return False, server.terminate()
-            return False, None
-        if server.owns_tcp_port(port, timeout_seconds=remaining):
-            return True, None
-        if server.poll() is not None:
-            return False, server.terminate()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False, None
-        time.sleep(min(_SERVER_POLL_INTERVAL_SECONDS, remaining))
+    initial_remaining = deadline - _current_time()
+    if initial_remaining <= 0:
+        if server.returncode is not None:
+            return False, await server.terminate()
+        return False, None
+
+    state = _ReadinessState()
+    with anyio.move_on_after(initial_remaining):
+        try:
+            async with anyio.create_task_group() as tg:
+
+                async def _watch_server_exit() -> None:
+                    await server.wait()
+                    state.server_exited = True
+                    tg.cancel_scope.cancel()
+
+                tg.start_soon(_watch_server_exit)
+                tg.start_soon(
+                    functools.partial(
+                        _poll_server_port,
+                        server=server,
+                        port=port,
+                        deadline=deadline,
+                        state=state,
+                        cancel_scope=tg.cancel_scope,
+                    )
+                )
+        except BaseExceptionGroup as exc_group:
+            _reraise_unwrapped_group(exc_group)
+
+    if state.ready and server.returncode is None:
+        return True, None
+    if state.server_exited or server.returncode is not None:
+        return False, await server.terminate()
+    return False, None
 
 
 @dataclass(frozen=True)
@@ -512,7 +583,7 @@ class _InstanceContext:
     check: VerifyCheckSpec
     spec_abs: str
     deadline: float
-    runner: ProcessRunner
+    runner: AsyncProcessRunnerProtocol
 
 
 @dataclass(frozen=True)
@@ -528,18 +599,18 @@ class _AttemptOutcome:
     server_lost_port: bool = False
 
 
-def _server_lost_outcome(server: ManagedProcess) -> _AttemptOutcome:
+async def _server_lost_outcome(server: AsyncManagedProcess) -> _AttemptOutcome:
     """Record whether the owned Apalache server exited or lost its listener port."""
-    exited = server.poll() is not None
-    server_result = server.terminate()
+    exited = server.returncode is not None
+    server_result = await server.terminate()
     if exited:
         return _AttemptOutcome(proc=server_result, server_died=True)
     return _AttemptOutcome(proc=server_result, server_lost_port=True)
 
 
-def _timed_out_quint_outcome(quint_proc: ManagedProcess) -> _AttemptOutcome:
+async def _timed_out_quint_outcome(quint_proc: AsyncManagedProcess) -> _AttemptOutcome:
     """Terminate Quint on deadline expiry and return a timed-out outcome."""
-    quint_result = quint_proc.terminate()
+    quint_result = await quint_proc.terminate()
     return _AttemptOutcome(
         proc=ProcessResult(
             returncode=quint_result.returncode,
@@ -562,69 +633,147 @@ def _timed_out_result(quint_result: ProcessResult) -> _AttemptOutcome:
     )
 
 
-def _finalize_completed_quint(
+async def _finalize_completed_quint(
     *,
-    quint_proc: ManagedProcess,
-    server: ManagedProcess,
+    quint_proc: AsyncManagedProcess,
+    server: AsyncManagedProcess,
     port: int,
     deadline: float,
 ) -> _AttemptOutcome:
     """Collect Quint output only if the owned Apalache server still lives and owns `port`."""
-    quint_result = quint_proc.terminate()
-    if server.poll() is not None:
-        return _AttemptOutcome(proc=server.terminate(), server_died=True)
+    quint_result = await quint_proc.terminate()
+    if server.returncode is not None:
+        return _AttemptOutcome(proc=await server.terminate(), server_died=True)
     if quint_result.timed_out or quint_result.returncode < 0:
         return _AttemptOutcome(proc=quint_result)
-    remaining = deadline - time.monotonic()
+    remaining = deadline - _current_time()
     if remaining <= 0:
         return _timed_out_result(quint_result)
-    if not server.owns_tcp_port(port, timeout_seconds=remaining):
-        return _server_lost_outcome(server)
-    if deadline - time.monotonic() <= 0:
+    if not await server.owns_tcp_port(port, timeout_seconds=remaining):
+        return await _server_lost_outcome(server)
+    if deadline - _current_time() <= 0:
         return _timed_out_result(quint_result)
     return _AttemptOutcome(proc=quint_result)
 
 
-def _supervise_quint_with_server(
+@dataclass
+class _SupervisionState:
+    """Mutable outcome flags and handshakes shared by Quint/server supervision tasks."""
+
+    quint_exited: bool = False
+    server_exited: bool = False
+    server_lost_port: bool = False
+    deadline_expired: bool = False
+    stop_probing: anyio.Event = field(default_factory=anyio.Event)
+    probing_done: anyio.Event = field(default_factory=anyio.Event)
+
+
+async def _recheck_server_port(
     *,
-    quint_proc: ManagedProcess,
-    server: ManagedProcess,
+    server: AsyncManagedProcess,
+    port: int,
+    deadline: float,
+    state: _SupervisionState,
+    cancel_scope: anyio.CancelScope,
+) -> None:
+    """Periodically re-verify `server` owns `port` without cancelling in-flight probes."""
+    try:
+        while not state.stop_probing.is_set():
+            sleep_for = min(
+                _OWNERSHIP_RECHECK_INTERVAL_SECONDS,
+                max(0.0, deadline - _current_time()),
+            )
+            with anyio.move_on_after(sleep_for):
+                await state.stop_probing.wait()
+            if state.stop_probing.is_set():
+                return
+            remaining = deadline - _current_time()
+            if remaining <= 0:
+                state.deadline_expired = True
+                cancel_scope.cancel()
+                return
+            owned = await server.owns_tcp_port(port, timeout_seconds=remaining)
+            if not owned:
+                state.server_lost_port = True
+                cancel_scope.cancel()
+                return
+            if deadline - _current_time() <= 0:
+                state.deadline_expired = True
+                cancel_scope.cancel()
+                return
+    finally:
+        state.probing_done.set()
+
+
+async def _supervise_quint_with_server(
+    *,
+    quint_proc: AsyncManagedProcess,
+    server: AsyncManagedProcess,
     port: int,
     deadline: float,
 ) -> _AttemptOutcome:
     """Supervise `quint_proc` alongside `server`; stop Quint if `server` dies or loses `port`."""
-    last_ownership_check = time.monotonic()
-    while True:
-        if server.poll() is not None:
-            quint_proc.terminate()
-            return _AttemptOutcome(proc=server.terminate(), server_died=True)
+    if server.returncode is not None:
+        await quint_proc.terminate()
+        return _AttemptOutcome(proc=await server.terminate(), server_died=True)
 
-        if quint_proc.poll() is not None:
-            return _finalize_completed_quint(
-                quint_proc=quint_proc,
-                server=server,
-                port=port,
-                deadline=deadline,
+    initial_remaining = deadline - _current_time()
+    if initial_remaining <= 0:
+        return await _timed_out_quint_outcome(quint_proc)
+
+    state = _SupervisionState()
+    try:
+        async with anyio.create_task_group() as tg:
+
+            async def _wait_quint() -> None:
+                with anyio.move_on_after(initial_remaining) as wait_scope:
+                    await quint_proc.wait()
+                if wait_scope.cancelled_caught:
+                    state.deadline_expired = True
+                else:
+                    state.quint_exited = True
+                state.stop_probing.set()
+                await state.probing_done.wait()
+                tg.cancel_scope.cancel()
+
+            async def _watch_server() -> None:
+                await server.wait()
+                state.server_exited = True
+                tg.cancel_scope.cancel()
+
+            tg.start_soon(_wait_quint)
+            tg.start_soon(_watch_server)
+            tg.start_soon(
+                functools.partial(
+                    _recheck_server_port,
+                    server=server,
+                    port=port,
+                    deadline=deadline,
+                    state=state,
+                    cancel_scope=tg.cancel_scope,
+                )
             )
+    except BaseExceptionGroup as exc_group:
+        _reraise_unwrapped_group(exc_group)
 
-        now = time.monotonic()
-        remaining = deadline - now
-        if remaining <= 0:
-            return _timed_out_quint_outcome(quint_proc)
+    if state.server_exited or server.returncode is not None:
+        await quint_proc.terminate()
+        return _AttemptOutcome(proc=await server.terminate(), server_died=True)
+    if state.server_lost_port:
+        await quint_proc.terminate()
+        return await _server_lost_outcome(server)
+    if state.deadline_expired:
+        return await _timed_out_quint_outcome(quint_proc)
+    assert state.quint_exited  # noqa: S101  Task group exits only when a sibling wins or times out.
+    return await _finalize_completed_quint(
+        quint_proc=quint_proc,
+        server=server,
+        port=port,
+        deadline=deadline,
+    )
 
-        if now - last_ownership_check >= _OWNERSHIP_RECHECK_INTERVAL_SECONDS:
-            if not server.owns_tcp_port(port, timeout_seconds=remaining):
-                quint_proc.terminate()
-                return _server_lost_outcome(server)
-            last_ownership_check = time.monotonic()
-            remaining = deadline - last_ownership_check
-            if remaining <= 0:
-                return _timed_out_quint_outcome(quint_proc)
 
-        time.sleep(min(_SERVER_POLL_INTERVAL_SECONDS, remaining))
-
-
-def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
+async def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
     """Start our pinned Apalache server, supervise it while `quint verify` runs, and tear down."""
     with _verify_workspace(ctx.toolchain) as workspace:
         server_request = ProcessRequest(
@@ -632,11 +781,8 @@ def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
             cwd=workspace.cwd_dir,
             env=workspace.env,
         )
-        server: ManagedProcess | None = None
-        try:
-            with defer_cancellation():
-                server = ctx.runner.start(server_request)
-            ready, early_exit = _wait_for_server_ready(
+        async with ctx.runner.start(server_request) as server:
+            ready, early_exit = await _wait_for_server_ready(
                 server=server,
                 port=port,
                 deadline=ctx.deadline,
@@ -648,7 +794,7 @@ def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
                     return _AttemptOutcome(proc=early_exit, bind_conflict=True)
                 return _AttemptOutcome(proc=early_exit, server_failed=True)
 
-            remaining = ctx.deadline - time.monotonic()
+            remaining = ctx.deadline - _current_time()
             if remaining <= 0:
                 return _AttemptOutcome(server_timed_out=True)
 
@@ -664,33 +810,24 @@ def _run_verify_attempt(ctx: _InstanceContext, *, port: int) -> _AttemptOutcome:
                 env=workspace.env,
                 timeout_seconds=remaining,
             )
-            quint_proc: ManagedProcess | None = None
-            try:
-                with defer_cancellation():
-                    quint_proc = ctx.runner.start(quint_request)
-                supervised = _supervise_quint_with_server(
+            async with ctx.runner.start(quint_request) as quint_proc:
+                supervised = await _supervise_quint_with_server(
                     quint_proc=quint_proc,
                     server=server,
                     port=port,
                     deadline=ctx.deadline,
                 )
-            finally:
-                if quint_proc is not None:
-                    quint_proc.terminate()
 
-            if (
-                supervised.server_died
-                or supervised.server_lost_port
-                or supervised.proc is None
-                or supervised.proc.timed_out
-                or supervised.proc.returncode < 0
-            ):
-                return supervised
-            parsed = parse_quint_verify_output(supervised.proc.returncode, workspace.out_path)
-            return _AttemptOutcome(proc=supervised.proc, parsed=parsed)
-        finally:
-            if server is not None:
-                server.terminate()
+        if (
+            supervised.server_died
+            or supervised.server_lost_port
+            or supervised.proc is None
+            or supervised.proc.timed_out
+            or supervised.proc.returncode < 0
+        ):
+            return supervised
+        parsed = parse_quint_verify_output(supervised.proc.returncode, workspace.out_path)
+        return _AttemptOutcome(proc=supervised.proc, parsed=parsed)
 
 
 @dataclass(frozen=True)
@@ -827,36 +964,45 @@ def _server_failure_detail(
     return None
 
 
-def run_verify_check(
+async def run_verify_check(  # noqa: PLR0913  Explicit injected seams plus optional CommandContext.
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
     check: VerifyCheckSpec,
-    runner: ProcessRunner,
+    runner: AsyncProcessRunnerProtocol,
     port_allocator: PortAllocator,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
     """Run Apalache verification for one check spec with owned server, retries, and deadline."""
-    with cancellation_check_context(check.check_id):
-        return _run_verify_check_attempts(
+    ctx_cm = (
+        command_ctx.check_context(check.check_id)
+        if command_ctx is not None
+        else contextlib.nullcontext()
+    )
+    with ctx_cm:
+        result = await _run_verify_check_attempts(
             toolchain=toolchain,
             project_root=project_root,
             check=check,
             runner=runner,
             port_allocator=port_allocator,
         )
+        if command_ctx is not None:
+            await command_ctx.settle_signals()
+        return result
 
 
-def _run_verify_check_attempts(
+async def _run_verify_check_attempts(
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
     check: VerifyCheckSpec,
-    runner: ProcessRunner,
+    runner: AsyncProcessRunnerProtocol,
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
     """Execute bounded port-retry attempts for one check spec within its deadline."""
     timeout_seconds = check.instance.timeout_seconds
-    deadline = time.monotonic() + timeout_seconds
+    deadline = _current_time() + timeout_seconds
     ctx = _InstanceContext(
         toolchain=toolchain,
         check=check,
@@ -879,7 +1025,7 @@ def _run_verify_check_attempts(
             )
 
         try:
-            attempt_outcome = _run_verify_attempt(ctx, port=port)
+            attempt_outcome = await _run_verify_attempt(ctx, port=port)
         except _WorkspaceSetupError as exc:
             return _make_check_result(
                 check=check,
@@ -898,7 +1044,7 @@ def _run_verify_check_attempts(
             )
 
         if attempt_outcome.bind_conflict:
-            if deadline - time.monotonic() <= 0:
+            if deadline - _current_time() <= 0:
                 return _make_check_result(
                     check=check,
                     outcome=VerifyOutcome.TOOL_ERROR,
@@ -929,21 +1075,23 @@ def _run_verify_check_attempts(
     raise AssertionError(msg)  # pragma: no cover
 
 
-def verify_instance(
+async def verify_instance(  # noqa: PLR0913  Explicit injected seams plus optional CommandContext.
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
     instance: VerifyInstanceConfig,
-    runner: ProcessRunner,
+    runner: AsyncProcessRunnerProtocol,
     port_allocator: PortAllocator,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
     """Run Apalache verification for one configured instance with owned server and deadline."""
-    return run_verify_check(
+    return await run_verify_check(
         toolchain=toolchain,
         project_root=project_root,
         check=instance_check_spec(instance),
         runner=runner,
         port_allocator=port_allocator,
+        command_ctx=command_ctx,
     )
 
 
@@ -968,17 +1116,18 @@ def instance_check_spec(
     )
 
 
-def verify_canary(
+async def verify_canary(  # noqa: PLR0913  Explicit injected seams plus optional CommandContext.
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
     instance: VerifyInstanceConfig,
-    runner: ProcessRunner,
+    runner: AsyncProcessRunnerProtocol,
     port_allocator: PortAllocator,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
     """Run the single-property canary check for one configured instance."""
     canary = instance.canary
-    return run_verify_check(
+    return await run_verify_check(
         toolchain=toolchain,
         project_root=project_root,
         check=VerifyCheckSpec(
@@ -992,6 +1141,7 @@ def verify_canary(
         ),
         runner=runner,
         port_allocator=port_allocator,
+        command_ctx=command_ctx,
     )
 
 
@@ -1003,17 +1153,18 @@ class WitnessTarget:
     witness: str
 
 
-def verify_witness(
+async def verify_witness(  # noqa: PLR0913  Explicit injected seams plus optional CommandContext.
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
     target: WitnessTarget,
-    runner: ProcessRunner,
+    runner: AsyncProcessRunnerProtocol,
     port_allocator: PortAllocator,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
     """Run a single-property witness observation check for one configured instance."""
     witness = target.witness
-    return run_verify_check(
+    return await run_verify_check(
         toolchain=toolchain,
         project_root=project_root,
         check=VerifyCheckSpec(
@@ -1027,42 +1178,49 @@ def verify_witness(
         ),
         runner=runner,
         port_allocator=port_allocator,
+        command_ctx=command_ctx,
     )
 
 
-def verify_instance_checks(
+async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional CommandContext.
     *,
     toolchain: VerifyToolchain,
     project_root: Path,
     instance: VerifyInstanceConfig,
-    runner: ProcessRunner,
+    runner: AsyncProcessRunnerProtocol,
     port_allocator: PortAllocator,
+    command_ctx: CommandContext | None = None,
 ) -> tuple[VerifyCheckResult, ...]:
     """Run the instance, canary, and every configured witness check for one instance."""
     results = [
-        verify_instance(
+        await verify_instance(
             toolchain=toolchain,
             project_root=project_root,
             instance=instance,
             runner=runner,
             port_allocator=port_allocator,
+            command_ctx=command_ctx,
         ),
-        verify_canary(
+        await verify_canary(
             toolchain=toolchain,
             project_root=project_root,
             instance=instance,
             runner=runner,
             port_allocator=port_allocator,
+            command_ctx=command_ctx,
         ),
     ]
     results.extend(
-        verify_witness(
-            toolchain=toolchain,
-            project_root=project_root,
-            target=WitnessTarget(instance=instance, witness=witness),
-            runner=runner,
-            port_allocator=port_allocator,
-        )
-        for witness in instance.witnesses
+        [
+            await verify_witness(
+                toolchain=toolchain,
+                project_root=project_root,
+                target=WitnessTarget(instance=instance, witness=witness),
+                runner=runner,
+                port_allocator=port_allocator,
+                command_ctx=command_ctx,
+            )
+            for witness in instance.witnesses
+        ]
     )
     return tuple(results)

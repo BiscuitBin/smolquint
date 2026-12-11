@@ -8,13 +8,13 @@
 
 **Status:** ready-for-agent
 
-- [ ] `verify`, `verify --part` and `verify join` run async end to end through the command boundary
-- [ ] Each attempt's Apalache server is an `async with` owned group; the supervision loops are a task group under the check's deadline scope; port retry still works
-- [ ] Canary, witness and mutant checks run through the same async engine; mutant restore stays synchronous and is covered by a test that cancels mid-check
-- [ ] On cancellation the receipt is removed by the boundary, and exit 3 with the 'interrupted by SIGx during check_id' message is unchanged
-- [ ] A real signal delivered while the last check of a `--part` run is finishing (after the tool exits, before the receipt is written) leaves no receipt and exits 3; the command calls the boundary's `settle_signals()` (ticket 03) before the receipt write and renders inside the boundary
-- [ ] The real-signal verify, canary, mutant and split tests pass on both backends
-- [ ] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
-- [ ] The Allium spec was updated before the code and `just spec-gate` passes
+- [x] `verify`, `verify --part` and `verify join` run async end to end through the command boundary
+- [x] Each attempt's Apalache server is an `async with` owned group; the supervision loops are a task group under the check's deadline scope; port retry still works
+- [x] Canary, witness and mutant checks run through the same async engine; mutant restore stays synchronous and is covered by a test that cancels mid-check
+- [x] On cancellation the receipt is removed by the boundary, and exit 3 with the 'interrupted by SIGx during check_id' message is unchanged
+- [x] A real signal delivered while the last check of a `--part` run is finishing (after the tool exits, before the receipt is written) leaves no receipt and exits 3; the command calls the boundary's `settle_signals()` (ticket 03) before the receipt write and renders inside the boundary
+- [x] The real-signal verify, canary, mutant and split tests pass on both backends
+- [x] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
+- [x] The Allium spec was updated before the code and `just spec-gate` passes
 - [ ] `just check` passes on both backends (asyncio and trio) with the 95% coverage floor, and CI's six gate legs are green
-- [ ] The PR body maps every removed or rewritten test to the test that replaces it
+- [x] The PR body maps every removed or rewritten test to the test that replaces it

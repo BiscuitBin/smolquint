@@ -67,43 +67,51 @@
 --     implementation and links both `rust-evaluator-<version>` and
 --     `apalache-dist-<version>` into the managed `QUINT_HOME` via the generic
 --     `link_into_quint_home` helper, starts the pinned Apalache server directly
---     (`apalache-mc server --port=<port>`) in its own process group per check,
---     waits until that process owns the TCP listener, retries fresh ports on
+--     (`apalache-mc server --port=<port>`) as an `async with` scope-owned
+--     process group per attempt, waits until that process owns the TCP listener
+--     in a task group under the check's deadline scope, retries fresh ports on
 --     bind conflicts under one shared monotonic per-check deadline (keeping
---     teardown separately bounded), runs `quint verify` against that server in
---     an isolated temporary directory for the instance invariants, its canary
---     (single `--invariant=<canary>`, passing only on a verified violation with
---     a non-empty trace — never on a deadlock, missing trace, or tool error),
---     and each configured witness (`--no-invariant --observation=<witness>`,
---     passing only when `status == "observed"` and its own name is in `reached`),
---     converts port-allocation or temp-workspace setup errors into per-check
---     tool errors while continuing remaining checks, tears down Quint and
---     Apalache process groups with deferred whole-command `SIGINT`/`SIGTERM`
---     cancellation so registration and `SIGKILL` escalation cannot be
---     interrupted, requires a non-empty trace for counterexamples, runs each
---     configured mutant by parsing its single-property header, copying
---     project specs to a temporary directory outside the project, applying the
---     patch behind a seam, running `quint verify` with only that named property as
---     `--invariant` (no canary or witness checks), removing the temporary
---     copy even on failure or `SIGTERM`, and passing the mutant only on a
---     verified violation with a non-empty trace, reports which instance,
---     canary, witness, or mutant failed and why, and distinguishes violations
---     (exit 1) from tool/config/install/patch/header errors (exit 3).
+--     teardown separately bounded), runs `quint verify` as a scope-owned
+--     process group against that server in an isolated temporary directory while
+--     supervising Quint, server exit, and periodic port re-checks as sibling
+--     tasks in a task group (where the first to finish cancels the rest) for
+--     the instance invariants, its canary (single `--invariant=<canary>`,
+--     passing only on a verified violation with a non-empty trace — never on a
+--     deadlock, missing trace, or tool error), and each configured witness
+--     (`--no-invariant --observation=<witness>`, passing only when
+--     `status == "observed"` and its own name is in `reached`), converts
+--     port-allocation or temp-workspace setup errors into per-check tool errors
+--     while continuing remaining checks, tears down Quint and Apalache process
+--     groups inside finite shielded cancel scopes driven by the command
+--     boundary's `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` so registration
+--     and `SIGKILL` escalation cannot be interrupted, requires a non-empty
+--     trace for counterexamples, runs each configured mutant by parsing its
+--     single-property header, copying project specs to a temporary directory
+--     outside the project, applying the patch behind a seam, running `quint
+--     verify` with only that named property as `--invariant` (no canary or
+--     witness checks), removing the temporary copy synchronously so it cannot
+--     be interrupted mid-check (even on failure or signal cancellation), and
+--     passing the mutant only on a verified violation with a non-empty trace,
+--     reports which instance, canary, witness, or mutant failed and why, and
+--     distinguishes violations (exit 1) from tool/config/install/patch/header
+--     errors (exit 3).
 --   - Split CI verification (`smolquint verify --part N/M --receipt <path>`
 --     and `smolquint verify join <receipt>...`): builds one canonical,
 --     cross-machine deterministic check plan covering every configured
 --     instance, canary, witness, and mutant check, partitions it deterministically
 --     across `1/M .. M/M`, runs only the checks assigned to `N/M` (allowing
 --     empty parts when `N` exceeds the check count without downloading tools),
---     writes a versioned JSON receipt naming the checks run, their outcomes,
---     the part `N/M`, the platform, the SHA-256 hash of the effective verify
---     config, and the SHA-256 hash and tool versions of the shipped pin set
---     (writing receipts even when a check fails with a violation or tool error,
---     and failing with exit 3 if receipt output fails), and provides a
---     read-only offline join step (`smolquint verify join`) that validates
---     every receipt against the current effective config and shipped pin set
---     and fails on unreadable/malformed/tampered receipts, config or pin-set
---     mismatches, missing/duplicate/inconsistent parts, wrong-part checks,
+--     settles pending signals before writing a versioned JSON receipt naming the
+--     checks run, their outcomes, the part `N/M`, the platform, the SHA-256 hash
+--     of the effective verify config, and the SHA-256 hash and tool versions of
+--     the shipped pin set (writing receipts even when a check fails with a
+--     violation or tool error, removing any partial receipt through the command
+--     boundary on cancellation, and failing with exit 3 if receipt output
+--     fails), and provides a read-only offline join step (`smolquint verify
+--     join`) through the same command boundary that validates every receipt
+--     against the current effective config and shipped pin set and fails on
+--     unreadable/malformed/tampered receipts, config or pin-set mismatches,
+--     missing/duplicate/inconsistent parts, wrong-part checks,
 --     missing/duplicate/unexpected checks, or failed checks (exiting 0 when
 --     every expected check ran once and held, 1 when all receipts are complete
 --     and consistent with violations and zero tool errors, and 3 on any tool,
@@ -123,16 +131,17 @@
 --     in a scope with shielded time-bounded process-group teardown, keeps one
 --     `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` active across execution
 --     and teardown, uses task groups under deadline scopes for waiting, runs
---     blocking disk work (and transitional synchronous cache calls in `check`
---     and `quint`) in limited `anyio.to_thread.run_sync` workers never
+--     blocking disk work (and transitional synchronous cache calls in `check`,
+--     `quint`, and `verify`) in limited `anyio.to_thread.run_sync` workers never
 --     abandoned on cancel (with non-blocking cancellable `flock` back-off once
 --     the cache migrates), keeps pure logic synchronous, provides an async
 --     process core (`AsyncProcessRunner`, `AsyncManagedProcess`, async
 --     `owns_tcp_port` via `/proc` or time-bounded AnyIO `lsof`, and
 --     `FakeAsyncProcessRunner`) beside the unchanged sync runner during
---     migration, runs `smolquint check` and `smolquint quint` async end to end
---     through `run_command` on the async runner, and preserves sequential
---     checks, exit codes, messages, and receipts.
+--     migration, runs `smolquint check`, `smolquint quint`, `smolquint verify`,
+--     `verify --part`, and `verify join` async end to end through `run_command`
+--     on the async runner, and preserves sequential checks, exit codes,
+--     messages, and receipts.
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
@@ -179,8 +188,8 @@
 --     source/import/patch content hash, pin set hash and tool versions,
 --     per-check results (including `witness_reached` for witnesses), and
 --     overall part outcome.
---   verify join: the read-only offline step (run inside the same cancellation
---     scope as `verify`) validating receipts against the running
+--   verify join: the read-only offline step (run through the same AnyIO
+--     command boundary as `verify`) validating receipts against the running
 --     `smolquint_version`, the project's effective verify config and
 --     source/import/patch content hash, mutant patch headers, and shipped pin
 --     set to prove every part and every expected check ran exactly once and
@@ -1775,11 +1784,12 @@ rule VerifyStopsServerOnInterruption {
     )
 
     @guidance
-        -- Cancellation handling (`SIGINT`, `SIGTERM`, and `SIGHUP`) spans the
-        -- entire `smolquint verify` command. Signal-triggered cancellation is
-        -- deferred during process registration and process-group teardown so
-        -- `SIGTERM`-to-`SIGKILL` escalation always finishes for both Quint and
-        -- Apalache process groups before unwinding temporary directories,
+        -- Runs inside the single AnyIO command boundary
+        -- (`open_signal_receiver(SIGINT, SIGTERM, SIGHUP)`). When a signal
+        -- arrives, the receiver records the signal and active `check_id` and
+        -- cancels the command scope; scope-owned Quint and Apalache process
+        -- groups tear down inside finite shielded cancel scopes (`SIGTERM`
+        -- then `SIGKILL`) before synchronous temporary-directory cleanup,
         -- reporting the cancelling signal and active `check_id` (when a check
         -- is running) to stderr, and exiting with exit code 3.
 }
@@ -1848,18 +1858,26 @@ rule VerifyPassesWhenAllInstancesHold {
         -- `--no-invariant --observation=<witness>`). Each check computes one
         -- shared monotonic deadline (`timeout_seconds`), allocates a fresh
         -- loopback port, starts the pinned `apalache-mc server --port=<port>`
-        -- directly (JRE first on `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`,
-        -- and the project's managed `QUINT_HOME` in the per-user cache with
+        -- directly as an `async with` scope-owned process group (JRE first on
+        -- `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`, and the project's
+        -- managed `QUINT_HOME` in the per-user cache with
         -- `apalache-dist-<version>` linked via `link_into_quint_home`), waits
-        -- until that server process group owns the TCP listener, retries
-        -- bounded fresh ports on bind conflict while the shared deadline has
-        -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
-        -- while supervising the owned Apalache server, stops both Quint and
-        -- Apalache process groups under separately bounded teardown, and exits
-        -- 0 only when every instance reports `status == "ok"`, every canary
-        -- reports a verified counterexample violation (`status == "violation"`,
-        -- `"found a counterexample"`, non-empty `trace`), and every witness
-        -- reports `status == "observed"` with its own name in `reached`.
+        -- until that server process group owns the TCP listener in a task
+        -- group under the check deadline scope, retries bounded fresh ports on
+        -- bind conflict while the shared deadline has time remaining, runs
+        -- `quint verify --server-endpoint=127.0.0.1:<port>` as a scope-owned
+        -- process group while supervising Quint (bounded by the check
+        -- deadline), server exit, and periodic port re-checks as sibling tasks
+        -- in a task group (waiting for any in-flight periodic probe to finish
+        -- under its own timeout budget when Quint exits or the check deadline
+        -- hits, honouring any completed port-loss observation over a later
+        -- healthy sample or deadline expiry, and unwrapping single-exception
+        -- task-group failures), stops both Quint and Apalache process
+        -- groups under finite shielded teardown, and exits 0 only when every
+        -- instance reports `status == "ok"`, every canary reports a verified
+        -- counterexample violation (`status == "violation"`, `"found a
+        -- counterexample"`, non-empty `trace`), and every witness reports
+        -- `status == "observed"` with its own name in `reached`.
 }
 
 rule VerifyReportsViolationWithDistinctExitCode {
@@ -2068,12 +2086,14 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
         -- the patch seam without touching the project's own files, runs
         -- `quint verify` against the patched copy with ONLY the header-named
         -- property passed as `--invariant=<property>`, removes the temporary
-        -- copy in a cancellation-deferred `finally` block (even on failure or
-        -- `SIGTERM`), stops the owned Apalache server, and passes the mutant
-        -- (`outcome = held`) only when Quint returns a verified counterexample
-        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
-        -- non-empty trace). One report holds every instance, canary, witness,
-        -- and mutant result, so the run exits 0 only when all of them hold.
+        -- copy synchronously in a `finally` block (so mid-check cancellation
+        -- cannot interrupt workspace cleanup, even on failure or signal
+        -- cancellation), stops the scope-owned Apalache server, and passes the
+        -- mutant (`outcome = held`) only when Quint returns a verified
+        -- counterexample violation (exit 1, `status = "violation"`, `"found a
+        -- counterexample"`, non-empty trace). One report holds every instance,
+        -- canary, witness, and mutant result, so the run exits 0 only when all
+        -- of them hold.
 }
 
 rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
@@ -2237,9 +2257,10 @@ rule VerifyPartPassesAndWritesReceipt {
         -- `check_id`, selects slice `part` (`N/M`) by round-robin index
         -- (`i % M == N - 1`), runs only those checks (allowing empty parts
         -- when `N` exceeds the check count without downloading tools), records
-        -- `witness_reached` on every witness check, writes the versioned JSON
-        -- receipt atomically (temp file in the same directory plus
-        -- `os.replace`) carrying that pre-run identity, and exits 0.
+        -- `witness_reached` on every witness check, calls `settle_signals()`
+        -- before writing the versioned JSON receipt atomically (temp file in
+        -- the same directory plus `os.replace`) carrying that pre-run
+        -- identity, renders inside the command boundary, and exits 0.
 }
 
 rule VerifyPartReportsViolationAndWritesReceipt {
@@ -2359,11 +2380,14 @@ rule VerifyPartInterruptedLeavesNoReceipt {
     )
 
     @guidance
-        -- On `SIGINT`, `SIGTERM`, or `SIGHUP` (including a deferred signal
-        -- arriving during receipt write or report emission), tears down active
-        -- child process groups, removes any receipt written during the
-        -- interrupted run so no passing or partial receipt remains on disk,
-        -- and exits 3.
+        -- On `SIGINT`, `SIGTERM`, or `SIGHUP` (including a real signal
+        -- arriving as the last check finishes before receipt write — caught by
+        -- `settle_signals()` before writing — or during receipt write or
+        -- line-by-line report emission), tears down active child process
+        -- groups under finite shields, stops emitting further output lines,
+        -- directly unlinks any receipt written by this run without
+        -- re-validating/re-reading it (so restrictive umasks such as `0400`
+        -- never leave a passing receipt behind), and exits 3.
 }
 
 rule VerifyJoinFailsOnInvalidOrEmptyConfig {
@@ -2616,8 +2640,10 @@ rule VerifyJoinInterruptedExitsToolError {
     )
 
     @guidance
-        -- Runs inside the same `cancellation_scope()` as `verify` so `SIGINT`,
-        -- `SIGTERM`, and `SIGHUP` exit 3 rather than `128 + signal`.
+        -- Runs through the same AnyIO command boundary (`run_command`) as
+        -- `verify` with `settle_signals()` between emitted report lines and
+        -- before the summary, so `SIGINT`, `SIGTERM`, and `SIGHUP` stop
+        -- further output immediately and exit 3 rather than `128 + signal`.
 }
 
 rule StartCancelScopedAsyncCommand {
@@ -3181,18 +3207,26 @@ surface CliCommands {
         -- monotonic deadline (re-checked after the final TCP ownership probe
         -- before accepting any report), opens child capture files inside its
         -- guarded startup block, starts the pinned
-        -- `apalache-mc server --port=<port>` directly in its own process
-        -- group, verifies that process owns the TCP listener (using Linux
+        -- `apalache-mc server --port=<port>` directly as an `async with`
+        -- scope-owned process group, verifies that process owns the TCP
+        -- listener in a task group under the check deadline scope (using Linux
         -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
-        -- budget, reporting probe launch errors directly), supervises the
-        -- owned server while `quint verify` runs (stopping Quint and
-        -- classifying as `tool_error` if the server exits or loses port
-        -- ownership), retries bounded fresh ports on bind conflict while
-        -- deadline remains, turns setup failures into per-check tool errors,
-        -- and stops both Quint and Apalache process groups under separately
-        -- bounded teardown with whole-command deferred
-        -- `SIGINT`/`SIGTERM`/`SIGHUP` cancellation (carrying the signal and
-        -- active `check_id` through cleanup and reporting both) so
+        -- budget, reporting probe launch errors directly without duplicating
+        -- the launch prefix), supervises the owned server while `quint verify`
+        -- runs in a task group (Quint waiter bounded by the check deadline,
+        -- server-exit watcher, and periodic port re-check as sibling tasks:
+        -- server exit or port loss stops Quint immediately, while Quint exit
+        -- or check-deadline expiry waits for any in-flight periodic probe to
+        -- complete under its own timeout budget without cancelling its
+        -- teardown, honours any completed port-loss observation over a later
+        -- healthy sample or deadline expiry, and unwraps single-exception
+        -- task-group failures so runner `ToolExecutionError` becomes a
+        -- per-check `tool_error`), retries bounded fresh ports on bind
+        -- conflict while deadline remains, turns setup failures into per-check
+        -- tool errors, and stops both Quint and Apalache process groups under
+        -- finite shielded teardown driven by the command boundary's
+        -- `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` (carrying the signal
+        -- and active `check_id` through cleanup and reporting both) so
         -- registration and `SIGKILL` escalation cannot be interrupted.
 
     @guarantee VerifyDistinctViolationAndToolError
@@ -3223,13 +3257,17 @@ surface CliCommands {
         -- body, bounded hunk-number, dual-range, EOF-newline, and allowlist
         -- validation without modifying the project's own files, runs
         -- `quint verify` against the patched canonical entry spec with ONLY the
-        -- named property passed as `--invariant`, defers cancellation across
-        -- temp-directory allocation/registration and cleanup (reporting
-        -- persistent cleanup failures as `tool_error` exit 3), passes a mutant
-        -- (`outcome = held`) only on a verified violation (exit 1,
-        -- `status = "violation"`, `"found a counterexample"`, non-empty trace),
-        -- fails verify (`outcome = violated`, exit 1) on surviving or
-        -- deadlocking mutants, and reports missing patches, missing/invalid
+        -- named property passed as `--invariant` through the same async verify
+        -- engine, keeps temp-directory allocation and cleanup synchronous so
+        -- mid-check cancellation cannot interrupt workspace cleanup (reporting
+        -- persistent cleanup failures as `tool_error` exit 3), settles signals
+        -- inside `check_context(mutant_check_id)` on every exit path (including
+        -- header/patch/setup errors and after final mutant classification) so
+        -- active-check attribution is never dropped or shifted to the next
+        -- check, passes a mutant (`outcome = held`) only on a verified
+        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
+        -- non-empty trace), fails verify (`outcome = violated`, exit 1) on
+        -- surviving or deadlocking mutants, and reports missing patches, missing/invalid
         -- headers, non-applying or malformed patches, missing traces, and tool
         -- errors clearly (`tool_error`, exit 3).
 
@@ -3253,33 +3291,37 @@ surface CliCommands {
         -- witness, and mutant checks across machines (independent of OS,
         -- checkout path, TOML order, or Python hash seed), runs only the
         -- checks assigned to part `N/M` (allowing empty parts cleanly without
-        -- downloading tools), records `witness_reached` on witnesses, writes a
-        -- versioned JSON receipt atomically (temp file in the same directory
-        -- plus `os.replace`, removing the receipt if cancellation is pending
-        -- when the deferred write finishes) carrying `format`,
-        -- `schema_version`, `smolquint_version`, `part`, `platform`, the
-        -- pre-run `config_hash`, `pin_set_hash` and `pin_set` versions, every
-        -- check result, and overall `outcome` (even on violation or tool
-        -- error), and exits 0 (held), 1 (violated), 2 (usage error such as bad
-        -- `--part` or missing `--receipt`), or 3 (tool, config, install,
-        -- interruption, or receipt-write error).
+        -- downloading tools), records `witness_reached` on witnesses, calls
+        -- `settle_signals()` before writing the versioned JSON receipt
+        -- atomically (synchronous temp file in the same directory plus
+        -- `os.replace`), immediately after writing, between emitted report
+        -- lines, and before printing `Wrote receipt ...` and the summary
+        -- inside the command boundary (directly unlinking any receipt written
+        -- by this run on cancellation without re-validating/re-reading it so
+        -- restrictive umasks such as `0400` never leave a passing receipt
+        -- behind) carrying `format`, `schema_version`, `smolquint_version`,
+        -- `part`, `platform`, the pre-run `config_hash`, `pin_set_hash` and
+        -- `pin_set` versions, every check result, and overall `outcome` (even
+        -- on violation or tool error), and exits 0 (held), 1 (violated), 2
+        -- (usage error such as bad `--part` or missing `--receipt`), or 3
+        -- (tool, config, install, interruption, or receipt-write error).
         -- `smolquint verify join <receipt>...` runs offline and read-only
-        -- inside the same cancellation scope as `verify` (`SIGINT`, `SIGTERM`,
-        -- and `SIGHUP` exit 3), treats deeply nested or malformed JSON
-        -- (`JSONDecodeError`, `RecursionError`, `ValueError`, non-standard
-        -- JSON constants) as receipt errors with exit 3, re-derives every
-        -- check's outcome from its raw fields via the verify/mutant
-        -- classifiers (including `witness_reached` and `returncode`), verifies
-        -- every mutant's `target` against its patch header in the current
-        -- checkout (`parse_mutant_header`), requires every receipt's
-        -- `smolquint_version`, `config_hash`, `pin_set_hash`, and `pin_set`
-        -- versions to agree with each other and the running checkout/release,
-        -- checks part completeness/uniqueness and part-to-check assignment,
-        -- and exits 0 only when every part `1..M` and every expected check ran
-        -- once and held, 1 when complete and consistent with violations and
-        -- zero tool errors, and 3 on any missing, duplicated, unexpected,
-        -- malformed, inconsistent, mismatched, interrupted, or tool-errored
-        -- check or receipt.
+        -- through the same AnyIO command boundary as `verify` (`SIGINT`,
+        -- `SIGTERM`, and `SIGHUP` stop report output between lines and exit
+        -- 3), treats deeply nested or malformed JSON (`JSONDecodeError`, `RecursionError`, `ValueError`,
+        -- non-standard JSON constants) as receipt errors with exit 3,
+        -- re-derives every check's outcome from its raw fields via the
+        -- verify/mutant classifiers (including `witness_reached` and
+        -- `returncode`), verifies every mutant's `target` against its patch
+        -- header in the current checkout (`parse_mutant_header`), requires
+        -- every receipt's `smolquint_version`, `config_hash`, `pin_set_hash`,
+        -- and `pin_set` versions to agree with each other and the running
+        -- checkout/release, checks part completeness/uniqueness and
+        -- part-to-check assignment, and exits 0 only when every part `1..M`
+        -- and every expected check ran once and held, 1 when complete and
+        -- consistent with violations and zero tool errors, and 3 on any
+        -- missing, duplicated, unexpected, malformed, inconsistent,
+        -- mismatched, interrupted, or tool-errored check or receipt.
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` runs async through `cli.py`'s `run_command`
@@ -3321,17 +3363,19 @@ surface CliCommands {
         -- unconsumed signals on close and restoring prior host signal
         -- dispositions on exit; cancelling the command scope for `check` with
         -- exit 128+signal and `Error: Check interrupted by <SIG>.`, for
-        -- `verify`/`join` with exit 3 and active check id, keeping the
-        -- interrupt primary even if `on_cancel` fails, and forwarding to the
-        -- child process group for `quint` passthrough with exit 128+signal),
-        -- uses task groups under deadline scopes for waiting and supervision,
-        -- runs blocking disk work (and `check`/`quint` transitional
-        -- synchronous cache access until cache migration) in limited
-        -- `anyio.to_thread.run_sync` workers taking the `CapacityLimiter` from
-        -- the async runner and never abandoned on cancel (with cancellable
-        -- non-blocking `flock` back-off for artifact locks once migrated),
-        -- keeps pure logic synchronous, and preserves sequential checks, exit
-        -- codes, messages, and receipts (decisions 0024, 0027).
+        -- `verify`/`verify --part`/`verify join` with exit 3, active check id,
+        -- `settle_signals()` before receipt writes and rendering, and partial
+        -- receipt removal via `on_cancel`, keeping the interrupt primary even
+        -- if `on_cancel` fails, and forwarding to the child process group for
+        -- `quint` passthrough with exit 128+signal), uses task groups under
+        -- deadline scopes for waiting and supervision, runs blocking disk work
+        -- (and `check`/`quint`/`verify`'s transitional synchronous cache access
+        -- until cache migration) in limited `anyio.to_thread.run_sync` workers
+        -- taking the `CapacityLimiter` from the async runner and never
+        -- abandoned on cancel (with cancellable non-blocking `flock` back-off
+        -- for artifact locks once migrated), keeps pure logic synchronous, and
+        -- preserves sequential checks, exit codes, messages, and receipts
+        -- (decisions 0024, 0027, 0030).
 
     @guarantee AsyncProcessCoreContract
         -- The async process seam (`AsyncProcessRunner` and `AsyncManagedProcess`)

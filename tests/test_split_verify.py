@@ -8,7 +8,6 @@ import json
 import os
 import re
 import signal
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -16,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+import anyio
 import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
@@ -23,24 +23,21 @@ from typer.testing import CliRunner
 import smolquint.cli as cli_module
 import smolquint.split as split_module
 import smolquint.workflows as workflows_module
+from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner
+from smolquint.command import CommandCancelledError
 from smolquint.config import CONFIG_FILENAME, load_config
 from smolquint.errors import ConfigError, ReceiptError, UnsupportedPlatformError
 from smolquint.fakes import (
+    FakeAsyncManagedProcess,
+    FakeAsyncProcessRunner,
     FakeDownloader,
-    FakeManagedProcess,
     FakePatchApplier,
     FakePortAllocator,
     FakeProcessRunner,
 )
 from smolquint.mutants import UnifiedDiffPatchApplier, discover_spec_files
 from smolquint.pins import SHIPPED_PINS, ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import (
-    CancellationError,
-    ManagedProcess,
-    ProcessRequest,
-    ProcessResult,
-    cancellation_scope,
-)
+from smolquint.process import ProcessRequest, ProcessResult
 from smolquint.split import (
     RECEIPT_SCHEMA_VERSION,
     PinSetSummary,
@@ -299,29 +296,31 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-class _SplitVerifyFakeRunner(FakeProcessRunner):
-    """Fake runner responding cleanly to instance, canary, witness, and mutant verify calls."""
+class _SplitVerifyFakeRunner(FakeAsyncProcessRunner):
+    """Fake async runner responding cleanly to instance, canary, witness, and mutant calls."""
 
     def __init__(
         self,
-        quint_handler: Callable[[ProcessRequest], ProcessResult] | None = None,
+        quint_handler: Callable[[ProcessRequest], ProcessResult | AsyncManagedProcess]
+        | None = None,
     ) -> None:
         self._quint_handler = quint_handler
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
         super().__init__(start_handler=self._dispatch_start)
 
-    def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
+    def _dispatch_start(self, request: ProcessRequest) -> AsyncManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             self.server_calls.append(request)
             port = int(_extract_flag(request.argv, "--port="))
-            return FakeManagedProcess(owned_ports={port})
+            return FakeAsyncManagedProcess(owned_ports={port})
         self.quint_calls.append(request)
         if self._quint_handler is not None:
-            result = self._quint_handler(request)
-        else:
-            result = _default_passing_quint_handler(request)
-        return FakeManagedProcess(exit_result=result)
+            handled = self._quint_handler(request)
+            if isinstance(handled, ProcessResult):
+                return FakeAsyncManagedProcess(exit_result=handled)
+            return handled
+        return FakeAsyncManagedProcess(exit_result=_default_passing_quint_handler(request))
 
 
 def _default_passing_quint_handler(request: ProcessRequest) -> ProcessResult:
@@ -360,7 +359,7 @@ def _make_runtime(
     pins: PinSet | None = None,
     payloads: dict[str, bytes] | None = None,
     platform: Platform = Platform.LINUX_X86_64,
-    runner: FakeProcessRunner | None = None,
+    runner: FakeAsyncProcessRunner | None = None,
 ) -> tuple[Runtime, FakeDownloader, _SplitVerifyFakeRunner, FakePatchApplier]:
     if pins is None or payloads is None:
         pins, payloads = _test_pin_set()
@@ -372,7 +371,8 @@ def _make_runtime(
         platform=platform,
         cache_dir=cache_dir,
         downloader=downloader,
-        process_runner=active_runner,
+        process_runner=FakeProcessRunner(),
+        async_process_runner=active_runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=43_000),
         patch_applier=active_patcher,
@@ -525,7 +525,8 @@ def test_plan_partition_and_config_hash_are_order_and_path_independent(tmp_path:
         ]
 
 
-def test_partition_and_hashes_are_identical_across_python_hash_seeds(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_partition_and_hashes_are_identical_across_python_hash_seeds(tmp_path: Path) -> None:
     """Separate Python processes with different PYTHONHASHSEED agree byte-for-byte."""
     project = _make_full_project(tmp_path / "proj")
     probe = (
@@ -543,16 +544,17 @@ def test_partition_and_hashes_are_identical_across_python_hash_seeds(tmp_path: P
         "for i in range(1, 4)]"
         "}))"
     )
+    runner = AsyncProcessRunner()
     outputs: list[str] = []
     for seed in ("1", "424242"):
         env = os.environ.copy()
         env["PYTHONHASHSEED"] = seed
-        proc = subprocess.run(
-            [sys.executable, "-c", probe, str(project)],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
+        proc = await runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-c", probe, str(project)),
+                env=env,
+                timeout_seconds=10.0,
+            )
         )
         assert proc.returncode == 0, proc.stderr
         outputs.append(proc.stdout)
@@ -964,7 +966,8 @@ def test_verify_receipt_without_part_writes_single_part_receipt_and_joins(
     assert join_res.exit_code == VERIFY_EXIT_OK, join_res.stdout + join_res.stderr
 
 
-def test_empty_part_skips_downloads_writes_receipt_and_is_required_by_join(
+@pytest.mark.anyio
+async def test_empty_part_skips_downloads_writes_receipt_and_is_required_by_join(
     tmp_path: Path,
 ) -> None:
     """When M > checks, empty parts write valid empty receipts offline and join requires them."""
@@ -987,7 +990,9 @@ def test_empty_part_skips_downloads_writes_receipt_and_is_required_by_join(
     for idx in range(1, EXPECTED_FOUR_PARTS + 1):
         rt, dl, runner, _patcher = _make_runtime(tmp_path, pins=pins, payloads=payloads)
         out = tmp_path / f"part-{idx}.json"
-        report = run_verify(project, rt, part=VerifyPart(index=idx, total=4), receipt_path=out)
+        report = await run_verify(
+            project, rt, part=VerifyPart(index=idx, total=4), receipt_path=out
+        )
         assert report.exit_code == VERIFY_EXIT_OK
         receipt = load_verify_receipt(out)
         if idx > EXPECTED_TWO_PARTS:
@@ -999,17 +1004,18 @@ def test_empty_part_skips_downloads_writes_receipt_and_is_required_by_join(
         receipt_paths.append(out)
 
     # All 4 parts join cleanly.
-    ok_join = run_verify_join(project, receipt_paths, pins=pins)
+    ok_join = await run_verify_join(project, receipt_paths, pins=pins)
     assert ok_join.exit_code == VERIFY_EXIT_OK
     assert ok_join.issues == ()
 
     # Omitting empty part 4/4 must still fail join!
-    missing_empty = run_verify_join(project, receipt_paths[:3], pins=pins)
+    missing_empty = await run_verify_join(project, receipt_paths[:3], pins=pins)
     assert missing_empty.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert any("4/4" in issue for issue in missing_empty.issues)
 
 
-def test_mixed_platform_receipts_with_same_pin_set_join_cleanly(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_mixed_platform_receipts_with_same_pin_set_join_cleanly(tmp_path: Path) -> None:
     """Parts run on Linux x86_64 and macOS arm64 with the same PinSet share `pin_set_hash`."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
@@ -1028,8 +1034,8 @@ def test_mixed_platform_receipts_with_same_pin_set_join_cleanly(tmp_path: Path) 
         payloads=payloads,
         platform=Platform.DARWIN_ARM64,
     )
-    run_verify(project, rt_linux, part=VerifyPart(index=1, total=2), receipt_path=p1)
-    run_verify(project, rt_darwin, part=VerifyPart(index=2, total=2), receipt_path=p2)
+    await run_verify(project, rt_linux, part=VerifyPart(index=1, total=2), receipt_path=p1)
+    await run_verify(project, rt_darwin, part=VerifyPart(index=2, total=2), receipt_path=p2)
 
     r1 = load_verify_receipt(p1)
     r2 = load_verify_receipt(p2)
@@ -1038,7 +1044,7 @@ def test_mixed_platform_receipts_with_same_pin_set_join_cleanly(tmp_path: Path) 
     assert r1.pin_set_hash == r2.pin_set_hash
     assert r1.config_hash == r2.config_hash
 
-    joined = run_verify_join(project, [p1, p2], pins=pins)
+    joined = await run_verify_join(project, [p1, p2], pins=pins)
     assert joined.exit_code == VERIFY_EXIT_OK
 
 
@@ -1084,15 +1090,25 @@ def test_part_with_violation_still_writes_receipt_and_join_exits_1(
         runner=_SplitVerifyFakeRunner(violate_beta),
     )
 
-    rep1 = run_verify(project, rt1, part=VerifyPart(index=1, total=2), receipt_path=p1)
-    rep2 = run_verify(project, rt2, part=VerifyPart(index=2, total=2), receipt_path=p2)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt1)
+    rep1 = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "1/2", "--receipt", str(p1)],
+        prog_name="smolquint",
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt2)
+    rep2 = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "2/2", "--receipt", str(p2)],
+        prog_name="smolquint",
+    )
     assert rep1.exit_code == VERIFY_EXIT_OK
     assert rep2.exit_code == VERIFY_EXIT_VIOLATION
     assert p1.is_file()
     assert p2.is_file()
 
-    monkeypatch.chdir(project)
-    monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
     join_res = _cli_runner().invoke(
         cli_module.app,
         ["verify", "join", str(p1), str(p2)],
@@ -1135,14 +1151,24 @@ def test_part_with_tool_error_still_writes_receipt_and_join_exits_3(
     )
     rt2, _, _, _ = _make_runtime(tmp_path, pins=pins, payloads=payloads)
 
-    rep1 = run_verify(project, rt1, part=VerifyPart(index=1, total=2), receipt_path=p1)
-    rep2 = run_verify(project, rt2, part=VerifyPart(index=2, total=2), receipt_path=p2)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt1)
+    rep1 = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "1/2", "--receipt", str(p1)],
+        prog_name="smolquint",
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt2)
+    rep2 = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "2/2", "--receipt", str(p2)],
+        prog_name="smolquint",
+    )
     assert rep1.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert rep2.exit_code == VERIFY_EXIT_OK
     assert p1.is_file()
 
-    monkeypatch.chdir(project)
-    monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
     join_res = _cli_runner().invoke(
         cli_module.app,
         ["verify", "join", str(p1), str(p2)],
@@ -1162,9 +1188,13 @@ def test_interrupted_part_does_not_write_partial_receipt(
     pins, payloads = _test_pin_set()
     out_path = tmp_path / "cancelled.json"
 
-    def send_sigterm(_request: ProcessRequest) -> ProcessResult:
-        os.kill(os.getpid(), signal.SIGTERM)
-        return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
+    def send_sigterm(_request: ProcessRequest) -> AsyncManagedProcess:
+        async def _wait(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await anyio.sleep(60)
+            return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
+
+        return FakeAsyncManagedProcess(wait_handler=_wait)
 
     rt, _, _, _ = _make_runtime(
         tmp_path,
@@ -1200,12 +1230,15 @@ def test_cli_usage_errors_for_verify_part_and_join(tmp_path: Path) -> None:
         assert res.exit_code == USAGE_ERROR, f"args={args!r} gave {res.exit_code}:\n{res.output}"
 
 
-def test_run_verify_programmatic_part_without_receipt_raises_receipt_error(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_run_verify_programmatic_part_without_receipt_raises_receipt_error(
+    tmp_path: Path,
+) -> None:
     """Calling `run_verify(..., part=..., receipt_path=None)` raises ReceiptError."""
     project = _make_full_project(tmp_path / "proj")
     rt, _, _, _ = _make_runtime(tmp_path)
     with pytest.raises(ReceiptError, match="receipt"):
-        run_verify(project, rt, part=VerifyPart(index=1, total=2), receipt_path=None)
+        await run_verify(project, rt, part=VerifyPart(index=1, total=2), receipt_path=None)
 
 
 # ---------------------------------------------------------------------------
@@ -1213,7 +1246,7 @@ def test_run_verify_programmatic_part_without_receipt_raises_receipt_error(tmp_p
 # ---------------------------------------------------------------------------
 
 
-def _generate_two_valid_receipts(
+async def _generate_two_valid_receipts(
     tmp_path: Path,
     project: Path,
     pins: PinSet,
@@ -1223,16 +1256,17 @@ def _generate_two_valid_receipts(
     p2 = tmp_path / "r2.json"
     rt1, _, _, _ = _make_runtime(tmp_path, pins=pins, payloads=payloads)
     rt2, _, _, _ = _make_runtime(tmp_path, pins=pins, payloads=payloads)
-    assert run_verify(project, rt1, part=VerifyPart(1, 2), receipt_path=p1).exit_code == 0
-    assert run_verify(project, rt2, part=VerifyPart(2, 2), receipt_path=p2).exit_code == 0
+    assert (await run_verify(project, rt1, part=VerifyPart(1, 2), receipt_path=p1)).exit_code == 0
+    assert (await run_verify(project, rt2, part=VerifyPart(2, 2), receipt_path=p2)).exit_code == 0
     return p1, p2
 
 
-def test_join_fails_on_missing_receipt_and_missing_check(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_join_fails_on_missing_receipt_and_missing_check(tmp_path: Path) -> None:
     """Join fails on a missing part receipt or a check deleted from inside a receipt."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path, project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path, project, pins, payloads)
 
     missing_part = join_verify_receipts(project, [p1], pins=pins)
     assert missing_part.exit_code == VERIFY_EXIT_TOOL_ERROR
@@ -1250,11 +1284,12 @@ def test_join_fails_on_missing_receipt_and_missing_check(tmp_path: Path) -> None
     assert any(f"Missing check: {dropped_id}" in msg for msg in missing_check.issues)
 
 
-def test_join_fails_on_duplicate_receipt_and_duplicate_check(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_join_fails_on_duplicate_receipt_and_duplicate_check(tmp_path: Path) -> None:
     """Join fails on duplicate parts, same file twice, or duplicate checks within/across files."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path, project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path, project, pins, payloads)
 
     dup_file = join_verify_receipts(project, [p1, p1, p2], pins=pins)
     assert dup_file.exit_code == VERIFY_EXIT_TOOL_ERROR
@@ -1273,11 +1308,14 @@ def test_join_fails_on_duplicate_receipt_and_duplicate_check(tmp_path: Path) -> 
     assert any(f"Duplicate check: {dup_id}" in msg for msg in in_file_dup.issues)
 
 
-def test_join_fails_on_unexpected_check_wrong_part_and_forged_metadata(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_join_fails_on_unexpected_check_wrong_part_and_forged_metadata(
+    tmp_path: Path,
+) -> None:
     """Join catches unexpected checks, checks placed in the wrong part, and forged metadata."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path, project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path, project, pins, payloads)
 
     # Unexpected check added to p1.
     d1 = json.loads(p1.read_text(encoding="utf-8"))
@@ -1319,7 +1357,8 @@ def test_join_fails_on_unexpected_check_wrong_part_and_forged_metadata(tmp_path:
     assert any("metadata" in msg.lower() for msg in bad_meta.issues)
 
 
-def test_join_fails_on_disagreeing_total_parts(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_join_fails_on_disagreeing_total_parts(tmp_path: Path) -> None:
     """Receipts from a 2-part split and a 3-part split cannot be mixed."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
@@ -1327,15 +1366,18 @@ def test_join_fails_on_disagreeing_total_parts(tmp_path: Path) -> None:
     p2_of_3 = tmp_path / "p2_of_3.json"
     rt1, _, _, _ = _make_runtime(tmp_path, pins=pins, payloads=payloads)
     rt2, _, _, _ = _make_runtime(tmp_path, pins=pins, payloads=payloads)
-    run_verify(project, rt1, part=VerifyPart(1, 2), receipt_path=p1_of_2)
-    run_verify(project, rt2, part=VerifyPart(2, 3), receipt_path=p2_of_3)
+    await run_verify(project, rt1, part=VerifyPart(1, 2), receipt_path=p1_of_2)
+    await run_verify(project, rt2, part=VerifyPart(2, 3), receipt_path=p2_of_3)
 
     joined = join_verify_receipts(project, [p1_of_2, p2_of_3], pins=pins)
     assert joined.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert any("disagree on total part count" in msg for msg in joined.issues)
 
 
-def test_join_fails_on_config_mismatch_between_receipts_or_current_config(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_join_fails_on_config_mismatch_between_receipts_or_current_config(
+    tmp_path: Path,
+) -> None:
     """Join refuses receipts generated from different effective configs or stale configs."""
     proj_a = _make_full_project(tmp_path / "proj_a")
     proj_b = _make_full_project(
@@ -1353,7 +1395,7 @@ def test_join_fails_on_config_mismatch_between_receipts_or_current_config(tmp_pa
         (proj_b, VerifyPart(2, 2), p2_b),
     ):
         rt, _, _, _ = _make_runtime(tmp_path, pins=pins, payloads=payloads)
-        run_verify(proj, rt, part=part, receipt_path=out)
+        await run_verify(proj, rt, part=part, receipt_path=out)
 
     mixed = join_verify_receipts(proj_a, [p1_a, p2_b], pins=pins)
     assert mixed.exit_code == VERIFY_EXIT_TOOL_ERROR
@@ -1365,7 +1407,10 @@ def test_join_fails_on_config_mismatch_between_receipts_or_current_config(tmp_pa
     assert any("config" in msg.lower() for msg in stale.issues)
 
 
-def test_join_fails_on_pin_set_mismatch_between_receipts_or_current_pins(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_join_fails_on_pin_set_mismatch_between_receipts_or_current_pins(
+    tmp_path: Path,
+) -> None:
     """Join refuses receipts generated from different pin sets or stale pin sets."""
     project = _make_full_project(tmp_path / "proj")
     pins_a, payloads_a = _test_pin_set(quint_version="0.35.0")
@@ -1378,9 +1423,9 @@ def test_join_fails_on_pin_set_mismatch_between_receipts_or_current_pins(tmp_pat
     rt1, _, _, _ = _make_runtime(tmp_path / "a", pins=pins_a, payloads=payloads_a)
     rt2, _, _, _ = _make_runtime(tmp_path / "a", pins=pins_a, payloads=payloads_a)
     rt3, _, _, _ = _make_runtime(tmp_path / "b", pins=pins_b, payloads=payloads_b)
-    run_verify(project, rt1, part=VerifyPart(1, 2), receipt_path=p1_a)
-    run_verify(project, rt2, part=VerifyPart(2, 2), receipt_path=p2_a)
-    run_verify(project, rt3, part=VerifyPart(2, 2), receipt_path=p2_b)
+    await run_verify(project, rt1, part=VerifyPart(1, 2), receipt_path=p1_a)
+    await run_verify(project, rt2, part=VerifyPart(2, 2), receipt_path=p2_a)
+    await run_verify(project, rt3, part=VerifyPart(2, 2), receipt_path=p2_b)
 
     mixed = join_verify_receipts(project, [p1_a, p2_b], pins=pins_a)
     assert mixed.exit_code == VERIFY_EXIT_TOOL_ERROR
@@ -1482,11 +1527,11 @@ def test_decision_0023_and_split_verify_ci_docs_exist_without_touching_own_workf
         assert "verify join" not in wf_text, f"unexpected verify join in own workflow {wf}"
 
 
-def test_receipt_null_optionals_non_string_enum_and_kind_metadata(
+def test_receipt_null_optionals_non_string_enum_and_default_pin_set_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cover null optional ints, non-string enums, default _build_pin_set, and kind metadata."""
+    """Cover null optional ints, non-string enums, and default `_build_pin_set` on CLI join."""
     project = _make_full_project(tmp_path / "proj")
     cfg = load_config(project)
     tool_err_check = VerifyCheckResult(
@@ -1533,8 +1578,13 @@ def test_receipt_null_optionals_non_string_enum_and_kind_metadata(
     assert join_default.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert "TOOL_ERROR mutant:alpha:mut_a" in join_default.stderr
 
+
+@pytest.mark.anyio
+async def test_join_rejects_tampered_kind_metadata_across_all_check_kinds(tmp_path: Path) -> None:
+    """Join catches tampered invariants/targets across instance, canary, witness, and mutant."""
+    project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path / "meta", project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path / "meta", project, pins, payloads)
     d1 = json.loads(p1.read_text(encoding="utf-8"))
     for check_entry in d1["checks"]:
         if check_entry["kind"] == "instance":
@@ -1669,7 +1719,8 @@ def _make_import_project(root: Path) -> Path:
     return root
 
 
-def test_config_hash_and_join_detect_spec_import_and_patch_content_changes(
+@pytest.mark.anyio
+async def test_config_hash_and_join_detect_spec_import_and_patch_content_changes(
     tmp_path: Path,
 ) -> None:
     """Editing a spec, transitive Quint import, extra spec, or patch invalidates config_hash."""
@@ -1680,7 +1731,7 @@ def test_config_hash_and_join_detect_spec_import_and_patch_content_changes(
     assert compute_config_hash(load_config(proj_b)) == base_hash
 
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", proj_a, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path / "r", proj_a, pins, payloads)
     assert join_verify_receipts(proj_a, [p1, p2], pins=pins).exit_code == VERIFY_EXIT_OK
 
     mutations: list[tuple[Path, str]] = [
@@ -1706,13 +1757,14 @@ def test_config_hash_and_join_detect_spec_import_and_patch_content_changes(
         compute_config_hash(load_config(proj_a))
 
 
-def test_witness_records_reached_and_join_reclassifies_inconsistent_check_results(
+@pytest.mark.anyio
+async def test_witness_records_reached_and_join_reclassifies_inconsistent_check_results(
     tmp_path: Path,
 ) -> None:
     """Witnesses record `witness_reached`; join rejects any check disagreeing with classifiers."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
 
     d1 = json.loads(p1.read_text(encoding="utf-8"))
     d2 = json.loads(p2.read_text(encoding="utf-8"))
@@ -1739,7 +1791,9 @@ def test_witness_records_reached_and_join_reclassifies_inconsistent_check_result
         runner=_SplitVerifyFakeRunner(witness_wrong_reached),
     )
     w_receipt = tmp_path / "wrong-reached.json"
-    w_rep = run_verify(project, rt_w, part=VerifyPart(index=1, total=1), receipt_path=w_receipt)
+    w_rep = await run_verify(
+        project, rt_w, part=VerifyPart(index=1, total=1), receipt_path=w_receipt
+    )
     assert w_rep.exit_code == VERIFY_EXIT_TOOL_ERROR
     loaded_w = load_verify_receipt(w_receipt)
     witness_res = next(c for c in loaded_w.checks if c.check_id == "witness:alpha:reached_one")
@@ -1830,11 +1884,12 @@ def test_witness_records_reached_and_join_reclassifies_inconsistent_check_result
         assert join_rep.exit_code == VERIFY_EXIT_TOOL_ERROR, name
 
 
-def test_join_requires_mutant_target_to_match_patch_header(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_join_requires_mutant_target_to_match_patch_header(tmp_path: Path) -> None:
     """Join parses the current mutant patch header and rejects a different instance invariant."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
 
     # Find the receipt containing mutant:alpha:mut_a (header `# property: bounded_ok`,
     # while instance alpha has invariants = ["non_negative", "bounded_ok"]).
@@ -1858,18 +1913,19 @@ def test_join_requires_mutant_target_to_match_patch_header(tmp_path: Path) -> No
     assert any("mutant:alpha:mut_a" in msg and "metadata" in msg for msg in report.issues)
 
 
-def test_failed_preflight_and_cancelled_deferred_write_never_leave_passing_receipt(
+@pytest.mark.anyio
+async def test_failed_preflight_and_cancelled_receipt_write_never_leave_passing_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A preflight failure removes any stale receipt; pending cancellation removes written file."""
+    """Preflight failure removes stale receipt; signal during atomic replace removes receipt."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
     receipt_path = tmp_path / "part-1.json"
 
     # 1. Produce an initial passing receipt at receipt_path.
     rt_ok, _, _, _ = _make_runtime(tmp_path / "run1", pins=pins, payloads=payloads)
-    rep_ok = run_verify(
+    rep_ok = await run_verify(
         project, rt_ok, part=VerifyPart(index=1, total=2), receipt_path=receipt_path
     )
     assert rep_ok.exit_code == VERIFY_EXIT_OK
@@ -1880,15 +1936,61 @@ def test_failed_preflight_and_cancelled_deferred_write_never_leave_passing_recei
     (project / CONFIG_FILENAME).write_text("not = [valid toml\n", encoding="utf-8")
     rt_bad, _, _, _ = _make_runtime(tmp_path / "run2", pins=pins, payloads=payloads)
     with pytest.raises(ConfigError):
-        run_verify(project, rt_bad, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
+        await run_verify(
+            project, rt_bad, part=VerifyPart(index=1, total=2), receipt_path=receipt_path
+        )
     assert not receipt_path.exists()
     (project / CONFIG_FILENAME).write_text(original_toml, encoding="utf-8")
 
-    # 3. CLI failure in _build_runtime() (e.g. unsupported platform) also removes stale receipt.
-    rt_ok2, _, _, _ = _make_runtime(tmp_path / "run3", pins=pins, payloads=payloads)
-    run_verify(project, rt_ok2, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
-    assert receipt_path.is_file()
+    # 3. Signal arriving during atomic `Path.replace` removes the receipt and cancels cleanly.
+    real_replace = Path.replace
+    cancel_path = tmp_path / "cancelled-write.json"
+    signalled_receipt_replace = [False]
+
+    def replace_then_sigterm(self: Path, target: Path) -> Path:
+        moved = real_replace(self, target)
+        if target == cancel_path:
+            signalled_receipt_replace[0] = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return moved
+
+    rt_cancel, _, _, _ = _make_runtime(tmp_path / "run3", pins=pins, payloads=payloads)
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", replace_then_sigterm)
+        with pytest.raises(CommandCancelledError, match="SIGTERM"):
+            await cli_module.run_command_async(
+                lambda ctx: run_verify(
+                    project,
+                    rt_cancel,
+                    part=VerifyPart(index=1, total=2),
+                    receipt_path=cancel_path,
+                    command_ctx=ctx,
+                ),
+                command_label="Verification",
+            )
+    assert signalled_receipt_replace[0] is True
+    assert not cancel_path.exists()
+
+
+def test_cli_build_runtime_failure_removes_stale_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI failure in `_build_runtime()` (e.g. unsupported platform) removes stale receipt."""
+    project = _make_full_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    receipt_path = tmp_path / "part-1.json"
+    rt_ok, _, _, _ = _make_runtime(tmp_path / "run-ok", pins=pins, payloads=payloads)
+
     monkeypatch.chdir(project)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt_ok)
+    ok_res = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "1/2", "--receipt", str(receipt_path)],
+        prog_name="smolquint",
+    )
+    assert ok_res.exit_code == VERIFY_EXIT_OK
+    assert receipt_path.is_file()
 
     def boom_platform() -> Runtime:
         msg = "unsupported platform"
@@ -1903,22 +2005,6 @@ def test_failed_preflight_and_cancelled_deferred_write_never_leave_passing_recei
         )
     assert cli_res.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert not receipt_path.exists()
-
-    # 4. Cancellation pending when deferred atomic write finishes removes the receipt and exits 3.
-    sample = _sample_receipt(project, pins)
-    real_replace = Path.replace
-
-    def replace_then_sigterm(self: Path, target: Path) -> Path:
-        moved = real_replace(self, target)
-        os.kill(os.getpid(), signal.SIGTERM)
-        return moved
-
-    cancel_path = tmp_path / "cancelled-write.json"
-    with monkeypatch.context() as mp:
-        mp.setattr(Path, "replace", replace_then_sigterm)
-        with pytest.raises(CancellationError, match="SIGTERM"), cancellation_scope():
-            write_verify_receipt(cancel_path, sample)
-    assert not cancel_path.exists()
 
 
 def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
@@ -1947,8 +2033,9 @@ def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
     monkeypatch.chdir(project)
     monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
 
-    def sigterm_during_join(*_args: object, **_kwargs: object) -> object:
+    async def sigterm_during_join(*_args: object, **_kwargs: object) -> object:
         os.kill(os.getpid(), signal.SIGTERM)
+        await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
         return None
 
     with monkeypatch.context() as mp:
@@ -1961,7 +2048,7 @@ def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
     assert res_term.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert "SIGTERM" in res_term.stderr
 
-    def kbd_during_join(*_args: object, **_kwargs: object) -> object:
+    async def kbd_during_join(*_args: object, **_kwargs: object) -> object:
         raise KeyboardInterrupt
 
     with monkeypatch.context() as mp:
@@ -1975,9 +2062,9 @@ def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
     assert "interrupted" in res_kbd.stderr.lower()
 
 
-def test_receipt_output_path_refuses_fifo_symlink_and_any_non_receipt_file(
+@pytest.mark.anyio
+async def test_receipt_output_path_refuses_fifo_symlink_and_any_non_receipt_file(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Output path removes only a parsed smolquint receipt; any other file is refused intact."""
     project = _make_import_project(tmp_path / "proj")
@@ -2003,7 +2090,6 @@ def test_receipt_output_path_refuses_fifo_symlink_and_any_non_receipt_file(
     other_json = tmp_path / "not-a-receipt.json"
     other_json.write_text(json.dumps({"schema_version": 1, "name": "other"}), encoding="utf-8")
 
-    monkeypatch.chdir(project)
     non_receipt_targets = [
         project / CONFIG_FILENAME,
         project / "specs" / "counter.qnt",
@@ -2016,31 +2102,13 @@ def test_receipt_output_path_refuses_fifo_symlink_and_any_non_receipt_file(
         before = target.read_bytes()
         rt, _, _, _ = _make_runtime(tmp_path / "nr", pins=pins, payloads=payloads)
         with pytest.raises(ReceiptError, match="not a smolquint verify receipt"):
-            run_verify(project, rt, part=VerifyPart(index=1, total=2), receipt_path=target)
+            await run_verify(project, rt, part=VerifyPart(index=1, total=2), receipt_path=target)
         assert target.read_bytes() == before
-
-    # Malformed smolquint.toml plus a spec as --receipt leaves the spec intact (exits 3).
-    original_toml = (project / CONFIG_FILENAME).read_text(encoding="utf-8")
-    (project / CONFIG_FILENAME).write_text("broken = [toml\n", encoding="utf-8")
-    spec_before = (project / "specs" / "counter.qnt").read_bytes()
-    case_before = case_variant.read_bytes()
-    for target, expected_bytes in (
-        (project / "specs" / "counter.qnt", spec_before),
-        (case_variant, case_before),
-    ):
-        cli_res = _cli_runner().invoke(
-            cli_module.app,
-            ["verify", "--part", "1/2", "--receipt", str(target)],
-            prog_name="smolquint",
-        )
-        assert cli_res.exit_code == VERIFY_EXIT_TOOL_ERROR
-        assert target.read_bytes() == expected_bytes
-    (project / CONFIG_FILENAME).write_text(original_toml, encoding="utf-8")
 
     # An existing valid smolquint receipt IS removed and replaced cleanly.
     old_receipt = tmp_path / "old-receipt.json"
     rt_old, _, _, _ = _make_runtime(tmp_path / "old", pins=pins, payloads=payloads)
-    rep_old = run_verify(
+    rep_old = await run_verify(
         project,
         rt_old,
         part=VerifyPart(index=1, total=2),
@@ -2054,15 +2122,45 @@ def test_receipt_output_path_refuses_fifo_symlink_and_any_non_receipt_file(
     (project / CONFIG_FILENAME).write_text("broken = [toml\n", encoding="utf-8")
     rt_retry, _, _, _ = _make_runtime(tmp_path / "retry", pins=pins, payloads=payloads)
     with pytest.raises(ConfigError):
-        run_verify(project, rt_retry, part=VerifyPart(index=1, total=2), receipt_path=old_receipt)
+        await run_verify(
+            project, rt_retry, part=VerifyPart(index=1, total=2), receipt_path=old_receipt
+        )
     assert not old_receipt.exists()
 
 
-def test_join_fails_on_mixed_or_mismatched_smolquint_version(tmp_path: Path) -> None:
+def test_cli_malformed_toml_with_spec_as_receipt_leaves_spec_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed smolquint.toml plus a spec as --receipt leaves the spec intact (exits 3)."""
+    project = _make_import_project(tmp_path / "proj")
+    case_variant = project / "specs" / "Counter.qnt"
+    if not case_variant.exists():
+        case_variant.write_text("module CounterVariant {\n  val ok = true\n}\n", encoding="utf-8")
+    (project / CONFIG_FILENAME).write_text("broken = [toml\n", encoding="utf-8")
+    spec_before = (project / "specs" / "counter.qnt").read_bytes()
+    case_before = case_variant.read_bytes()
+
+    monkeypatch.chdir(project)
+    for target, expected_bytes in (
+        (project / "specs" / "counter.qnt", spec_before),
+        (case_variant, case_before),
+    ):
+        cli_res = _cli_runner().invoke(
+            cli_module.app,
+            ["verify", "--part", "1/2", "--receipt", str(target)],
+            prog_name="smolquint",
+        )
+        assert cli_res.exit_code == VERIFY_EXIT_TOOL_ERROR
+        assert target.read_bytes() == expected_bytes
+
+
+@pytest.mark.anyio
+async def test_join_fails_on_mixed_or_mismatched_smolquint_version(tmp_path: Path) -> None:
     """Join requires every receipt's `smolquint_version` to match each other and the runner."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
-    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
 
     # Case A: mixed smolquint_version across receipts with identical config & pin_set hashes.
     d2 = json.loads(p2.read_text(encoding="utf-8"))
@@ -2086,7 +2184,10 @@ def test_join_fails_on_mixed_or_mismatched_smolquint_version(tmp_path: Path) -> 
     assert any("smolquint version mismatch" in msg for msg in stale_ver_report.issues)
 
 
-def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(
+    tmp_path: Path,
+) -> None:
     """Cover invalid mutant headers, non-instance properties, non-bool reached, and null target."""
     pins, payloads = _test_pin_set()
 
@@ -2098,7 +2199,7 @@ def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(tmp_pa
     )
     rt1, _, _, _ = _make_runtime(tmp_path / "r1", pins=pins, payloads=payloads)
     r1 = tmp_path / "bad-hdr.json"
-    rep1 = run_verify(bad_hdr_proj, rt1, part=VerifyPart(index=1, total=1), receipt_path=r1)
+    rep1 = await run_verify(bad_hdr_proj, rt1, part=VerifyPart(index=1, total=1), receipt_path=r1)
     assert rep1.exit_code == VERIFY_EXIT_TOOL_ERROR
     j1 = join_verify_receipts(bad_hdr_proj, [r1], pins=pins)
     assert j1.exit_code == VERIFY_EXIT_TOOL_ERROR
@@ -2112,7 +2213,7 @@ def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(tmp_pa
     )
     rt2, _, _, _ = _make_runtime(tmp_path / "r2", pins=pins, payloads=payloads)
     r2 = tmp_path / "unk-prop.json"
-    rep2 = run_verify(unk_prop_proj, rt2, part=VerifyPart(index=1, total=1), receipt_path=r2)
+    rep2 = await run_verify(unk_prop_proj, rt2, part=VerifyPart(index=1, total=1), receipt_path=r2)
     assert rep2.exit_code == VERIFY_EXIT_TOOL_ERROR
     j2 = join_verify_receipts(unk_prop_proj, [r2], pins=pins)
     assert j2.exit_code == VERIFY_EXIT_TOOL_ERROR
@@ -2153,26 +2254,29 @@ def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(tmp_pa
         load_verify_receipt(p_null)
 
 
-def test_stale_receipt_removed_before_config_loading_and_import_scan(
+def test_cli_stale_receipt_removed_before_import_scan_sigterm(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SIGTERM during config loading or import scan never leaves a previous passing receipt."""
+    """SIGTERM during CLI import scan never leaves a previous passing receipt."""
     project = _make_import_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
     receipt_path = tmp_path / "part-1.json"
 
-    # 1. Produce an initial passing receipt, then raise SIGTERM during the import scan.
+    monkeypatch.chdir(project)
     rt1, _, _, _ = _make_runtime(tmp_path / "init1", pins=pins, payloads=payloads)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt1)
     assert (
-        run_verify(
-            project, rt1, part=VerifyPart(index=1, total=2), receipt_path=receipt_path
-        ).exit_code
+        _cli_runner()
+        .invoke(
+            cli_module.app,
+            ["verify", "--part", "1/2", "--receipt", str(receipt_path)],
+            prog_name="smolquint",
+        )
+        .exit_code
         == VERIFY_EXIT_OK
     )
     assert receipt_path.is_file()
-
-    monkeypatch.chdir(project)
 
     def sigterm_in_import_scan(*_args: object, **_kwargs: object) -> frozenset[Path]:
         os.kill(os.getpid(), signal.SIGTERM)
@@ -2191,24 +2295,46 @@ def test_stale_receipt_removed_before_config_loading_and_import_scan(
     assert "SIGTERM" in res.stderr
     assert not receipt_path.exists()
 
-    # 2. Produce another passing receipt, then raise SIGTERM during load_config.
+
+@pytest.mark.anyio
+async def test_stale_receipt_removed_before_config_loading_sigterm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM during `load_config` never leaves a previous passing receipt on both backends."""
+    project = _make_import_project(tmp_path / "proj")
+    pins, payloads = _test_pin_set()
+    receipt_path = tmp_path / "part-1.json"
+
     rt2, _, _, _ = _make_runtime(tmp_path / "init2", pins=pins, payloads=payloads)
-    run_verify(project, rt2, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
+    await run_verify(project, rt2, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
     assert receipt_path.is_file()
 
-    def sigterm_in_load_config(*_args: object, **_kwargs: object) -> object:
+    def sigterm_in_load_config(path: Path) -> object:
         os.kill(os.getpid(), signal.SIGTERM)
-        return None
+        return load_config(path)
 
     rt3, _, _, _ = _make_runtime(tmp_path / "cfg-cancel", pins=pins, payloads=payloads)
     with monkeypatch.context() as mp:
         mp.setattr(workflows_module, "load_config", sigterm_in_load_config)
-        with pytest.raises(CancellationError, match="SIGTERM"):
-            run_verify(project, rt3, part=VerifyPart(index=1, total=2), receipt_path=receipt_path)
+        with pytest.raises(CommandCancelledError, match="SIGTERM"):
+            await cli_module.run_command_async(
+                lambda ctx: run_verify(
+                    project,
+                    rt3,
+                    part=VerifyPart(index=1, total=2),
+                    receipt_path=receipt_path,
+                    command_ctx=ctx,
+                ),
+                command_label="Verification",
+            )
     assert not receipt_path.exists()
 
 
-def test_mid_run_spec_edit_binds_receipt_to_pre_run_hash_so_join_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_mid_run_spec_edit_binds_receipt_to_pre_run_hash_so_join_fails(
+    tmp_path: Path,
+) -> None:
     """Editing a spec while checks run cannot rebind the receipt to the edited bytes."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
@@ -2235,7 +2361,7 @@ def test_mid_run_spec_edit_binds_receipt_to_pre_run_hash_so_join_fails(tmp_path:
         payloads=payloads,
         runner=_SplitVerifyFakeRunner(edit_spec_mid_check),
     )
-    rep1 = run_verify(project, rt1, part=VerifyPart(index=1, total=2), receipt_path=p1)
+    rep1 = await run_verify(project, rt1, part=VerifyPart(index=1, total=2), receipt_path=p1)
     assert rep1.exit_code == VERIFY_EXIT_OK
     assert edited
 
@@ -2247,13 +2373,14 @@ def test_mid_run_spec_edit_binds_receipt_to_pre_run_hash_so_join_fails(tmp_path:
 
     # Joining against the edited checkout must fail with Config mismatch.
     rt2, _, _, _ = _make_runtime(tmp_path / "r2", pins=pins, payloads=payloads)
-    run_verify(project, rt2, part=VerifyPart(index=2, total=2), receipt_path=p2)
+    await run_verify(project, rt2, part=VerifyPart(index=2, total=2), receipt_path=p2)
     joined = join_verify_receipts(project, [p1, p2], pins=pins)
     assert joined.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert any("Config mismatch" in msg for msg in joined.issues)
 
 
-def test_swapping_configured_symlink_targets_changes_config_hash_and_fails_join(
+@pytest.mark.anyio
+async def test_swapping_configured_symlink_targets_changes_config_hash_and_fails_join(
     tmp_path: Path,
 ) -> None:
     """Source hashes are keyed by configured/discovered relative path, not only target sets."""
@@ -2333,7 +2460,7 @@ def test_swapping_configured_symlink_targets_changes_config_hash_and_fails_join(
 
     pins, payloads = _test_pin_set()
     base_hash = compute_config_hash(load_config(project))
-    p1, p2 = _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
+    p1, p2 = await _generate_two_valid_receipts(tmp_path / "r", project, pins, payloads)
     assert join_verify_receipts(project, [p1, p2], pins=pins).exit_code == VERIFY_EXIT_OK
 
     def _swap_symlinks(a: Path, b: Path) -> None:
@@ -2354,7 +2481,10 @@ def test_swapping_configured_symlink_targets_changes_config_hash_and_fails_join(
             _swap_symlinks(first, second)
 
 
-def test_quint_import_discovery_preserves_double_slash_in_quoted_paths(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_quint_import_discovery_preserves_double_slash_in_quoted_paths(
+    tmp_path: Path,
+) -> None:
     """Comments are stripped only outside string literals so `./lib//base` is discovered."""
     project = tmp_path / "proj"
     (project / "specs" / "lib").mkdir(parents=True)
@@ -2435,7 +2565,9 @@ def test_quint_import_discovery_preserves_double_slash_in_quoted_paths(tmp_path:
     rt, _, _, _ = _make_runtime(tmp_path / "run", pins=pins, payloads=payloads)
     rt = replace(rt, patch_applier=UnifiedDiffPatchApplier())
     receipt_path = tmp_path / "part-1.json"
-    rep = run_verify(project, rt, part=VerifyPart(index=1, total=1), receipt_path=receipt_path)
+    rep = await run_verify(
+        project, rt, part=VerifyPart(index=1, total=1), receipt_path=receipt_path
+    )
     assert rep.exit_code == VERIFY_EXIT_OK
 
     (project / "specs" / "lib" / "base.qnt").write_text(
