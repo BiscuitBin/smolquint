@@ -1194,7 +1194,10 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
         "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
         "sock.bind(('127.0.0.1', port))\n"
         "sock.listen(5)\n"
-        f"pathlib.Path({str(server_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        # Publish the PID atomically: smolquint may SIGKILL the server mid-write.
+        f"pathlib.Path({str(server_pid_file)!r} + '.tmp').write_text(str(os.getpid()), "
+        "encoding='utf-8')\n"
+        f"os.replace({str(server_pid_file)!r} + '.tmp', {str(server_pid_file)!r})\n"
         "time.sleep(60)\n"
     ).encode()
 
@@ -1208,8 +1211,9 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
         "time.sleep(60)'\n"
         "    child = subprocess.Popen([sys.executable, '-I', '-c', desc], "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"    pathlib.Path({str(quint_desc_pid_file)!r}).write_text("
+        f"    pathlib.Path({str(quint_desc_pid_file)!r} + '.tmp').write_text("
         "str(child.pid), encoding='utf-8')\n"
+        f"    os.replace({str(quint_desc_pid_file)!r} + '.tmp', {str(quint_desc_pid_file)!r})\n"
         f"    os.kill({parent_pid}, signal.SIGTERM)\n"
         "    time.sleep(60)\n"
         "inv = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--invariant='))\n"
