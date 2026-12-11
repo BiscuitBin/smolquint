@@ -125,23 +125,28 @@
 --   - Reusable Studio capability check: allows Studio only on macOS arm64 with
 --     hardware virtualization available, and refuses clearly otherwise so later
 --     Studio commands can reuse it directly.
---   - Structured concurrency contract (decision 0024): every async CLI command
---     enters the single `run_command` boundary (`anyio.run(..., backend="asyncio")`)
---     in `cli.py` (tested on both asyncio and trio), owns every child process
---     in a scope with shielded time-bounded process-group teardown, keeps one
---     `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` active across execution
---     and teardown, uses task groups under deadline scopes for waiting, runs
---     blocking disk work (and transitional synchronous cache calls in `check`,
---     `quint`, and `verify`) in limited `anyio.to_thread.run_sync` workers never
---     abandoned on cancel (with non-blocking cancellable `flock` back-off once
---     the cache migrates), keeps pure logic synchronous, provides an async
---     process core (`AsyncProcessRunner`, `AsyncManagedProcess`, async
---     `owns_tcp_port` via `/proc` or time-bounded AnyIO `lsof`, and
---     `FakeAsyncProcessRunner`) beside the unchanged sync runner during
---     migration, runs `smolquint check`, `smolquint quint`, `smolquint verify`,
---     `verify --part`, and `verify join` async end to end through `run_command`
---     on the async runner, and preserves sequential checks, exit codes,
---     messages, and receipts.
+--   - Structured concurrency contract (decisions 0024, 0025): every async CLI
+--     command enters the single `run_command` boundary (`anyio.run(...,
+--     backend="asyncio")`) in `cli.py` (tested on both asyncio and trio), owns
+--     every child process in a scope with shielded time-bounded process-group
+--     teardown, keeps one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)`
+--     active across execution and teardown (promptly cancelling slow downloads
+--     and artifact lock waits with no second signal needed), uses task groups
+--     under deadline scopes for waiting, streams artifact downloads via
+--     `httpx2.AsyncClient` (HTTPS only, TLS 1.2+, HTTPS-only redirects,
+--     chunked temporary-file writes cleaned up on mid-download cancel),
+--     serializes per-artifact mutations via cancellable non-blocking `flock`
+--     with `anyio.sleep` back-off, runs heavy blocking disk work (SHA-256
+--     hashing and archive extraction inside `ToolCache`) in limited
+--     `anyio.to_thread.run_sync` workers never abandoned on cancel, keeps pure
+--     logic synchronous, provides an async process core (`AsyncProcessRunner`,
+--     `AsyncManagedProcess`, async `owns_tcp_port` via `/proc` or time-bounded
+--     AnyIO `lsof`, and `FakeAsyncProcessRunner`) beside the unchanged sync
+--     runner during migration, runs `smolquint check`, `smolquint quint`,
+--     `smolquint doctor`, `smolquint verify`, `verify --part`, and `verify
+--     join` async end to end through `run_command` on the async runner and
+--     async cache, and preserves sequential checks, exit codes, messages, and
+--     receipts.
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
@@ -685,6 +690,16 @@ entity ArtifactLockWait {
     cancellable_backoff: Boolean
 }
 
+-- An async artifact download performed over HTTPS with `httpx2.AsyncClient`.
+entity AsyncArtifactDownload {
+    command_run: AsyncCommandRun
+    https_only: Boolean
+    tls_1_2_or_later: Boolean
+    https_only_redirects: Boolean
+    streamed_to_temp_file: Boolean
+    no_partial_on_cancel: Boolean
+}
+
 -- Pure domain logic (config, parsing, receipts, patch application) kept
 -- synchronous outside the async I/O layer.
 entity PureLogicBoundary {
@@ -929,10 +944,15 @@ rule DownloadPinnedQuintSucceeds {
     ensures: cache.download_count = cache.download_count + 1
 
     @guidance
-        -- Downloads the pinned Quint binary into a private staging file in the
-        -- per-user cache, verifies its SHA-256 against the shipped pin, marks
-        -- it executable, and atomically moves it into the version+checksum
-        -- cache path. Nothing is written into the project or worktree.
+        -- Serializes per-artifact mutations under a cancellable non-blocking
+        -- `fcntl.flock` lock with `anyio.sleep` back-off, streams the pinned
+        -- Quint binary over HTTPS (TLS 1.2+, HTTPS-only redirects) via
+        -- `httpx2.AsyncClient` into a private staging file in the per-user
+        -- cache, verifies its SHA-256 against the shipped pin on a limited
+        -- non-abandoned worker thread, marks it executable, and atomically
+        -- moves it into the version+checksum cache path. Mid-download
+        -- cancellation cleans up staging leaving no partial artifact. Nothing
+        -- is written into the project or worktree.
 }
 
 rule DownloadPinnedQuintChecksumMismatch {
@@ -979,16 +999,19 @@ rule DownloadPinnedEvaluatorSucceeds {
     ensures: eval_cache.download_count = eval_cache.download_count + 1
 
     @guidance
-        -- Serializes per-artifact cache mutations under an exclusive
-        -- `fcntl.flock` lock, downloads the pinned Rust evaluator archive into
-        -- private staging, verifies its SHA-256 before extraction, extracts it
+        -- Serializes per-artifact cache mutations under a cancellable
+        -- non-blocking `fcntl.flock` lock with `anyio.sleep` back-off, streams
+        -- the pinned Rust evaluator archive over HTTPS (TLS 1.2+, HTTPS-only
+        -- redirects) via `httpx2.AsyncClient` into private staging, verifies
+        -- its SHA-256 and extracts it on limited non-abandoned worker threads
         -- under the single archive safety policy (rejecting absolute paths,
         -- `..`, escaping symlinks via `os.path.realpath` containment, hard
         -- links, and device/FIFO members while keeping executable bits),
         -- verifies `quint_evaluator` is present and executable, records its
         -- complete manifest (directories, file digests, and symlinks), and
-        -- atomically moves the directory into the per-user cache. Nothing is
-        -- written into the project tree.
+        -- atomically moves the directory into the per-user cache. Mid-download
+        -- cancellation cleans up staging leaving no partial artifact. Nothing
+        -- is written into the project tree.
 }
 
 rule DownloadPinnedEvaluatorChecksumMismatch {
@@ -1215,9 +1238,9 @@ rule CheckPassesWhenAllSpecsAndTestsPass {
         -- target sequentially through the `cli.py` `run_command` AnyIO
         -- boundary on `AsyncProcessRunner`, using the same cleared child
         -- environment (`PATH`, `HOME`, `TMPDIR`, and the project's
-        -- pre-populated `QUINT_HOME`). Until the cache migrates onto AnyIO,
-        -- tool-cache setup runs through `anyio.to_thread.run_sync` with the
-        -- runner's `CapacityLimiter` and is never abandoned on cancel.
+        -- pre-populated `QUINT_HOME`). Tool-cache setup runs natively async
+        -- via `ToolCache` and `HttpxDownloader`, using the runner's
+        -- `CapacityLimiter` for non-abandoned hashing and extraction workers.
         -- Subsequent runs with valid cached tools — including across
         -- installation routes — reuse the per-user cache completely offline
         -- without downloading again.
@@ -1324,14 +1347,17 @@ rule CheckInterruptedStopsChildGroup {
         -- and non-blocking post-body signal draining, restoring prior host
         -- signal dispositions on exit. Inherited `SIG_IGN` dispositions (such
         -- as `nohup`) remain ignored. When a handled signal arrives (including
-        -- right as the command finishes), the boundary cancels the command
-        -- scope, allows shielded time-bounded process-group teardown
+        -- while blocked on a slow download, waiting for an artifact lock held
+        -- by another process, or right as the command finishes, with no second
+        -- signal needed), the boundary cancels the command scope promptly,
+        -- aborts any in-flight download or lock wait leaving no partial
+        -- artifact, allows shielded time-bounded process-group teardown
         -- (`SIGTERM` -> `SIGKILL`) to finish for any active Quint child
-        -- process group, awaits any in-flight limited `to_thread` cache worker
-        -- without abandoning it, drains all pending deliveries before closing
-        -- the receiver, writes `Error: Check interrupted by <SIG>.` to stderr
-        -- (preserving the interrupt even if `on_cancel` cleanup fails), and
-        -- exits with `128 + signal` (`130`/`143`/`129`).
+        -- process group, awaits any in-flight limited hashing or extraction
+        -- worker without abandoning it, drains all pending deliveries before
+        -- closing the receiver, writes `Error: Check interrupted by <SIG>.` to
+        -- stderr (preserving the interrupt even if `on_cancel` cleanup fails),
+        -- and exits with `128 + signal` (`130`/`143`/`129`).
 }
 
 rule RunQuintPassthroughSucceeds {
@@ -1352,8 +1378,8 @@ rule RunQuintPassthroughSucceeds {
 
     @guidance
         -- Runs through the `cli.py` `run_command` AnyIO boundary (preparing the
-        -- pinned Quint binary and managed `QUINT_HOME` via limited
-        -- `anyio.to_thread.run_sync` until cache migration). Enforces one
+        -- pinned Quint binary and managed `QUINT_HOME` natively via async
+        -- `ToolCache` and `HttpxDownloader`). Enforces one
         -- atomic spawn decision point: settles pending signals before commit
         -- (cancelling without spawning Quint if a signal arrived before the
         -- decision point), then synchronously installs a buffering signal
@@ -1490,13 +1516,14 @@ rule QuintInterruptedBeforeChildSpawns {
 
     @guidance
         -- When `SIGINT`, `SIGTERM`, or `SIGHUP` (not inherited as `SIG_IGN`)
-        -- arrives before the single spawn decision point (during setup,
-        -- toolchain preparation, or pre-spawn signal settlement), the command
-        -- boundary cancels the command scope synchronously, awaits any
-        -- in-flight limited `to_thread` cache worker without abandoning it,
-        -- skips spawning Quint completely, writes
-        -- `Error: Quint interrupted by <SIG>.` to stderr, restores prior host
-        -- signal dispositions, and exits with `128 + signal`.
+        -- arrives before the single spawn decision point (during setup, a slow
+        -- download, an artifact lock wait, or pre-spawn signal settlement,
+        -- with no second signal needed), the command boundary cancels the
+        -- command scope promptly, aborts the download or lock wait leaving no
+        -- partial artifact, awaits any in-flight limited hashing or extraction
+        -- worker without abandoning it, skips spawning Quint completely,
+        -- writes `Error: Quint interrupted by <SIG>.` to stderr, restores
+        -- prior host signal dispositions, and exits with `128 + signal`.
 }
 
 rule DoctorReportsSupportedHost {
@@ -1527,10 +1554,11 @@ rule DoctorReportsSupportedHost {
         -- Runs async through the `cli.py` `run_command` AnyIO boundary
         -- (settling signals before rendering human or JSON output inside the
         -- boundary). Read-only inspection: never downloads binaries or mutates
-        -- the cache or working directory, and inspects cached paths
-        -- sequentially via limited non-abandoned `anyio.to_thread.run_sync`
-        -- workers (taking the `CapacityLimiter` from the async runner until
-        -- cache migration) using non-blocking checks (`lstat` regular-file
+        -- the cache or working directory, never blocks on an artifact lock,
+        -- and inspects cached paths sequentially via async `ToolCache.inspect`
+        -- (whose SHA-256 hashing runs on limited non-abandoned
+        -- `anyio.to_thread.run_sync` workers taking the `CapacityLimiter` from
+        -- the async runner) using non-blocking checks (`lstat` regular-file
         -- check plus `O_NOFOLLOW | O_NONBLOCK` and `fstat`) so FIFOs or
         -- symlinks are reported as `corrupt` without blocking. Reports
         -- platform, virtualization availability via the async probe seam
@@ -1620,14 +1648,15 @@ rule DoctorInterruptedStopsProbe {
 
     @guidance
         -- When `SIGINT`, `SIGTERM`, or `SIGHUP` arrives while `smolquint doctor`
-        -- is running (including right before report rendering), the `cli.py`
+        -- is running (during probe execution, cache inspection, or right before
+        -- report rendering, with no second signal needed), the `cli.py`
         -- `run_command` boundary cancels the command scope, allows shielded
         -- time-bounded process-group teardown (`SIGTERM` -> `SIGKILL`) to
         -- finish for any active probe child process group, awaits any
-        -- in-flight limited `to_thread` cache inspection without abandoning
-        -- it, drains pending signal deliveries, emits nothing to stdout,
-        -- writes `Error: Doctor interrupted by <SIG>.` to stderr, and exits
-        -- with `128 + signal` (`130`/`143`/`129`).
+        -- in-flight limited `ToolCache.inspect` hashing worker without
+        -- abandoning it, drains pending signal deliveries, emits nothing to
+        -- stdout, writes `Error: Doctor interrupted by <SIG>.` to stderr, and
+        -- exits with `128 + signal` (`130`/`143`/`129`).
 }
 
 rule EvaluateStudioCapabilityAllowed {
@@ -1786,12 +1815,15 @@ rule VerifyStopsServerOnInterruption {
     @guidance
         -- Runs inside the single AnyIO command boundary
         -- (`open_signal_receiver(SIGINT, SIGTERM, SIGHUP)`). When a signal
-        -- arrives, the receiver records the signal and active `check_id` and
-        -- cancels the command scope; scope-owned Quint and Apalache process
-        -- groups tear down inside finite shielded cancel scopes (`SIGTERM`
-        -- then `SIGKILL`) before synchronous temporary-directory cleanup,
-        -- reporting the cancelling signal and active `check_id` (when a check
-        -- is running) to stderr, and exiting with exit code 3.
+        -- arrives — including while blocked on a slow download or waiting for
+        -- an artifact lock held by another process, with no second signal
+        -- needed — the receiver records the signal and active `check_id` and
+        -- cancels the command scope; in-flight downloads and lock waits stop
+        -- promptly leaving no partial artifact, scope-owned Quint and Apalache
+        -- process groups tear down inside finite shielded cancel scopes
+        -- (`SIGTERM` then `SIGKILL`) before synchronous temporary-directory
+        -- cleanup, reporting the cancelling signal and active `check_id` (when
+        -- a check is running) to stderr, and exiting with exit code 3.
 }
 
 rule VerifyPassesWhenAllInstancesHold {
@@ -2843,7 +2875,33 @@ rule AcquireArtifactLock {
 
     @guidance
         -- Cache-populating commands acquire per-artifact locks with
-        -- non-blocking `flock` and cancellable `anyio.sleep` back-off.
+        -- non-blocking `flock` and cancellable `anyio.sleep` back-off, so a
+        -- waiter cancels promptly on `SIGINT`, `SIGTERM`, or `SIGHUP` while
+        -- another process holds the lock without releasing the holder's lock.
+}
+
+rule StreamArtifactDownload {
+    when: CommandDownloadsArtifact(command_run)
+    requires:
+        command_run.command_kind = cmd_check
+        or command_run.command_kind = cmd_quint
+        or command_run.command_kind = cmd_verify
+        or command_run.command_kind = cmd_verify_part
+    ensures: AsyncArtifactDownload.created(
+        command_run: command_run,
+        https_only: true,
+        tls_1_2_or_later: true,
+        https_only_redirects: true,
+        streamed_to_temp_file: true,
+        no_partial_on_cancel: true
+    )
+
+    @guidance
+        -- `HttpxDownloader` uses `httpx2.AsyncClient` with TLS 1.2 or later,
+        -- rejects non-HTTPS URLs and non-HTTPS redirect targets before
+        -- following them, streams chunks into a private temporary file in
+        -- staging, and removes the temporary file without publishing on
+        -- failure or mid-download cancellation (decision 0025).
 }
 
 rule ExecutePureDomainLogic {
@@ -3053,6 +3111,15 @@ invariant ArtifactLockCancellableNonBlocking {
         l.non_blocking_flock and l.cancellable_backoff
 }
 
+invariant ArtifactDownloadHttpsTls12ChunkedAndCleanOnCancel {
+    for d in AsyncArtifactDownloads:
+        d.https_only
+        and d.tls_1_2_or_later
+        and d.https_only_redirects
+        and d.streamed_to_temp_file
+        and d.no_partial_on_cancel
+}
+
 invariant PureLogicStaysSynchronous {
     for p in PureLogicBoundaries:
         p.synchronous_only
@@ -3116,6 +3183,7 @@ surface CliCommands {
         CommandRunsStructuredWait(command_run)
         CommandOffloadsDiskWork(command_run)
         CommandAcquiresArtifactLock(command_run)
+        CommandDownloadsArtifact(command_run)
         CommandRunsPureLogic(command_run)
 
     @guarantee EqualInstallRoutes
@@ -3149,16 +3217,22 @@ surface CliCommands {
         -- `smolquint check`, `smolquint quint`, and `smolquint verify` refuse
         -- cache directories resolving inside the project root, use only the
         -- single release-shipped pin set (Quint, Rust evaluator, Temurin 21
-        -- JRE, and Apalache for macOS arm64 and Linux x86_64), verify
-        -- downloads by SHA-256 and safe archive extraction (through the single
-        -- locked `ToolCache.ensure_archive` path) before use without leaving a
-        -- usable file on mismatch or invalid archive, recover corrupt or
-        -- non-regular cached entries by removing and re-downloading, reuse
-        -- valid cached (or concurrently published) entries, wrap cache
-        -- filesystem errors (staging, locks, `QUINT_HOME` linking, path
-        -- resolution) in `CacheError` so `verify` exits 3 and `check`/`quint`
-        -- report them cleanly, and store downloads and managed `QUINT_HOME`
-        -- only in the per-user cache.
+        -- JRE, and Apalache for macOS arm64 and Linux x86_64), serialize
+        -- per-artifact cache mutations with cancellable non-blocking
+        -- `fcntl.flock` and `anyio.sleep` back-off, stream downloads over
+        -- HTTPS (TLS 1.2+, HTTPS-only redirects) via `httpx2.AsyncClient` into
+        -- private temporary staging files (leaving no partial artifact or
+        -- staging file on mismatch, invalid archive, or mid-download
+        -- cancellation), verify downloads by SHA-256 and safe archive
+        -- extraction (through the single locked `ToolCache.ensure_archive`
+        -- path, offloading hashing and extraction onto limited non-abandoned
+        -- worker threads) before use, recover corrupt or non-regular cached
+        -- entries by removing and re-downloading, reuse valid cached (or
+        -- concurrently published) entries, wrap cache filesystem errors
+        -- (staging, locks, `QUINT_HOME` linking, path resolution) in
+        -- `CacheError` so `verify` exits 3 and `check`/`quint` report them
+        -- cleanly, and store downloads and managed `QUINT_HOME` only in the
+        -- per-user cache (decisions 0013, 0015, 0024, 0025).
 
     @guarantee EvaluatorPreinstalledInQuintHome
         -- Before every managed or passthrough Quint invocation, the pinned
@@ -3328,9 +3402,9 @@ surface CliCommands {
         -- boundary (settling signals before rendering human or JSON output
         -- inside the boundary, and tearing down any active probe process group
         -- on `SIGINT`/`SIGTERM`/`SIGHUP`), is read-only (never downloads or
-        -- modifies files, never blocks on a FIFO at a cache path, and offloads
-        -- sequential `ToolCache.inspect` hashing onto limited non-abandoned
-        -- worker threads until cache migration), works outside a project,
+        -- modifies files, never blocks on a FIFO or artifact lock, and inspects
+        -- cached pins via async `ToolCache.inspect` whose hashing runs on
+        -- limited non-abandoned worker threads), works outside a project,
         -- enforces virtualization probe timeouts with AnyIO cancel scopes,
         -- always prints a report when not interrupted (best-effort cache
         -- resolution on unsupported hosts; tool state `error` with reason and
@@ -3361,21 +3435,29 @@ surface CliCommands {
         -- `open_signal_receiver` active across execution, report emission,
         -- teardown, and non-blocking post-body signal draining (leaving zero
         -- unconsumed signals on close and restoring prior host signal
-        -- dispositions on exit; cancelling the command scope for `check` with
-        -- exit 128+signal and `Error: Check interrupted by <SIG>.`, for
-        -- `verify`/`verify --part`/`verify join` with exit 3, active check id,
+        -- dispositions on exit; cancelling the command scope promptly —
+        -- including while blocked on a slow download or waiting for an
+        -- artifact lock held by another process, with no second signal needed —
+        -- for `check` and `doctor` with exit 128+signal and
+        -- `Error: <Label> interrupted by <SIG>.`, for `verify`/`verify
+        -- --part`/`verify join` with exit 3, active check id,
         -- `settle_signals()` before receipt writes and rendering, and partial
         -- receipt removal via `on_cancel`, keeping the interrupt primary even
-        -- if `on_cancel` fails, and forwarding to the child process group for
-        -- `quint` passthrough with exit 128+signal), uses task groups under
-        -- deadline scopes for waiting and supervision, runs blocking disk work
-        -- (and `check`/`quint`/`verify`'s transitional synchronous cache access
-        -- until cache migration) in limited `anyio.to_thread.run_sync` workers
-        -- taking the `CapacityLimiter` from the async runner and never
-        -- abandoned on cancel (with cancellable non-blocking `flock` back-off
-        -- for artifact locks once migrated), keeps pure logic synchronous, and
-        -- preserves sequential checks, exit codes, messages, and receipts
-        -- (decisions 0024, 0027, 0030).
+        -- if `on_cancel` fails, and for `quint` passthrough cancelling cleanly
+        -- before spawn with exit 128+signal or forwarding to the child process
+        -- group once spawned), uses task groups under deadline scopes for
+        -- waiting and supervision, streams downloads asynchronously via
+        -- `httpx2.AsyncClient` (HTTPS-only, TLS 1.2+, HTTPS-only redirects,
+        -- chunked writes to a private temporary file, atomic cleanup leaving
+        -- no partial artifact on mid-download cancel), acquires per-artifact
+        -- locks with non-blocking `flock` and cancellable `anyio.sleep`
+        -- back-off, runs heavy blocking disk work (SHA-256 hashing and archive
+        -- extraction inside `ToolCache`, with no `to_thread` cache bridges in
+        -- callers) in limited `anyio.to_thread.run_sync` workers taking the
+        -- `CapacityLimiter` from the async runner and never abandoned on
+        -- cancel, keeps pure logic synchronous, and preserves sequential
+        -- checks, exit codes, messages, and receipts (decisions 0024, 0025,
+        -- 0027, 0030).
 
     @guarantee AsyncProcessCoreContract
         -- The async process seam (`AsyncProcessRunner` and `AsyncManagedProcess`)
@@ -3766,4 +3848,17 @@ surface PureLogicBoundaryView {
     exposes:
         boundary.command_run
         boundary.synchronous_only
+}
+
+surface AsyncArtifactDownloadView {
+    facing operator: Operator
+    context download: AsyncArtifactDownload where command_run.operator = operator
+
+    exposes:
+        download.command_run
+        download.https_only
+        download.tls_1_2_or_later
+        download.https_only_redirects
+        download.streamed_to_temp_file
+        download.no_partial_on_cancel
 }

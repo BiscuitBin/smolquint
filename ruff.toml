@@ -43,17 +43,11 @@ ban-relative-imports = "all"
 
 # Legacy banned-API allowlist (decision 0024). Each entry names the ticket that
 # removes it; ticket 08 empties this section.
-"src/smolquint/download.py" = [
-  "TID251", # Legacy UrllibDownloader; removed by ticket 07.
-]
 "src/smolquint/process.py" = [
   "TID251", # Legacy sync SubprocessRunner and signal machinery; removed by ticket 08.
 ]
-"tests/test_cache.py" = [
-  "TID251", # Legacy threading lock-contention tests; removed by ticket 07.
-]
 "tests/test_seams.py" = [
-  "TID251", # Legacy UrllibDownloader/SubprocessRunner tests; removed by ticket 08 (urllib in ticket 07).
+  "TID251", # Legacy SubprocessRunner tests; removed by ticket 08.
 ]
 "tests/git_helpers.py" = [
   "TID251", # Legacy subprocess git test helper; removed by ticket 08.

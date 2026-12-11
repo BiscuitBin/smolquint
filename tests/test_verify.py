@@ -1395,9 +1395,10 @@ def test_cli_verify_cancellation_during_tool_preparation_exits_3(
     pins, payloads = _test_verify_pin_set()
 
     class _SigtermDownloader:
-        def download(self, url: str, destination: Path) -> None:
-            destination.write_bytes(payloads[url])
+        async def download(self, url: str, destination: Path) -> None:
+            destination.write_bytes(payloads[url])  # noqa: ASYNC240  Small test payload.
             os.kill(os.getpid(), signal.SIGTERM)
+            await anyio.sleep(0)  # noqa: ASYNC115  Yield for signal watcher delivery.
 
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
@@ -1896,9 +1897,10 @@ def test_cli_verify_sighup_during_download_exits_3(
     pins, payloads = _test_verify_pin_set()
 
     class _SighupDownloader:
-        def download(self, url: str, destination: Path) -> None:
-            destination.write_bytes(payloads[url])
+        async def download(self, url: str, destination: Path) -> None:
+            destination.write_bytes(payloads[url])  # noqa: ASYNC240  Small test payload.
             os.kill(os.getpid(), signal.SIGHUP)
+            await anyio.sleep(0)  # noqa: ASYNC115  Yield for signal watcher delivery.
 
     hup_rt = Runtime(
         platform=Platform.LINUX_X86_64,

@@ -1,23 +1,17 @@
 # Copyright 2026 Steven Cutting
-"""Offline tests for the downloader and process-runner seams and their fakes."""
+"""Offline tests for the legacy process-runner seam and its fakes."""
 
-import io
 import os
 import signal
 import socket
 import sys
 import time
-import urllib.error
-import urllib.request
-from http.client import HTTPMessage
 from pathlib import Path
-from typing import Self
 
 import pytest
 
-from smolquint.download import HttpsOnlyRedirectHandler, UrllibDownloader
-from smolquint.errors import DownloadError, ToolExecutionError
-from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner
+from smolquint.errors import ToolExecutionError
+from smolquint.fakes import FakePortAllocator, FakeProcessRunner
 from smolquint.process import (
     CancellationError,
     LoopbackPortAllocator,
@@ -33,46 +27,6 @@ from smolquint.process import (
 )
 
 EXPECTED_NONZERO_RC = 7
-REDIRECT_CODE = 302
-
-
-class _StubResponse:
-    """Minimal context-managed response stream for offline UrllibDownloader tests."""
-
-    def __init__(self, payload: bytes) -> None:
-        self._buf = io.BytesIO(payload)
-
-    def read(self, size: int = -1) -> bytes:
-        return self._buf.read(size)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        self._buf.close()
-
-
-class _StubOpener(urllib.request.OpenerDirector):
-    """OpenerDirector stub that records requests and returns a fixed payload or raises."""
-
-    def __init__(self, payload: bytes | None = None, *, failure: Exception | None = None) -> None:
-        super().__init__()
-        self.payload = payload or b""
-        self.failure = failure
-        self.requests: list[urllib.request.Request] = []
-
-    def open(  # type: ignore[override]
-        self,
-        fullurl: str | urllib.request.Request,
-        data: bytes | None = None,
-        timeout: float | None = None,
-    ) -> _StubResponse:
-        del data, timeout
-        assert isinstance(fullurl, urllib.request.Request)
-        self.requests.append(fullurl)
-        if self.failure is not None:
-            raise self.failure
-        return _StubResponse(self.payload)
 
 
 def _assert_process_gone(pid: int, *, timeout_seconds: float = 5.0) -> None:
@@ -89,74 +43,6 @@ def _assert_process_gone(pid: int, *, timeout_seconds: float = 5.0) -> None:
             return
         assert time.monotonic() < deadline, f"process {pid} still exists"  # pragma: no branch
         time.sleep(0.02)
-
-
-@pytest.mark.parametrize("bad_url", ["http://example.com/a", "file:///etc/passwd", "ftp://x/y"])
-def test_urllib_downloader_rejects_non_https_urls(tmp_path: Path, bad_url: str) -> None:
-    """UrllibDownloader refuses any URL whose scheme is not `https`."""
-    downloader = UrllibDownloader(opener=_StubOpener(b"never"))
-
-    with pytest.raises(DownloadError, match="HTTPS"):
-        downloader.download(bad_url, tmp_path / "out.bin")
-
-
-def test_https_only_redirect_handler_blocks_downgrade() -> None:
-    """HTTPS-to-HTTP redirects are rejected with DownloadError."""
-    handler = HttpsOnlyRedirectHandler()
-    req = urllib.request.Request("https://example.com/start")
-    headers = HTTPMessage()
-
-    with pytest.raises(DownloadError, match="HTTPS"):
-        handler.redirect_request(
-            req,
-            io.BytesIO(),
-            REDIRECT_CODE,
-            "Found",
-            headers,
-            "http://example.com/downgrade",
-        )
-
-    redirected = handler.redirect_request(
-        req,
-        io.BytesIO(),
-        REDIRECT_CODE,
-        "Found",
-        headers,
-        "https://cdn.example.com/asset",
-    )
-    assert redirected is not None
-    assert redirected.full_url == "https://cdn.example.com/asset"
-
-
-def test_urllib_downloader_streams_payload_and_wraps_errors(tmp_path: Path) -> None:
-    """UrllibDownloader streams chunks to disk and wraps urllib errors in DownloadError."""
-    payload = b"0123456789" * 100
-    opener = _StubOpener(payload)
-    downloader = UrllibDownloader(chunk_size=64, opener=opener)
-    dest = tmp_path / "downloaded.bin"
-
-    downloader.download("https://example.com/tool", dest)
-
-    assert dest.read_bytes() == payload
-    assert len(opener.requests) == 1
-    assert opener.requests[0].headers["User-agent"].startswith("smolquint/")
-
-    failing = UrllibDownloader(opener=_StubOpener(failure=urllib.error.URLError("offline")))
-    with pytest.raises(DownloadError, match="offline"):
-        failing.download("https://example.com/tool", tmp_path / "fail.bin")
-
-    redirect_err = UrllibDownloader(
-        opener=_StubOpener(failure=DownloadError("Refusing non-HTTPS redirect"))
-    )
-    with pytest.raises(DownloadError, match="Refusing non-HTTPS redirect"):
-        redirect_err.download("https://example.com/tool", tmp_path / "fail2.bin")
-
-
-def test_urllib_downloader_default_opener_constructs_cleanly(tmp_path: Path) -> None:
-    """Default UrllibDownloader builds a TLS 1.2+ opener and still rejects HTTP offline."""
-    downloader = UrllibDownloader()
-    with pytest.raises(DownloadError, match="HTTPS"):
-        downloader.download("http://example.invalid/file", tmp_path / "out.bin")
 
 
 def test_subprocess_runner_captures_output_exit_code_cwd_and_clean_env(tmp_path: Path) -> None:
@@ -672,17 +558,8 @@ def test_subprocess_runner_inherit_forwards_signal_to_untrapped_group_without_or
     _assert_process_gone(grandchild_pid)
 
 
-def test_fake_downloader_and_fake_process_runner_record_calls(tmp_path: Path) -> None:
-    """In-memory fakes record every call and handle default, scripted, and missing cases."""
-    downloader = FakeDownloader({"https://example.invalid/ok": b"abc"})
-    dest = tmp_path / "ok.bin"
-    downloader.download("https://example.invalid/ok", dest)
-    assert dest.read_bytes() == b"abc"
-    assert len(downloader.calls) == 1
-
-    with pytest.raises(DownloadError, match="Unexpected download URL"):
-        downloader.download("https://example.invalid/unknown", tmp_path / "missing.bin")
-
+def test_fake_process_runner_records_calls() -> None:
+    """In-memory FakeProcessRunner records every call and preserves stdio mode."""
     default_runner = FakeProcessRunner()
     res = default_runner.run(ProcessRequest(argv=("quint", "--version")))
     assert res == ProcessResult(returncode=0, stdout="", stderr="")

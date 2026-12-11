@@ -1026,97 +1026,93 @@ async def test_verify_join_signal_exits_3_on_both_backends(
     assert capsys.readouterr().err == f"Error: Verification interrupted by {sig.name}.\n"
 
 
-# ------ 4. Transitional verify cache `to_thread` limiter & non-abandon -------
+# ------ 4. Verify cache hashing worker limiter & non-abandon -----------------
 
 
 @dataclass
-class _VerifyDownloadState:
+class _VerifyHashState:
     started: bool = False
     finished: bool = False
     borrowed_tokens: int = 0
 
-
-class _BlockingVerifyDownloader:
-    """Fake downloader blocking on a pipe so verify cache offload can be observed on cancel."""
-
-    def __init__(
-        self,
-        *,
-        pins: PinSet,
-        payloads: dict[str, bytes],
-        runner: FakeAsyncProcessRunner,
-        pipes: tuple[int, int],
-    ) -> None:
-        self._quint_url = pins.quint_for(Platform.LINUX_X86_64).url
-        self._payloads = payloads
-        self._runner = runner
-        self._started_w, self._release_r = pipes
-        self.state = _VerifyDownloadState()
-
     def is_started(self) -> bool:
-        return self.state.started
+        return self.started
 
     def is_finished(self) -> bool:
-        return self.state.finished
-
-    def borrowed_tokens(self) -> int:
-        return self.state.borrowed_tokens
-
-    def download(self, url: str, destination: Path) -> None:
-        if url == self._quint_url:
-            self.state.started = True
-            self.state.borrowed_tokens = self._runner.thread_limiter().borrowed_tokens
-            os.write(self._started_w, b"1")
-            ready, _, _ = select.select([self._release_r], [], [], 5.0)
-            if not ready:
-                msg = "Timed out waiting to release verify cache downloader"
-                raise DownloadError(msg)
-            os.read(self._release_r, 1)
-            destination.write_bytes(self._payloads[url])
-            self.state.finished = True
-            return
-        destination.write_bytes(self._payloads[url])
+        return self.finished
 
 
-def _setup_blocking_verify_runtime(
+def _setup_blocking_verify_hash_runtime(
     tmp_path: Path,
 ) -> tuple[
     Path,
     Runtime,
-    _BlockingVerifyDownloader,
     FakeAsyncProcessRunner,
     tuple[int, int, int, int],
 ]:
-    project = _make_verify_project(tmp_path / "cache-offload-proj", with_mutant=False)
+    project = _make_verify_project(tmp_path / "cache-hash-proj", with_mutant=False)
     pins, payloads = _make_pins(quint_bytes=b"#!/bin/sh\nexit 0\n")
     started_r, started_w = os.pipe()
     release_r, release_w = os.pipe()
     runner = FakeAsyncProcessRunner(thread_limiter_tokens=1)
-    downloader = _BlockingVerifyDownloader(
-        pins=pins,
-        payloads=payloads,
-        runner=runner,
-        pipes=(started_w, release_r),
-    )
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
-        cache_dir=tmp_path / "cache-offload",
-        downloader=downloader,
+        cache_dir=tmp_path / "cache-hash",
+        downloader=FakeDownloader(payloads),
         process_runner=FakeProcessRunner(),
         async_process_runner=runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=47_400),
     )
-    return project, runtime, downloader, runner, (started_r, started_w, release_r, release_w)
+    return project, runtime, runner, (started_r, started_w, release_r, release_w)
+
+
+def _install_blocking_verify_digest(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    runner: FakeAsyncProcessRunner,
+    started_w: int,
+    release_r: int,
+) -> _VerifyHashState:
+    """Patch `smolquint.cache._verify_digest` to block on a pipe for the `quint` pin."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Patch internal hashing worker.
+
+    state = _VerifyHashState()
+    real_verify_digest = cache_module._verify_digest  # noqa: SLF001  Delegate after unblock.
+
+    def blocking_verify_digest(path: Path, pin: ArtifactPin) -> None:
+        if pin.name == "quint":
+            state.started = True
+            state.borrowed_tokens = runner.thread_limiter().borrowed_tokens
+            os.write(started_w, b"1")
+            ready, _, _ = select.select([release_r], [], [], 5.0)
+            if not ready:
+                msg = "Timed out waiting to release verify cache hashing worker"
+                raise DownloadError(msg)
+            os.read(release_r, 1)
+            real_verify_digest(path, pin)
+            state.finished = True
+            return
+        real_verify_digest(path, pin)
+
+    monkeypatch.setattr(cache_module, "_verify_digest", blocking_verify_digest)
+    return state
 
 
 @pytest.mark.anyio
-async def test_verify_cache_offload_uses_runner_limiter_and_never_abandons_worker_on_cancel(
+async def test_verify_cache_hashing_uses_runner_limiter_and_never_abandons_worker_on_cancel(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`run_verify` offloads toolchain prep via `to_thread` with limiter, never abandoned."""
-    project, runtime, downloader, runner, pipes = _setup_blocking_verify_runtime(tmp_path)
-    started_r, _started_w, _release_r, release_w = pipes
+    """`run_verify` runs cache hashing on the runner limiter and never abandons the worker."""
+    project, runtime, runner, pipes = _setup_blocking_verify_hash_runtime(tmp_path)
+    started_r, started_w, release_r, release_w = pipes
+    state = _install_blocking_verify_digest(
+        monkeypatch,
+        runner=runner,
+        started_w=started_w,
+        release_r=release_r,
+    )
     body_done = anyio.Event()
     caught: list[CommandCancelledError] = []
     pipe_limiter = anyio.CapacityLimiter(1)
@@ -1139,15 +1135,15 @@ async def test_verify_cache_offload_uses_runner_limiter_and_never_abandons_worke
                 async with runner.thread_limiter():
                     tg.start_soon(_run_verify_task)
                     await anyio.sleep(0.015)
-                    assert not downloader.is_started()
+                    assert not state.is_started()
 
                 await anyio.to_thread.run_sync(_wait_fd_byte, started_r, limiter=pipe_limiter)
-                assert downloader.is_started()
-                assert downloader.borrowed_tokens() == 1
+                assert state.is_started()
+                assert state.borrowed_tokens == 1
 
                 os.kill(os.getpid(), signal.SIGTERM)
                 await anyio.sleep(0.02)
-                assert not downloader.is_finished()
+                assert not state.is_finished()
                 assert not body_done.is_set()
 
                 os.write(release_w, b"1")
@@ -1160,11 +1156,12 @@ async def test_verify_cache_offload_uses_runner_limiter_and_never_abandons_worke
     finally:
         _close_fds(pipes)
 
-    assert downloader.is_finished()
+    assert state.is_finished()
     assert len(caught) == 1
     assert caught[0].sig is signal.SIGTERM
     assert str(caught[0]) == "Verification interrupted by SIGTERM."
     assert runner.started_calls == []
+    assert list((runtime.cache_dir / "staging").iterdir()) == []
 
 
 # ------ 5. Direct verify_instance / verify_canary / verify_witness async -----

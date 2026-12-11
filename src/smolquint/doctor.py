@@ -1,7 +1,6 @@
 # Copyright 2026 Steven Cutting
 """Read-only `smolquint doctor` diagnostics and report formatting (decision 0018)."""
 
-import functools
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -18,7 +17,7 @@ from smolquint.capabilities import (
     VirtualizationProbe,
     assess_capabilities,
 )
-from smolquint.download import UrllibDownloader
+from smolquint.download import HttpxDownloader
 from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, ArtifactPin, HostPlatform, PinSet, detect_host_platform
 
@@ -156,14 +155,25 @@ class DoctorReport:
         }
 
 
-def _open_cache_best_effort(runtime: DoctorRuntime) -> tuple[ToolCache | None, str | None]:
+def _open_cache_best_effort(
+    runtime: DoctorRuntime,
+    *,
+    thread_limiter: anyio.CapacityLimiter | None = None,
+) -> tuple[ToolCache | None, str | None]:
     """Construct a ToolCache if possible, returning `(None, reason)` on cache-dir errors."""
     if runtime.cache_error is not None:
         return None, runtime.cache_error
     if runtime.cache_dir is None:
         return None, "Tool cache directory is unavailable."
     try:
-        return ToolCache(cache_dir=runtime.cache_dir, downloader=UrllibDownloader()), None
+        return (
+            ToolCache(
+                cache_dir=runtime.cache_dir,
+                downloader=HttpxDownloader(),
+                thread_limiter=thread_limiter,
+            ),
+            None,
+        )
     except (OSError, RuntimeError, SmolquintError) as exc:
         return None, f"Failed to resolve tool cache directory: {exc}"
 
@@ -172,10 +182,8 @@ async def _inspect_pin(
     cache: ToolCache | None,
     cache_error: str | None,
     pin: ArtifactPin,
-    *,
-    limiter: anyio.CapacityLimiter,
 ) -> ToolReport:
-    """Inspect one pinned tool through `ToolCache.inspect(pin)` on a limited worker thread."""
+    """Inspect one pinned tool through async `ToolCache.inspect(pin)`."""
     if cache is None:
         return ToolReport(
             name=pin.name,
@@ -188,10 +196,7 @@ async def _inspect_pin(
 
     tool_path = cache.artifact_path(pin)
     try:
-        inspection = await anyio.to_thread.run_sync(
-            functools.partial(cache.inspect, pin),
-            limiter=limiter,
-        )
+        inspection = await cache.inspect(pin)
     except (OSError, SmolquintError) as exc:
         await _cancel_checkpoint()
         return ToolReport(
@@ -203,7 +208,6 @@ async def _inspect_pin(
             error=f"Failed to inspect cached tool: {exc}",
         )
 
-    await _cancel_checkpoint()
     return ToolReport(
         name=pin.name,
         pinned_version=pin.version,
@@ -221,14 +225,14 @@ async def run_doctor(runtime: DoctorRuntime) -> DoctorReport:
         host=runtime.host,
         virtualization_probe=runtime.virtualization_probe,
     )
-    cache, cache_error = _open_cache_best_effort(runtime)
+    limiter = runtime.async_process_runner.thread_limiter()
+    cache, cache_error = _open_cache_best_effort(runtime, thread_limiter=limiter)
 
     tools: tuple[ToolReport, ...]
     if runtime.host.platform is not None:
-        limiter = runtime.async_process_runner.thread_limiter()
         tools = tuple(
             [
-                await _inspect_pin(cache, cache_error, pin, limiter=limiter)
+                await _inspect_pin(cache, cache_error, pin)
                 for pin in runtime.pins.tools_for(runtime.host.platform)
             ]
         )

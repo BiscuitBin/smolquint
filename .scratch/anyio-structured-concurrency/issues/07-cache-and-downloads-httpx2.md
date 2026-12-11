@@ -8,14 +8,14 @@
 
 **Status:** ready-for-agent
 
-- [ ] An `httpx2.AsyncClient` downloader enforces HTTPS only, TLS 1.2 or later and HTTPS-only redirects, streams chunks, and replaces `UrllibDownloader`; the fake downloader is async
-- [ ] The artifact lock uses non-blocking `flock` with `anyio.sleep` back-off, and a test shows a waiter being cancelled while another holder keeps the lock
-- [ ] Hashing and extraction run in limited worker threads that are never abandoned on cancel
-- [ ] A test cancels mid-download and shows no partial artifact remains in the cache
-- [ ] A real SIGINT, SIGTERM or SIGHUP sent to `smolquint check`, `smolquint quint`, `smolquint verify` (including `--part`) or `smolquint doctor` while it is blocked on a slow download, or waiting for an artifact lock held by another process, ends the command promptly (within the bounded teardown) with the interrupt exit code and message; a second signal is never needed. This removes the waits accepted in ticket 03 for the `to_thread` cache bridge
-- [ ] Download tests use `pytest-httpx2` (or `httpx2-respx` with the reason in decision 0025); lock-contention tests use anyio tasks or subprocesses, not threads
-- [ ] Decision 0025 records httpx2 and the mocking library and supersedes decision 0015's stdlib-only clause; the `to_thread` cache bridges from tickets 03-06 are gone
-- [ ] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
-- [ ] The Allium spec was updated before the code and `just spec-gate` passes
+- [x] An `httpx2.AsyncClient` downloader enforces HTTPS only, TLS 1.2 or later and HTTPS-only redirects, streams chunks, and replaces `UrllibDownloader`; the fake downloader is async
+- [x] The artifact lock uses non-blocking `flock` with `anyio.sleep` back-off, and a test shows a waiter being cancelled while another holder keeps the lock
+- [x] Hashing and extraction run in limited worker threads that are never abandoned on cancel
+- [x] A test cancels mid-download and shows no partial artifact remains in the cache
+- [x] A real SIGINT, SIGTERM or SIGHUP sent to `smolquint check`, `smolquint quint`, `smolquint verify` (including `--part`) or `smolquint doctor` while it is blocked on a slow download, or waiting for an artifact lock held by another process, ends the command promptly (within the bounded teardown) with the interrupt exit code and message; a second signal is never needed. This removes the waits accepted in ticket 03 for the `to_thread` cache bridge
+- [x] Download tests use `pytest-httpx2` (or `httpx2-respx` with the reason in decision 0025); lock-contention tests use anyio tasks or subprocesses, not threads
+- [x] Decision 0025 records httpx2 and the mocking library and supersedes decision 0015's stdlib-only clause; the `to_thread` cache bridges from tickets 03-06 are gone
+- [x] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
+- [x] The Allium spec was updated before the code and `just spec-gate` passes
 - [ ] `just check` passes on both backends (asyncio and trio) with the 95% coverage floor, and CI's six gate legs are green
-- [ ] The PR body maps every removed or rewritten test to the test that replaces it
+- [x] The PR body maps every removed or rewritten test to the test that replaces it

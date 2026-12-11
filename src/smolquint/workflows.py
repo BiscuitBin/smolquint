@@ -2,7 +2,6 @@
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
 import contextlib
-import functools
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +12,7 @@ from smolquint.async_process import AsyncProcessRunner, AsyncProcessRunnerProtoc
 from smolquint.cache import ToolCache, ensure_cache_outside_project, resolve_cache_dir
 from smolquint.command import CommandContext
 from smolquint.config import ProjectConfig, find_project_root, load_config
-from smolquint.download import Downloader, UrllibDownloader
+from smolquint.download import Downloader, HttpxDownloader
 from smolquint.errors import (
     ArchiveError,
     ConfigError,
@@ -81,7 +80,7 @@ def default_runtime() -> Runtime:
     return Runtime(
         platform=detect_platform(),
         cache_dir=resolve_cache_dir(),
-        downloader=UrllibDownloader(),
+        downloader=HttpxDownloader(),
         process_runner=SubprocessRunner(),
         pins=SHIPPED_PINS,
         port_allocator=LoopbackPortAllocator(),
@@ -123,15 +122,19 @@ class CheckReport:
         return sum(1 for item in self.tests if not item.passed)
 
 
-def _prepare_quint_toolchain(project_root: Path | None, runtime: Runtime) -> QuintToolchain:
+async def _prepare_quint_toolchain(
+    project_root: Path | None,
+    runtime: Runtime,
+) -> QuintToolchain:
     """Ensure the pinned Quint binary and managed `QUINT_HOME` with Rust evaluator are ready."""
     cache = ToolCache(
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
+        thread_limiter=runtime.async_process_runner.thread_limiter(),
     )
-    quint_binary = cache.ensure_binary(runtime.pins.quint_for(runtime.platform))
-    quint_home = cache.ensure_project_quint_home(
+    quint_binary = await cache.ensure_binary(runtime.pins.quint_for(runtime.platform))
+    quint_home = await cache.ensure_project_quint_home(
         project_root,
         evaluator_pin=runtime.pins.evaluator_for(runtime.platform),
     )
@@ -154,24 +157,10 @@ def _preflight_check_config(project_dir: Path) -> ProjectConfig:
     return config
 
 
-async def _prepare_quint_toolchain_async(
-    project_root: Path | None,
-    runtime: Runtime,
-) -> QuintToolchain:
-    """Prepare the Quint toolchain in a limited worker thread until ticket 07 makes cache async."""
-    limiter = runtime.async_process_runner.thread_limiter()
-    toolchain = await anyio.to_thread.run_sync(
-        functools.partial(_prepare_quint_toolchain, project_root, runtime),
-        limiter=limiter,
-    )
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
-    return toolchain
-
-
 async def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
     """Validate config and specs, install Quint + evaluator, typecheck specs, and run tests."""
     config = _preflight_check_config(project_dir)
-    toolchain = await _prepare_quint_toolchain_async(config.root, runtime)
+    toolchain = await _prepare_quint_toolchain(config.root, runtime)
 
     spec_results = tuple(
         [
@@ -211,7 +200,7 @@ async def run_quint(
 ) -> int:
     """Prepare the pinned Quint toolchain and pass `args` through with inherited stdio."""
     project_root = find_project_root(cwd)
-    toolchain = await _prepare_quint_toolchain_async(project_root, runtime)
+    toolchain = await _prepare_quint_toolchain(project_root, runtime)
     return await run_quint_passthrough(
         toolchain=toolchain,
         cwd=cwd,
@@ -251,12 +240,13 @@ def _preflight_verify_config(project_dir: Path) -> ProjectConfig:
     return config
 
 
-def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToolchain:
+async def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToolchain:
     """Install/verify Quint, Rust evaluator, Temurin JRE, and Apalache into the per-user cache."""
     cache = ToolCache(
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
+        thread_limiter=runtime.async_process_runner.thread_limiter(),
     )
     quint_pin = runtime.pins.quint_for(runtime.platform)
     evaluator_pin = runtime.pins.evaluator_for(runtime.platform)
@@ -273,10 +263,13 @@ def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToo
         )
         raise ArchiveError(msg)
 
-    quint_binary = cache.ensure_binary(quint_pin)
-    cache.ensure_project_quint_home(project_root, evaluator_pin=evaluator_pin)
-    jre_dir = cache.ensure_archive(jre_pin, required_executables=jre_pin.required_executables)
-    apalache_dir = cache.ensure_archive(
+    quint_binary = await cache.ensure_binary(quint_pin)
+    await cache.ensure_project_quint_home(project_root, evaluator_pin=evaluator_pin)
+    jre_dir = await cache.ensure_archive(
+        jre_pin,
+        required_executables=jre_pin.required_executables,
+    )
+    apalache_dir = await cache.ensure_archive(
         apalache_pin,
         required_executables=apalache_pin.required_executables,
     )
@@ -295,20 +288,6 @@ def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToo
         apalache_mc=apalache_mc,
         apalache_version=runtime.pins.apalache_version,
     )
-
-
-async def _prepare_verify_toolchain_async(
-    project_root: Path,
-    runtime: Runtime,
-) -> VerifyToolchain:
-    """Prepare verify tools in a limited worker thread until ticket 07 makes cache async."""
-    limiter = runtime.async_process_runner.thread_limiter()
-    toolchain = await anyio.to_thread.run_sync(
-        functools.partial(_prepare_verify_toolchain, project_root, runtime),
-        limiter=limiter,
-    )
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
-    return toolchain
 
 
 async def _run_planned_verify_check(
@@ -426,7 +405,7 @@ async def run_verify(
             ensure_cache_outside_project(runtime.cache_dir, config.root)
             report = VerifyReport(checks=())
         else:
-            toolchain = await _prepare_verify_toolchain_async(config.root, runtime)
+            toolchain = await _prepare_verify_toolchain(config.root, runtime)
             results = tuple(
                 [
                     await _run_planned_verify_check(
@@ -442,7 +421,7 @@ async def run_verify(
             report = VerifyReport(checks=results)
         effective_part = part
     else:
-        toolchain = await _prepare_verify_toolchain_async(config.root, runtime)
+        toolchain = await _prepare_verify_toolchain(config.root, runtime)
         instances_by_name = {inst.name: inst for inst in config.verify.instances}
         instance_results: list[VerifyCheckResult] = []
         for inst in config.verify.instances:

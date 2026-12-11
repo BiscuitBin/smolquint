@@ -430,15 +430,17 @@ async def test_doctor_cache_inspect_uses_runner_thread_limiter_and_never_abandon
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`run_doctor` offloads `ToolCache.inspect` on the runner's limiter without abandoning it."""
+    """`run_doctor` runs `ToolCache.inspect` hashing on the runner's limiter without abandoning."""
+    import smolquint.cache as cache_module  # noqa: PLC0415  Patch internal hashing worker.
+
     runner = FakeAsyncProcessRunner(thread_limiter_tokens=2)
     limiter = runner.thread_limiter()
     state = _BlockingInspectState()
     started_r, started_w = os.pipe()
     release_r, release_w = os.pipe()
 
-    def blocking_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
-        del self, pin
+    def blocking_inspect_binary(target: Path, pin: ArtifactPin) -> CacheInspection:
+        del target, pin
         state.started = True
         state.borrowed_tokens = limiter.borrowed_tokens
         _write_byte_quietly(started_w)
@@ -446,7 +448,7 @@ async def test_doctor_cache_inspect_uses_runner_thread_limiter_and_never_abandon
         state.finished = True
         return CacheInspection(state=CacheState.MISSING)
 
-    monkeypatch.setattr(ToolCache, "inspect", blocking_inspect)
+    monkeypatch.setattr(cache_module, "_inspect_binary_path", blocking_inspect_binary)
 
     runtime = DoctorRuntime(
         host=HostPlatform.from_platform(Platform.LINUX_X86_64),
@@ -581,7 +583,7 @@ async def test_doctor_settle_signals_before_render_suppresses_output_on_late_sig
     )
     inspected: list[str] = []
 
-    def record_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
+    async def record_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
         del self
         inspected.append(pin.name)
         return CacheInspection(state=CacheState.MISSING)
@@ -629,7 +631,7 @@ def test_doctor_command_late_signal_suppresses_output_end_to_end(
     )
     inspected: list[str] = []
 
-    def record_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
+    async def record_inspect(self: ToolCache, pin: ArtifactPin) -> CacheInspection:
         del self
         inspected.append(pin.name)
         return CacheInspection(state=CacheState.MISSING)
