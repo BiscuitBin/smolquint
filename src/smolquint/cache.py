@@ -40,6 +40,13 @@ ARCHIVE_MANIFEST_NAME = ".smolquint-archive.json"
 PROJECT_ID_HEX_LEN = 16
 DEFAULT_LOCK_INITIAL_BACKOFF_SECONDS = 0.01
 DEFAULT_LOCK_MAX_BACKOFF_SECONDS = 0.1
+DEFAULT_CLEANUP_TIMEOUT_SECONDS = 30.0
+
+
+def _remove_staging_tree(path: Path) -> None:
+    """Remove an extracted staging directory tree if it still exists."""
+    if path.exists():
+        shutil.rmtree(path)
 
 
 async def _cancel_checkpoint() -> None:
@@ -891,7 +898,8 @@ class ToolCache:
             if existing is not None:
                 return existing
 
-            _remove_corrupt_entry(target)
+            await anyio.to_thread.run_sync(_remove_corrupt_entry, target, limiter=limiter)
+            await _cancel_checkpoint()
             staging_path = self._create_staging_file(pin)
 
             try:
@@ -952,8 +960,10 @@ class ToolCache:
             if inspection.state is CacheState.VALID:
                 return target
 
-            _remove_corrupt_entry(target)
+            await anyio.to_thread.run_sync(_remove_corrupt_entry, target, limiter=limiter)
+            await _cancel_checkpoint()
             staging_archive, staging_extract = self._create_archive_staging(pin)
+            published = False
 
             try:
                 await self._downloader.download(pin.url, staging_archive)
@@ -980,15 +990,23 @@ class ToolCache:
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     staging_extract.rename(target)
+                    published = True
                 except OSError as exc:
                     msg = f"Failed to publish cached {pin.name} at {target}: {exc}"
                     raise CacheError(msg) from exc
             finally:
                 with contextlib.suppress(OSError):
                     staging_archive.unlink(missing_ok=True)
-                with contextlib.suppress(OSError):
-                    if staging_extract.exists():
-                        shutil.rmtree(staging_extract)
+                if not published:
+                    with (
+                        anyio.move_on_after(DEFAULT_CLEANUP_TIMEOUT_SECONDS, shield=True),
+                        contextlib.suppress(OSError),
+                    ):
+                        await anyio.to_thread.run_sync(
+                            _remove_staging_tree,
+                            staging_extract,
+                            limiter=limiter,
+                        )
 
         return target
 

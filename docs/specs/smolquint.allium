@@ -2855,8 +2855,9 @@ rule OffloadWorkerThread {
     )
 
     @guidance
-        -- Heavy blocking disk operations (SHA-256 hashing, archive extraction)
-        -- offload through `anyio.to_thread.run_sync` with an explicit non-None
+        -- Heavy blocking disk operations (SHA-256 hashing, archive extraction,
+        -- corrupt-entry removal, and shielded staging tree cleanup) offload
+        -- through `anyio.to_thread.run_sync` with an explicit non-None
         -- `CapacityLimiter` and never `abandon_on_cancel=True`.
 }
 
@@ -2897,11 +2898,19 @@ rule StreamArtifactDownload {
     )
 
     @guidance
-        -- `HttpxDownloader` uses `httpx2.AsyncClient` with TLS 1.2 or later,
-        -- rejects non-HTTPS URLs and non-HTTPS redirect targets before
-        -- following them, streams chunks into a private temporary file in
-        -- staging, and removes the temporary file without publishing on
-        -- failure or mid-download cancellation (decision 0025).
+        -- `HttpxDownloader` uses `httpx2.AsyncClient` (`trust_env=False`,
+        -- `max_redirects=10`) with `ssl.create_default_context()` at TLS 1.2
+        -- or later (honoring both `SSL_CERT_FILE` and `SSL_CERT_DIR`),
+        -- resolves per-request proxies with `urllib.request` pure-env helpers,
+        -- sends `Accept-Encoding: identity` and streams raw bytes via
+        -- `response.aiter_raw()` into a private temporary file in staging,
+        -- rejects non-HTTPS URLs and non-HTTPS redirect targets with
+        -- `non-HTTPS download URL`, closes clients and connecting/handshaking
+        -- network streams in finite shielded scopes on any exit or
+        -- cancellation (preventing descriptor leaks), formats HTTP errors as
+        -- `HTTP Error <code>: <reason>` while preserving network causes, and
+        -- removes temporary files without publishing on failure or cancel
+        -- (decision 0025).
 }
 
 rule ExecutePureDomainLogic {

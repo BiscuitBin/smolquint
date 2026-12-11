@@ -577,95 +577,96 @@ async def test_doctor_does_not_block_on_cross_process_artifact_lock_and_cancels_
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("cli_args", "sig", "expected_exit", "expected_stderr"),
-    [
+async def test_cli_subprocesses_cancel_promptly_on_single_signal_while_waiting_on_lock(
+    tmp_path: Path,
+) -> None:
+    """Real `check`/`quint`/`verify`/`verify --part` CLIs exit promptly on ONE signal on flock."""
+    cases: tuple[tuple[str, list[str], signal.Signals, int, str], ...] = (
         (
+            "check",
             ["check"],
             signal.SIGTERM,
             SIGNAL_EXIT_OFFSET + int(signal.SIGTERM),
             "Check interrupted by SIGTERM.",
         ),
         (
+            "quint",
             ["quint", "--version"],
             signal.SIGINT,
             SIGNAL_EXIT_OFFSET + int(signal.SIGINT),
             "Quint interrupted by SIGINT.",
         ),
-        (["verify"], signal.SIGHUP, VERIFY_EXIT_TOOL_ERROR, "Verification interrupted by SIGHUP."),
         (
+            "verify",
+            ["verify"],
+            signal.SIGHUP,
+            VERIFY_EXIT_TOOL_ERROR,
+            "Verification interrupted by SIGHUP.",
+        ),
+        (
+            "verify-part",
             ["verify", "--part", "1/1", "--receipt"],
             signal.SIGTERM,
             VERIFY_EXIT_TOOL_ERROR,
             "Verification interrupted by SIGTERM.",
         ),
-    ],
-)
-async def test_cli_subprocess_cancels_promptly_on_single_signal_while_waiting_on_lock(
-    tmp_path: Path,
-    cli_args: list[str],
-    sig: signal.Signals,
-    expected_exit: int,
-    expected_stderr: str,
-) -> None:
-    """Real `smolquint` CLI subprocess exits promptly on ONE OS signal while waiting on flock."""
-    project = _make_project(tmp_path / f"sub-lock-{cli_args[0]}-{sig.name}")
-    cache_dir = tmp_path / f"sub-cache-{cli_args[0]}-{sig.name}"
-    receipt_path = tmp_path / f"sub-receipt-{cli_args[0]}-{sig.name}.json"
-    full_args = [*cli_args, str(receipt_path)] if "--receipt" in cli_args else list(cli_args)
-
+    )
+    cache_dir = tmp_path / "shared-lock-cache"
     pins, _payloads = _make_pins()
     quint_pin = pins.quint_for(Platform.LINUX_X86_64)
     locks_dir = cache_dir / "locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / f"{quint_pin.name}-{quint_pin.sha256}"
-    holder_ready = tmp_path / f"sub-holder-{cli_args[0]}-{sig.name}.txt"
-    cli_waiting = tmp_path / f"sub-waiting-{cli_args[0]}-{sig.name}.txt"
-
-    driver_script = "\n".join(
-        [
-            "import fcntl, os, pathlib",
-            "import smolquint.cli as cli_module",
-            "from smolquint.async_process import AsyncProcessRunner",
-            "from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner",
-            "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
-            "from smolquint.workflows import Runtime",
-            f"os.chdir({str(project)!r})",
-            "real_flock = fcntl.flock",
-            "notified = False",
-            "def _hook_flock(fd, op):",
-            "    global notified",
-            "    try:",
-            "        return real_flock(fd, op)",
-            "    except BlockingIOError:",
-            "        if not notified:",
-            "            notified = True",
-            f"            pathlib.Path({str(cli_waiting)!r}).write_text('w\\n', encoding='utf-8')",
-            "        raise",
-            "fcntl.flock = _hook_flock",
-            *_driver_pins_lines(quint_pin),
-            "rt = Runtime(",
-            "    platform=Platform.LINUX_X86_64,",
-            f"    cache_dir=pathlib.Path({str(cache_dir)!r}),",
-            "    downloader=FakeDownloader(),",
-            "    process_runner=FakeProcessRunner(),",
-            "    async_process_runner=AsyncProcessRunner(),",
-            "    pins=pins,",
-            "    port_allocator=FakePortAllocator(),",
-            ")",
-            "cli_module._build_runtime = lambda: rt",
-            f"cli_module.app({full_args!r}, prog_name='smolquint')",
-        ]
-    )
-
+    holder_ready = tmp_path / "shared-holder-ready.txt"
     outer = AsyncProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
-    async with outer.start(
-        ProcessRequest(
-            argv=(sys.executable, "-I", "-c", _holder_script(lock_path, holder_ready)),
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+
+    async def _run_case(
+        label: str,
+        cli_args: list[str],
+        sig: signal.Signals,
+        expected_exit: int,
+        expected_stderr: str,
+    ) -> None:
+        project = _make_project(tmp_path / f"sub-lock-{label}")
+        receipt_path = tmp_path / f"sub-receipt-{label}.json"
+        cli_waiting = tmp_path / f"sub-waiting-{label}.txt"
+        full_args = [*cli_args, str(receipt_path)] if "--receipt" in cli_args else list(cli_args)
+        driver_script = "\n".join(
+            [
+                "import fcntl, os, pathlib",
+                "import smolquint.cli as cli_module",
+                "from smolquint.async_process import AsyncProcessRunner",
+                "from smolquint.fakes import FakeDownloader, FakePortAllocator, FakeProcessRunner",
+                "from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform",
+                "from smolquint.workflows import Runtime",
+                f"os.chdir({str(project)!r})",
+                "real_flock = fcntl.flock",
+                "notified = False",
+                "def _hook_flock(fd, op):",
+                "    global notified",
+                "    try:",
+                "        return real_flock(fd, op)",
+                "    except BlockingIOError:",
+                "        if not notified:",
+                "            notified = True",
+                f"            wait_file = pathlib.Path({str(cli_waiting)!r})",
+                "            wait_file.write_text('w\\n', encoding='utf-8')",
+                "        raise",
+                "fcntl.flock = _hook_flock",
+                *_driver_pins_lines(quint_pin),
+                "rt = Runtime(",
+                "    platform=Platform.LINUX_X86_64,",
+                f"    cache_dir=pathlib.Path({str(cache_dir)!r}),",
+                "    downloader=FakeDownloader(),",
+                "    process_runner=FakeProcessRunner(),",
+                "    async_process_runner=AsyncProcessRunner(),",
+                "    pins=pins,",
+                "    port_allocator=FakePortAllocator(),",
+                ")",
+                "cli_module._build_runtime = lambda: rt",
+                f"cli_module.app({full_args!r}, prog_name='smolquint')",
+            ]
         )
-    ):
-        await _wait_for_file(holder_ready)
         async with outer.start(
             ProcessRequest(
                 argv=(sys.executable, "-c", driver_script),
@@ -685,6 +686,17 @@ async def test_cli_subprocess_cancels_promptly_on_single_signal_while_waiting_on
         assert result.stdout == ""
         assert result.stderr == f"Error: {expected_stderr}\n"
         assert not receipt_path.exists()
+
+    async with outer.start(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", _holder_script(lock_path, holder_ready)),
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        )
+    ):
+        await _wait_for_file(holder_ready)
+        async with anyio.create_task_group() as tg:
+            for case in cases:
+                tg.start_soon(_run_case, *case)
         _assert_lock_still_held(lock_path, fcntl.flock)
 
 

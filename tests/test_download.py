@@ -351,14 +351,12 @@ async def test_httpx_downloader_passes_tls_1_2_context_and_hooks_to_async_client
     monkeypatch: pytest.MonkeyPatch,
     httpx2_mock: respx.Router,
 ) -> None:
-    """`HttpxDownloader` configures `httpx2.AsyncClient` with TLS 1.2+, redirects, and hooks."""
-    captured_verify: list[object] = []
-    captured_follow: list[object] = []
+    """`HttpxDownloader` configures `AsyncClient` with TLS 1.2+ transport, trust_env=False, cap."""
+    captured: list[dict[str, object]] = []
     real_async_client = httpx2.AsyncClient
 
     def _recording_client(*args: object, **kwargs: object) -> httpx2.AsyncClient:
-        captured_verify.append(kwargs.get("verify"))
-        captured_follow.append(kwargs.get("follow_redirects"))
+        captured.append(dict(kwargs))
         return real_async_client(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(httpx2, "AsyncClient", _recording_client)
@@ -368,13 +366,17 @@ async def test_httpx_downloader_passes_tls_1_2_context_and_hooks_to_async_client
     await HttpxDownloader().download("https://downloads.example.invalid/tls-check", dest)
 
     assert dest.read_bytes() == b"tls-ok"
-    assert len(captured_verify) == 1
-    ctx = captured_verify[0]
+    assert len(captured) == 1
+    transport = captured[0]["transport"]
+    ctx = getattr(transport, "ssl_context", None)
     assert isinstance(ctx, ssl.SSLContext)
     assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
     assert ctx.verify_mode == ssl.CERT_REQUIRED
     assert ctx.check_hostname is True
-    assert captured_follow == [True]
+    assert captured[0]["follow_redirects"] is True
+    assert captured[0]["trust_env"] is False
+    expected_max_redirects = 10
+    assert captured[0]["max_redirects"] == expected_max_redirects
 
 
 @pytest.mark.anyio
