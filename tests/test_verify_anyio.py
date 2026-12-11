@@ -14,11 +14,13 @@ import shlex
 import signal
 import sys
 import tarfile
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
+import anyio.abc
 import pytest
 import typer
 from typer import rich_utils
@@ -27,7 +29,7 @@ from typer.testing import CliRunner
 import smolquint.cli as cli_module
 import smolquint.mutants as mutants_module
 import smolquint.verify as verify_module
-from smolquint.async_process import AsyncProcessRunner, owns_tcp_port
+from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner, owns_tcp_port
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig, load_config
 from smolquint.errors import DownloadError, PatchApplyError, ToolExecutionError
@@ -266,53 +268,42 @@ def _hanging_quint_for_kind(
     ready_file: Path,
     block_kind: str,
 ) -> bytes:
-    """Fake `quint` that passes earlier checks and blocks with a stubborn grandchild on target."""
-    grandchild_code = (
-        "import signal, time\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "while True:\n"
-        "    time.sleep(60)\n"
-    )
+    """Fake POSIX sh `quint` that blocks with a SIGTERM-ignoring grandchild on `block_kind`."""
+    ready_q = shlex.quote(str(ready_file))
+    tmp_q = shlex.quote(str(ready_file.with_suffix(".tmp")))
+    kind_q = shlex.quote(block_kind)
     return (
-        f"#!{sys.executable}\n"
-        "import json, os, pathlib, signal, subprocess, sys, time\n"
-        "out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--out='))\n"
-        "obs = [a.removeprefix('--observation=') for a in sys.argv "
-        "if a.startswith('--observation=')]\n"
-        "inv = next((a.removeprefix('--invariant=') for a in sys.argv "
-        "if a.startswith('--invariant=')), '')\n"
-        "is_mutant = 'smolquint-mutant-' in sys.argv[-1]\n"
-        "if obs:\n"
-        "    kind = 'witness'\n"
-        "elif is_mutant:\n"
-        "    kind = 'mutant'\n"
-        "elif inv == 'canary_moves':\n"
-        "    kind = 'canary'\n"
-        "else:\n"
-        "    kind = 'instance'\n"
-        f"if kind == {block_kind!r}:\n"
-        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        f"    child = subprocess.Popen([sys.executable, '-I', '-c', {grandchild_code!r}], "
-        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"    ready = pathlib.Path({str(ready_file)!r})\n"
-        "    tmp = ready.with_suffix('.tmp')\n"
-        "    tmp.write_text(f'{os.getpid()}\\n{child.pid}\\n{sys.argv[-1]}\\n', "
-        "encoding='utf-8')\n"
-        "    tmp.replace(ready)\n"
-        "    while True:\n"
-        "        time.sleep(60)\n"
-        "if kind == 'witness':\n"
-        "    payload = {'stage': 'verifying', 'status': 'observed', 'reached': obs}\n"
-        "    pathlib.Path(out).write_text(json.dumps(payload), encoding='utf-8')\n"
-        "    sys.exit(0)\n"
-        "if kind in ('canary', 'mutant'):\n"
-        "    payload = {'stage': 'verifying', 'status': 'violation', "
-        "'message': 'found a counterexample', 'trace': [{'id': 0}]}\n"
-        "    pathlib.Path(out).write_text(json.dumps(payload), encoding='utf-8')\n"
-        "    sys.exit(1)\n"
-        "payload = {'stage': 'verifying', 'status': 'ok'}\n"
-        "pathlib.Path(out).write_text(json.dumps(payload), encoding='utf-8')\n"
-        "sys.exit(0)\n"
+        "#!/bin/sh\n"
+        'obs=""\n'
+        'inv=""\n'
+        'last=""\n'
+        'for arg in "$@"; do\n'
+        '  last="$arg"\n'
+        '  case "$arg" in\n'
+        "    --observation=*) obs=1 ;;\n"
+        "    --invariant=*) inv=${arg#--invariant=} ;;\n"
+        "  esac\n"
+        "done\n"
+        'case "$last" in\n'
+        "  *smolquint-mutant-*) kind=mutant ;;\n"
+        "  *)\n"
+        '    if [ -n "$obs" ]; then\n'
+        "      kind=witness\n"
+        '    elif [ "$inv" = "canary_moves" ]; then\n'
+        "      kind=canary\n"
+        "    else\n"
+        "      kind=instance\n"
+        "    fi\n"
+        "    ;;\n"
+        "esac\n"
+        f'if [ "$kind" != {kind_q} ]; then\n'
+        "  exit 99\n"
+        "fi\n"
+        "trap '' TERM\n"
+        "sleep 60 </dev/null >/dev/null 2>&1 &\n"
+        "child_pid=$!\n"
+        f'printf "%s\\n%s\\n%s\\n" "$$" "$child_pid" "$last" > {tmp_q} && mv {tmp_q} {ready_q}\n'
+        "exec sleep 60\n"
     ).encode()
 
 
@@ -434,7 +425,7 @@ async def test_real_signal_cancels_verify_check_kills_both_groups_and_restores_m
         cache_dir=tmp_path / f"cache-{sig.name}-{block_kind}",
         downloader=FakeDownloader(payloads=payloads),
         process_runner=FakeProcessRunner(),
-        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.04),
+        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.02),
         pins=pins,
         port_allocator=LoopbackPortAllocator(),
         patch_applier=UnifiedDiffPatchApplier(),
@@ -579,7 +570,7 @@ async def test_mutant_restore_runs_synchronously_on_mid_check_cancel_on_both_bac
         apalache_mc=ap_bin,
         apalache_version="0.62.4",
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.04)
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.02)
     completed = False
 
     try:
@@ -745,20 +736,25 @@ async def test_real_cli_part_signal_after_last_tool_exits_leaves_no_receipt_and_
 
     # Fake quint writes valid --out JSON; on the 2nd check (witness:alpha:reached_three, last of
     # part 1/2), it delivers `sig` to its parent (`smolquint verify`) and immediately exits 0.
+    sig_short = sig.name.removeprefix("SIG")
     fake_quint = (
-        f"#!{sys.executable}\n"
-        "import json, os, pathlib, signal, sys\n"
-        "out = next(a.removeprefix('--out=') for a in sys.argv if a.startswith('--out='))\n"
-        "obs = [a.removeprefix('--observation=') for a in sys.argv "
-        "if a.startswith('--observation=')]\n"
-        "if obs:\n"
-        "    payload = {'stage': 'verifying', 'status': 'observed', 'reached': obs}\n"
-        "    pathlib.Path(out).write_text(json.dumps(payload), encoding='utf-8')\n"
-        f"    os.kill(os.getppid(), {int(sig)})\n"
-        "    sys.exit(0)\n"
-        "pathlib.Path(out).write_text("
-        "json.dumps({'stage': 'verifying', 'status': 'ok'}), encoding='utf-8')\n"
-        "sys.exit(0)\n"
+        "#!/bin/sh\n"
+        'out=""\n'
+        'obs=""\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        "    --out=*) out=${arg#--out=} ;;\n"
+        "    --observation=*) obs=${arg#--observation=} ;;\n"
+        "  esac\n"
+        "done\n"
+        'if [ -n "$obs" ]; then\n'
+        '  printf \'{"stage":"verifying","status":"observed","reached":["%s"]}\\n\' "$obs" '
+        '> "$out"\n'
+        f'  kill -s {sig_short} "$PPID"\n'
+        "  exit 0\n"
+        "fi\n"
+        'printf \'{"stage":"verifying","status":"ok"}\\n\' > "$out"\n'
+        "exit 0\n"
     ).encode()
     apalache_script = _stubborn_apalache_script(server_pid_file)
     pins, payloads = _make_pins(quint_bytes=fake_quint, apalache_script=apalache_script)
@@ -817,7 +813,7 @@ async def test_real_cli_part_signal_after_last_tool_exits_leaves_no_receipt_and_
                 "j_pin.url: j_bytes, a_pin.url: a_bytes}),"
             ),
             "    process_runner=FakeProcessRunner(),",
-            "    async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.04),",
+            "    async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.02),",
             "    pins=pins,",
             "    port_allocator=LoopbackPortAllocator(),",
             ")",
@@ -1555,23 +1551,152 @@ async def test_review06_1_in_flight_port_loss_not_overridden_when_quint_exits_an
     assert receipt.outcome is VerifyOutcome.TOOL_ERROR
 
 
+class _ControllableDeadlineAnyio:
+    """Test proxy for `verify_module.anyio` arming supervision's deadline after a handshake."""
+
+    def __init__(self, *, capture_min_delay: float) -> None:
+        self._capture_min_delay = capture_min_delay
+        self._captured_scopes: list[anyio.CancelScope] = []
+        self.supervision_scope_entered = anyio.Event()
+
+    def current_time(self) -> float:
+        return anyio.current_time()
+
+    async def sleep(self, delay: float) -> None:
+        await anyio.sleep(delay)
+
+    @contextlib.asynccontextmanager
+    async def create_task_group(self) -> AsyncIterator[anyio.abc.TaskGroup]:
+        async with anyio.create_task_group() as tg:
+            yield tg
+
+    @contextlib.contextmanager
+    def move_on_after(self, delay: float) -> Iterator[anyio.CancelScope]:
+        with anyio.move_on_after(delay) as scope:
+            if delay >= self._capture_min_delay:
+                self._captured_scopes.append(scope)
+                if len(self._captured_scopes) >= EXPECTED_TWO_PIDS:
+                    self.supervision_scope_entered.set()
+            yield scope
+
+    def cancel_supervision_deadline(self) -> None:
+        """Fire supervision's check-deadline CancelScope on demand after probe readiness."""
+        self._captured_scopes[1].cancel()
+
+
+class _HandshakeLsofRunner:
+    """AsyncProcessRunner wrapper that waits for `started_file` before entering real teardown."""
+
+    def __init__(
+        self,
+        *,
+        started_file: Path,
+        probe_started: anyio.Event,
+        terminate_grace_seconds: float = 0.08,
+    ) -> None:
+        self._real_runner = AsyncProcessRunner(terminate_grace_seconds=terminate_grace_seconds)
+        self._started_file = started_file
+        self._probe_started = probe_started
+
+    def thread_limiter(self) -> anyio.CapacityLimiter:
+        return self._real_runner.thread_limiter()
+
+    def start(self, request: ProcessRequest) -> AbstractAsyncContextManager[AsyncManagedProcess]:
+        return self._real_runner.start(request)
+
+    async def run(self, request: ProcessRequest) -> ProcessResult:
+        async with self._real_runner.start(request) as proc:
+            await _wait_for_file(self._started_file, timeout_seconds=10.0)
+            self._probe_started.set()
+            result = await proc.terminate()
+            return ProcessResult(
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                timed_out=True,
+            )
+
+
+async def _assert_healthy_probe_past_deadline_reports_timeout(
+    *,
+    project: Path,
+    toolchain: VerifyToolchain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify an in-flight probe returning True past check deadline reports quint timeout."""
+    proxy = _ControllableDeadlineAnyio(capture_min_delay=5.0)
+    monkeypatch.setattr(verify_module, "anyio", proxy)
+    clock_offset = 0.0
+    monkeypatch.setattr(
+        verify_module,
+        "_current_time",
+        lambda: anyio.current_time() + clock_offset,
+    )
+
+    probe_started = anyio.Event()
+    deadline_fired = anyio.Event()
+    healthy_probe_calls = 0
+    healthy_probe_completed = False
+
+    class _SlowHealthyRecheckServer(FakeAsyncManagedProcess):
+        async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
+            nonlocal healthy_probe_calls, healthy_probe_completed
+            del port, timeout_seconds
+            healthy_probe_calls += 1
+            if healthy_probe_calls == 1:
+                return True
+            probe_started.set()
+            await deadline_fired.wait()
+            healthy_probe_completed = True
+            return True
+
+    def _start_healthy_case(request: ProcessRequest) -> FakeAsyncManagedProcess:
+        if len(request.argv) > 1 and request.argv[1] == "server":
+            port = int(
+                next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
+            )
+            return _SlowHealthyRecheckServer(owned_ports={port})
+        return FakeAsyncManagedProcess()
+
+    async def _fire_deadline_once_probe_starts() -> None:
+        nonlocal clock_offset
+        await probe_started.wait()
+        await proxy.supervision_scope_entered.wait()
+        clock_offset = 20.0
+        proxy.cancel_supervision_deadline()
+        deadline_fired.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_fire_deadline_once_probe_starts)
+        res_timeout = await verify_instance(
+            toolchain=toolchain,
+            project_root=project,
+            instance=_make_sample_instance(name="healthy_past_deadline", timeout_seconds=10.0),
+            runner=FakeAsyncProcessRunner(start_handler=_start_healthy_case),
+            port_allocator=FakePortAllocator(start=48_110),
+        )
+    assert deadline_fired.is_set()
+    assert healthy_probe_completed is True
+    assert res_timeout.outcome is VerifyOutcome.TOOL_ERROR
+    assert res_timeout.detail == "tool error: quint verify timed out after 10s"
+
+
 @pytest.mark.anyio
 async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_port_loss(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Check deadline hitting during an in-flight probe's grace still honours probe outcome."""
+    """Check deadline armed after probe startup during real teardown grace honours probe result."""
     project = _make_verify_project(tmp_path / "r06-2", with_mutant=False)
-    monkeypatch.setattr(verify_module, "_OWNERSHIP_RECHECK_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr(verify_module, "_OWNERSHIP_RECHECK_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(verify_module, "_SERVER_POLL_INTERVAL_SECONDS", 0.005)
 
     probe_started_file = tmp_path / "probe-started.pid"
     started_q = shlex.quote(str(probe_started_file))
     started_tmp_q = shlex.quote(str(probe_started_file.with_suffix(".tmp")))
 
-    # Real SIGTERM-ignoring POSIX sh lsof script invoked directly on the first periodic recheck:
-    # ignores SIGTERM and sleeps so its own probe timeout fires TERM right at the check deadline
-    # and enters AsyncProcessRunner's 200ms probe teardown grace before SIGKILL returns False.
+    # Real SIGTERM-ignoring POSIX sh lsof script: publishes its PID atomically once trap is armed;
+    # the test fires the check deadline only after this readiness marker appears.
     lsof_script = tmp_path / "fake-lsof-grace"
     lsof_script.write_text(
         "#!/bin/sh\n"
@@ -1581,6 +1706,15 @@ async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_por
         encoding="utf-8",
     )
     lsof_script.chmod(0o755)
+
+    proxy = _ControllableDeadlineAnyio(capture_min_delay=5.0)
+    monkeypatch.setattr(verify_module, "anyio", proxy)
+    probe_started = anyio.Event()
+    deadline_fired = anyio.Event()
+    lsof_runner = _HandshakeLsofRunner(
+        started_file=probe_started_file,
+        probe_started=probe_started,
+    )
 
     toolchain = _make_sample_toolchain(tmp_path)
     probe_calls = 0
@@ -1596,6 +1730,7 @@ async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_por
                 port,
                 timeout_seconds=timeout_seconds,
                 proc_root=tmp_path / "no-proc",
+                runner=lsof_runner,
                 lsof_bin=str(lsof_script),
             )
 
@@ -1607,16 +1742,26 @@ async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_por
             return _RealLsofOnRecheckServer(owned_ports={port})
         return FakeAsyncManagedProcess()
 
-    inst = _make_sample_instance(name="grace_check", timeout_seconds=0.35)
+    async def _arm_deadline_during_teardown_grace() -> None:
+        await probe_started.wait()
+        await proxy.supervision_scope_entered.wait()
+        await anyio.sleep(0)  # noqa: ASYNC115  Let proc.terminate() enter its shielded grace.
+        proxy.cancel_supervision_deadline()
+        deadline_fired.set()
+
+    inst = _make_sample_instance(name="grace_check", timeout_seconds=10.0)
     try:
-        res = await verify_instance(
-            toolchain=toolchain,
-            project_root=project,
-            instance=inst,
-            runner=FakeAsyncProcessRunner(start_handler=_start_lsof_case),
-            port_allocator=FakePortAllocator(start=48_100),
-        )
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_arm_deadline_during_teardown_grace)
+            res = await verify_instance(
+                toolchain=toolchain,
+                project_root=project,
+                instance=inst,
+                runner=FakeAsyncProcessRunner(start_handler=_start_lsof_case),
+                port_allocator=FakePortAllocator(start=48_100),
+            )
         assert probe_started_file.is_file()
+        assert deadline_fired.is_set()
         await _assert_pid_gone(int(probe_started_file.read_text(encoding="utf-8").strip()))
         assert res.outcome is VerifyOutcome.TOOL_ERROR
         assert res.detail is not None
@@ -1624,39 +1769,11 @@ async def test_review06_2_deadline_during_probe_teardown_grace_still_reports_por
     finally:
         _kill_recorded_pids(probe_started_file)
 
-    # Symmetric case: in-flight probe completes healthy past check deadline -> quint timed out.
-    healthy_probe_calls = 0
-    healthy_probe_completed = False
-
-    class _SlowHealthyRecheckServer(FakeAsyncManagedProcess):
-        async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
-            nonlocal healthy_probe_calls, healthy_probe_completed
-            del port, timeout_seconds
-            healthy_probe_calls += 1
-            if healthy_probe_calls == 1:
-                return True
-            await anyio.sleep(0.05)
-            healthy_probe_completed = True
-            return True
-
-    def _start_healthy_case(request: ProcessRequest) -> FakeAsyncManagedProcess:
-        if len(request.argv) > 1 and request.argv[1] == "server":
-            port = int(
-                next(a.removeprefix("--port=") for a in request.argv if a.startswith("--port="))
-            )
-            return _SlowHealthyRecheckServer(owned_ports={port})
-        return FakeAsyncManagedProcess()
-
-    res_timeout = await verify_instance(
+    await _assert_healthy_probe_past_deadline_reports_timeout(
+        project=project,
         toolchain=toolchain,
-        project_root=project,
-        instance=_make_sample_instance(name="healthy_past_deadline", timeout_seconds=0.025),
-        runner=FakeAsyncProcessRunner(start_handler=_start_healthy_case),
-        port_allocator=FakePortAllocator(start=48_110),
+        monkeypatch=monkeypatch,
     )
-    assert healthy_probe_completed is True
-    assert res_timeout.outcome is VerifyOutcome.TOOL_ERROR
-    assert res_timeout.detail == "tool error: quint verify timed out after 0.025s"
 
 
 def _runner_raising_on_wait(
@@ -2150,10 +2267,7 @@ async def test_review06_7_lsof_launch_failure_message_matches_base_without_dupli
 
     # End-to-end verify_instance check detail check.
     ap_script = tmp_path / "fake-ap-r06-7"
-    ap_script.write_text(
-        f"#!{sys.executable}\nimport time\nwhile True:\n    time.sleep(60)\n",
-        encoding="utf-8",
-    )
+    ap_script.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
     ap_script.chmod(0o755)
     qh = tmp_path / "qh-r06-7"
     qh.mkdir()
@@ -2165,7 +2279,7 @@ async def test_review06_7_lsof_launch_failure_message_matches_base_without_dupli
         apalache_version="0.62.4",
     )
     runner = AsyncProcessRunner(
-        terminate_grace_seconds=0.05,
+        terminate_grace_seconds=0.02,
         port_checker=functools.partial(
             owns_tcp_port,
             proc_root=tmp_path / "no-proc",
