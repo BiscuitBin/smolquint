@@ -1,10 +1,14 @@
 # Copyright 2026 Steven Cutting
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import anyio
+
+from smolquint.async_process import AsyncProcessRunner, AsyncProcessRunnerProtocol
 from smolquint.cache import ToolCache, ensure_cache_outside_project, resolve_cache_dir
 from smolquint.config import ProjectConfig, find_project_root, load_config
 from smolquint.download import Downloader, UrllibDownloader
@@ -68,6 +72,7 @@ class Runtime:
     pins: PinSet = SHIPPED_PINS
     port_allocator: PortAllocator = field(default_factory=LoopbackPortAllocator)
     patch_applier: PatchApplier = field(default_factory=UnifiedDiffPatchApplier)
+    async_process_runner: AsyncProcessRunnerProtocol = field(default_factory=AsyncProcessRunner)
 
 
 def default_runtime() -> Runtime:
@@ -80,6 +85,7 @@ def default_runtime() -> Runtime:
         pins=SHIPPED_PINS,
         port_allocator=LoopbackPortAllocator(),
         patch_applier=UnifiedDiffPatchApplier(),
+        async_process_runner=AsyncProcessRunner(),
     )
 
 
@@ -131,8 +137,8 @@ def _prepare_quint_toolchain(project_root: Path | None, runtime: Runtime) -> Qui
     return QuintToolchain(binary=quint_binary, quint_home=quint_home)
 
 
-def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
-    """Validate config and specs, install Quint + evaluator, typecheck specs, and run tests."""
+def _preflight_check_config(project_dir: Path) -> ProjectConfig:
+    """Load `smolquint.toml` and confirm all configured check and test specs exist."""
     config = load_config(project_dir)
 
     missing_list: list[Path] = []
@@ -144,30 +150,53 @@ def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
             missing_list.append(spec)
     if missing_list:
         raise MissingSpecsError(tuple(missing_list))
+    return config
 
-    toolchain = _prepare_quint_toolchain(config.root, runtime)
+
+async def _prepare_quint_toolchain_async(
+    project_root: Path | None,
+    runtime: Runtime,
+) -> QuintToolchain:
+    """Prepare the Quint toolchain in a limited worker thread until ticket 07 makes cache async."""
+    limiter = runtime.async_process_runner.thread_limiter()
+    toolchain = await anyio.to_thread.run_sync(
+        functools.partial(_prepare_quint_toolchain, project_root, runtime),
+        limiter=limiter,
+    )
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+    return toolchain
+
+
+async def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
+    """Validate config and specs, install Quint + evaluator, typecheck specs, and run tests."""
+    config = _preflight_check_config(project_dir)
+    toolchain = await _prepare_quint_toolchain_async(config.root, runtime)
 
     spec_results = tuple(
-        typecheck_spec(
-            toolchain=toolchain,
-            project_root=config.root,
-            spec_relpath=spec,
-            runner=runtime.process_runner,
-        )
-        for spec in config.specs
+        [
+            await typecheck_spec(
+                toolchain=toolchain,
+                project_root=config.root,
+                spec_relpath=spec,
+                runner=runtime.async_process_runner,
+            )
+            for spec in config.specs
+        ]
     )
 
     if not all(item.passed for item in spec_results):
         return CheckReport(specs=spec_results)
 
     test_results = tuple(
-        run_spec_test(
-            toolchain=toolchain,
-            project_root=config.root,
-            target=target,
-            runner=runtime.process_runner,
-        )
-        for target in config.tests
+        [
+            await run_spec_test(
+                toolchain=toolchain,
+                project_root=config.root,
+                target=target,
+                runner=runtime.async_process_runner,
+            )
+            for target in config.tests
+        ]
     )
     return CheckReport(specs=spec_results, tests=test_results)
 

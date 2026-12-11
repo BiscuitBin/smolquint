@@ -261,6 +261,8 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
             if isinstance(item.context_expr, ast.Call)
         }
         self._cli_run_count = 0
+        self._live_cli_run_count = 0
+        self._dead_branch_depth = 0
         self.violations: list[Violation] = []
 
     def _add(self, node: ast.AST, code: str, message: str) -> None:
@@ -466,6 +468,21 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
         self._check_value_reference(node)
         self.generic_visit(node)
 
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        if _is_type_checking_guard(node.test) or _is_false_constant(node.test):
+            self._dead_branch_depth += 1
+            try:
+                for stmt in node.body:
+                    self.visit(stmt)
+            finally:
+                self._dead_branch_depth -= 1
+        else:
+            for stmt in node.body:
+                self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
     def _check_anyio_run_call(self, node: ast.Call) -> None:
         if not self._allow_anyio_run:
             self._add(
@@ -475,11 +492,13 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
             )
             return
         self._cli_run_count += 1
+        if self._dead_branch_depth == 0:
+            self._live_cli_run_count += 1
         if self._cli_run_count > 1:
             self._add(
                 node,
                 "SC006",
-                f"{ALLOWED_RUN_PATH} may contain at most one `anyio.run` call (decision 0024)",
+                f"{ALLOWED_RUN_PATH} must contain exactly one `anyio.run` call (decision 0024)",
             )
         if any(kw.arg is None for kw in node.keywords):
             self._add(
@@ -586,6 +605,15 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
 
         self.generic_visit(node)
 
+    def visit_Module(self, node: ast.Module) -> None:
+        self.generic_visit(node)
+        if self._allow_anyio_run and self._live_cli_run_count == 0:
+            self._add(
+                node,
+                "SC006",
+                f"{ALLOWED_RUN_PATH} must contain exactly one `anyio.run` call (decision 0024)",
+            )
+
 
 def check_file(
     path: Path,
@@ -645,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run the structured-concurrency AST gate and exit 0 on clean code or 1 on violations."""
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     root: Path = args.root.resolve()
+    is_full_scan = not args.paths
     targets: list[Path] = (
         list(args.paths) if args.paths else [root / dirname for dirname in DEFAULT_SCAN_DIRS]
     )
@@ -662,6 +691,18 @@ def main(argv: list[str] | None = None) -> int:
         except SyntaxError as exc:
             sys.stderr.write(f"{_rel_posix(file_path, root)}:{exc.lineno or 1}: syntax error\n")
             return 1
+
+    if is_full_scan and not (root / ALLOWED_RUN_PATH).is_file():
+        violations.append(
+            Violation(
+                ALLOWED_RUN_PATH,
+                1,
+                1,
+                "SC006",
+                f"{ALLOWED_RUN_PATH} is missing; it must exist and contain exactly one "
+                "`anyio.run` call (decision 0024)",
+            )
+        )
 
     if violations:
         for violation in violations:

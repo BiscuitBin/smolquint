@@ -13,9 +13,10 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
+from smolquint.async_process import AsyncProcessRunner
 from smolquint.config import CONFIG_FILENAME, STARTER_SPEC_RELPATH
 from smolquint.errors import DownloadError, ToolExecutionError, UnsupportedPlatformError
-from smolquint.fakes import FakeDownloader, FakeProcessRunner
+from smolquint.fakes import FakeAsyncProcessRunner, FakeDownloader, FakeProcessRunner
 from smolquint.pins import ArtifactPin, PinSet, Platform
 from smolquint.process import ProcessRequest, ProcessResult
 from smolquint.workflows import Runtime
@@ -124,9 +125,9 @@ def _make_runtime(
     *,
     payload: bytes | None = FAKE_QUINT_BYTES,
     download_error: Exception | None = None,
-    process_runner: FakeProcessRunner | None = None,
+    process_runner: FakeAsyncProcessRunner | None = None,
     platform: Platform = Platform.LINUX_X86_64,
-) -> tuple[Runtime, FakeDownloader, FakeProcessRunner]:
+) -> tuple[Runtime, FakeDownloader, FakeAsyncProcessRunner]:
     pins = _test_pin_set()
     pin = pins.quint_for(platform)
     eval_pin = pins.evaluator_for(platform)
@@ -137,12 +138,13 @@ def _make_runtime(
         payloads=payloads,
         errors={pin.url: download_error} if download_error is not None else {},
     )
-    runner = process_runner or FakeProcessRunner(_passing_quint_handler)
+    runner = process_runner or FakeAsyncProcessRunner(_passing_quint_handler)
     runtime = Runtime(
         platform=platform,
         cache_dir=tmp_path / "user-cache",
         downloader=downloader,
-        process_runner=runner,
+        process_runner=FakeProcessRunner(),
+        async_process_runner=runner,
         pins=pins,
     )
     return runtime, downloader, runner
@@ -270,7 +272,7 @@ def test_cli_check_runs_every_configured_spec_and_reports_each_failure(
 
     runtime, _downloader, proc_runner = _make_runtime(
         tmp_path,
-        process_runner=FakeProcessRunner(handle),
+        process_runner=FakeAsyncProcessRunner(handle),
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
@@ -301,7 +303,7 @@ def test_cli_check_reports_timeout_against_spec(
 
     runtime, _downloader, _runner = _make_runtime(
         tmp_path,
-        process_runner=FakeProcessRunner(timeout_handler),
+        process_runner=FakeAsyncProcessRunner(timeout_handler),
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
@@ -426,7 +428,10 @@ def test_cli_check_reports_download_platform_and_tool_errors(
         msg = "Failed to start quint"
         raise ToolExecutionError(msg)
 
-    tool_runtime, _, _ = _make_runtime(tmp_path, process_runner=FakeProcessRunner(raise_tool))
+    tool_runtime, _, _ = _make_runtime(
+        tmp_path,
+        process_runner=FakeAsyncProcessRunner(raise_tool),
+    )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: tool_runtime)
     tool_res = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
     assert tool_res.exit_code == 1
@@ -443,7 +448,9 @@ def test_cli_check_handles_failure_without_diagnostics(
     monkeypatch.chdir(project)
     assert _cli_runner().invoke(cli_module.app, ["init"], prog_name="smolquint").exit_code == 0
 
-    silent_fail = FakeProcessRunner(lambda _req: ProcessResult(returncode=1, stdout="", stderr=""))
+    silent_fail = FakeAsyncProcessRunner(
+        lambda _req: ProcessResult(returncode=1, stdout="", stderr="")
+    )
     runtime, _, _ = _make_runtime(tmp_path, process_runner=silent_fail)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
@@ -466,6 +473,7 @@ def test_default_runtime_uses_detected_platform_and_cache_override(
 
     assert runtime.cache_dir == override.resolve()
     assert runtime.platform in {Platform.LINUX_X86_64, Platform.DARWIN_ARM64}
+    assert isinstance(runtime.async_process_runner, AsyncProcessRunner)
 
 
 def test_cli_check_refuses_cache_dir_inside_project(
@@ -481,12 +489,13 @@ def test_cli_check_refuses_cache_dir_inside_project(
     pins = _test_pin_set()
     pin = pins.quint_for(Platform.LINUX_X86_64)
     downloader = FakeDownloader({pin.url: FAKE_QUINT_BYTES})
-    proc_runner = FakeProcessRunner()
+    proc_runner = FakeAsyncProcessRunner()
     bad_runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=project / ".cache",
         downloader=downloader,
-        process_runner=proc_runner,
+        process_runner=FakeProcessRunner(),
+        async_process_runner=proc_runner,
         pins=pins,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: bad_runtime)
@@ -536,7 +545,7 @@ def test_cli_check_records_launch_failure_and_signal_exits_per_spec_without_abor
 
     runtime, _downloader, proc_runner = _make_runtime(
         tmp_path,
-        process_runner=FakeProcessRunner(handle),
+        process_runner=FakeAsyncProcessRunner(handle),
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 

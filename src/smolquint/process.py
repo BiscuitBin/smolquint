@@ -175,6 +175,7 @@ class ProcessResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    drain_completed: bool = True
 
 
 class ManagedProcess(Protocol):

@@ -8,10 +8,10 @@
 
 **Status:** ready-for-agent
 
-- [ ] `cli.py` has one `run_command` boundary that calls `anyio.run` once with `backend="asyncio"`, runs the signal-receiver task, and maps cancellation to the existing exit codes and messages; nothing else calls `anyio.run`
-- [ ] `smolquint check` runs async end to end on the async runner, with output, exit codes and messages unchanged
-- [ ] Cache access from `check` goes through `anyio.to_thread.run_sync` with a limiter and is never abandoned on cancel
-- [ ] Real-signal tests send SIGINT, SIGTERM and SIGHUP to a running `smolquint check` and pass on both backends, showing the child group is gone and the exit code and message are unchanged
-- [ ] The Allium spec was updated before the code and `just spec-gate` passes
+- [x] `cli.py` has one `run_command` boundary that calls `anyio.run` once with `backend="asyncio"`, runs the signal-receiver task, and maps cancellation to the existing exit codes and messages; nothing else calls `anyio.run`
+- [x] `smolquint check` runs async end to end on the async runner, with output, exit codes and messages unchanged
+- [x] Cache access from `check` goes through `anyio.to_thread.run_sync` with a limiter and is never abandoned on cancel
+- [x] Real-signal tests send SIGINT, SIGTERM and SIGHUP to a running `smolquint check` and pass on both backends, showing the child group is gone and the exit code and message are unchanged
+- [x] The Allium spec was updated before the code and `just spec-gate` passes
 - [ ] `just check` passes on both backends (asyncio and trio) with the 95% coverage floor, and CI's six gate legs are green
-- [ ] The PR body maps every removed or rewritten test to the test that replaces it
+- [x] The PR body maps every removed or rewritten test to the test that replaces it

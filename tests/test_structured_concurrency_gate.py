@@ -888,6 +888,47 @@ def test_ast_gate_avoids_false_positives_for_unrelated_cancellable_and_anyio_cla
         ),
         (
             "src/smolquint/cli.py",
+            "def entrypoint() -> None:\n    pass\n",
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "from typing import TYPE_CHECKING\n"
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "if TYPE_CHECKING:\n"
+                '    anyio.run(_noop, backend="asyncio")\n'
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "if False:\n"
+                '    anyio.run(_noop, backend="asyncio")\n'
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
+            (
+                "import anyio\n"
+                "async def _noop() -> None:\n"
+                "    pass\n"
+                "def run() -> None:\n"
+                '    anyio.run(_noop, backend="asyncio")\n'
+                "    if False:\n"
+                '        anyio.run(_noop, backend="asyncio")\n'
+            ),
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
             "import anyio\ndef f() -> object:\n    return anyio.run\n",
             "SC006",
         ),
@@ -957,6 +998,44 @@ def test_ast_gate_rejects_each_forbidden_pattern(
     captured = capsys.readouterr()
     assert exit_code == 1
     assert expected_code in captured.err
+
+
+def test_ast_gate_full_scan_requires_cli_py_while_targeted_scan_works(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Full scan fails with SC006 if `src/smolquint/cli.py` is absent; single-file scan passes."""
+    gate = _load_gate_module()
+    (tmp_path / "src" / "smolquint").mkdir(parents=True)
+    (tmp_path / "src" / "smolquint" / "__init__.py").write_text("", encoding="utf-8")
+    test_file = tmp_path / "tests" / "test_clean.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+
+    # Full scan must require the canonical cli.py file to exist.
+    full_rc = gate.main(["--root", str(tmp_path)])
+    full_err = capsys.readouterr().err
+    assert full_rc == 1
+    assert "SC006" in full_err
+    assert "src/smolquint/cli.py" in full_err
+
+    # Targeted single-file scan of an unrelated file still passes.
+    assert gate.main(["--root", str(tmp_path), str(test_file)]) == 0
+
+    # An `else:` branch of `if False:` is live at runtime and satisfies SC006.
+    cli_file = tmp_path / "src" / "smolquint" / "cli.py"
+    cli_file.write_text(
+        "import anyio\n"
+        "async def _noop() -> None:\n"
+        "    pass\n"
+        "def run() -> None:\n"
+        "    if False:\n"
+        "        pass\n"
+        "    else:\n"
+        '        anyio.run(_noop, backend="asyncio")\n',
+        encoding="utf-8",
+    )
+    assert gate.main(["--root", str(tmp_path)]) == 0
 
 
 def test_ast_gate_legacy_allowlist_mechanism_and_empty_default(tmp_path: Path) -> None:

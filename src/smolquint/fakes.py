@@ -11,7 +11,10 @@ from types import TracebackType
 
 import anyio
 
-from smolquint.async_process import AsyncManagedProcess
+from smolquint.async_process import (
+    DEFAULT_THREAD_LIMITER_TOKENS,
+    AsyncManagedProcess,
+)
 from smolquint.capabilities import VirtualizationStatus
 from smolquint.errors import DownloadError, ToolExecutionError
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult, StdioMode
@@ -340,13 +343,27 @@ class FakeAsyncProcessRunner:
         start_handler: (
             Callable[[ProcessRequest], AsyncManagedProcess | Awaitable[AsyncManagedProcess]] | None
         ) = None,
+        thread_limiter_tokens: int = DEFAULT_THREAD_LIMITER_TOKENS,
     ) -> None:
-        """Configure optional sync/async run and start handlers."""
+        """Configure optional sync/async run and start handlers and worker-thread limiter."""
+        if isinstance(thread_limiter_tokens, bool) or thread_limiter_tokens < 1:
+            msg = (
+                f"thread_limiter_tokens must be a positive integer, got {thread_limiter_tokens!r}"
+            )
+            raise ValueError(msg)
         self._handler = handler
         self._start_handler = start_handler
+        self._thread_limiter_tokens = thread_limiter_tokens
+        self._thread_limiter: anyio.CapacityLimiter | None = None
         self.calls: list[ProcessRequest] = []
         self.started_calls: list[ProcessRequest] = []
         self.started_processes: list[AsyncManagedProcess] = []
+
+    def thread_limiter(self) -> anyio.CapacityLimiter:
+        """Return this fake runner's lazily created CapacityLimiter inside the active loop."""
+        if self._thread_limiter is None:
+            self._thread_limiter = anyio.CapacityLimiter(self._thread_limiter_tokens)
+        return self._thread_limiter
 
     async def create_managed_process(self, request: ProcessRequest) -> AsyncManagedProcess:
         """Create the fake managed process handle for `request`."""

@@ -59,3 +59,4 @@ Add the new record to the index below.
 | [0023](0023-split-verify-and-ci-receipts.md) | Split verify across CI jobs and receipt join |
 | [0024](0024-structured-concurrency-on-anyio.md) | Structured concurrency on AnyIO, both-backend testing, and enforcement gates |
 | [0026](0026-async-process-core.md) | Async process core on AnyIO, registration shield, and async port ownership probes |
+| [0027](0027-command-boundary-and-check.md) | Single CLI AnyIO command boundary and async `smolquint check` |

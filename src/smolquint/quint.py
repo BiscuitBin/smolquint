@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from smolquint.async_process import AsyncProcessRunnerProtocol
 from smolquint.config import SpecTestTarget
 from smolquint.errors import ToolExecutionError
 from smolquint.process import ProcessRequest, ProcessResult, ProcessRunner, StdioMode
@@ -215,36 +216,100 @@ class QuintToolchain:
     quint_home: Path
 
 
-def typecheck_spec(
+def _build_typecheck_request(
     *,
     toolchain: QuintToolchain,
     project_root: Path,
     spec_relpath: Path,
-    runner: ProcessRunner,
+    scratch: str,
+    timeout_seconds: float,
+) -> ProcessRequest:
+    """Create isolated scratch dirs and build the `quint typecheck` ProcessRequest."""
+    scratch_root = Path(scratch)
+    home_dir = scratch_root / "home"
+    tmp_dir = scratch_root / "tmp"
+    home_dir.mkdir()
+    tmp_dir.mkdir()
+
+    env = build_quint_env(
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        quint_home=toolchain.quint_home,
+    )
+    return ProcessRequest(
+        argv=(
+            normalize_path(toolchain.binary),
+            "typecheck",
+            normalize_path(project_root / spec_relpath),
+        ),
+        cwd=project_root.resolve(),
+        env=env,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _build_spec_test_request(
+    *,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    target: SpecTestTarget,
+    scratch: str,
+    timeout_seconds: float,
+) -> tuple[ProcessRequest, Path]:
+    """Create isolated scratch dirs and build the `quint test` ProcessRequest and `--out` path."""
+    scratch_root = Path(scratch)
+    home_dir = scratch_root / "home"
+    tmp_dir = scratch_root / "tmp"
+    home_dir.mkdir()
+    tmp_dir.mkdir()
+    out_json = scratch_root / "test-out.json"
+
+    argv: list[str] = [
+        normalize_path(toolchain.binary),
+        "test",
+        f"--out={normalize_path(out_json)}",
+    ]
+    if target.main is not None:
+        argv.append(f"--main={target.main}")
+    if target.match is not None:
+        argv.append(f"--match={target.match}")
+    if target.max_samples is not None:
+        argv.append(f"--max-samples={target.max_samples}")
+    argv.append(normalize_path(project_root / target.spec))
+
+    env = build_quint_env(
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        quint_home=toolchain.quint_home,
+    )
+    request = ProcessRequest(
+        argv=tuple(argv),
+        cwd=project_root.resolve(),
+        env=env,
+        timeout_seconds=timeout_seconds,
+    )
+    return request, out_json
+
+
+async def typecheck_spec(
+    *,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    spec_relpath: Path,
+    runner: AsyncProcessRunnerProtocol,
     timeout_seconds: float = DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
 ) -> TypecheckSpecResult:
     """Run `quint typecheck` on one spec inside an isolated temporary child environment."""
-    spec_abs = normalize_path(project_root / spec_relpath)
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        scratch_root = Path(scratch)
-        home_dir = scratch_root / "home"
-        tmp_dir = scratch_root / "tmp"
-        home_dir.mkdir()
-        tmp_dir.mkdir()
-
-        env = build_quint_env(
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
-            quint_home=toolchain.quint_home,
-        )
-        request = ProcessRequest(
-            argv=(normalize_path(toolchain.binary), "typecheck", spec_abs),
-            cwd=project_root.resolve(),
-            env=env,
+        request = _build_typecheck_request(
+            toolchain=toolchain,
+            project_root=project_root,
+            spec_relpath=spec_relpath,
+            scratch=scratch,
             timeout_seconds=timeout_seconds,
         )
         try:
-            result = runner.run(request)
+            result = await runner.run(request)
         except ToolExecutionError as exc:
             return TypecheckSpecResult(
                 spec=spec_relpath,
@@ -261,8 +326,8 @@ def typecheck_spec(
             spec=spec_relpath,
             passed=False,
             returncode=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
+            stdout=result.stdout if result.drain_completed else "",
+            stderr=result.stderr if result.drain_completed else "",
             error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
             tool_error=True,
         )
@@ -288,50 +353,25 @@ def typecheck_spec(
     )
 
 
-def run_spec_test(
+async def run_spec_test(
     *,
     toolchain: QuintToolchain,
     project_root: Path,
     target: SpecTestTarget,
-    runner: ProcessRunner,
+    runner: AsyncProcessRunnerProtocol,
     timeout_seconds: float = DEFAULT_TEST_TIMEOUT_SECONDS,
 ) -> SpecTestResult:
     """Run `quint test` for one configured `[[tests]]` target using `--out <file.json>`."""
-    spec_abs = normalize_path(project_root / target.spec)
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        scratch_root = Path(scratch)
-        home_dir = scratch_root / "home"
-        tmp_dir = scratch_root / "tmp"
-        home_dir.mkdir()
-        tmp_dir.mkdir()
-        out_json = scratch_root / "test-out.json"
-
-        argv: list[str] = [
-            normalize_path(toolchain.binary),
-            "test",
-            f"--out={normalize_path(out_json)}",
-        ]
-        if target.main is not None:
-            argv.append(f"--main={target.main}")
-        if target.match is not None:
-            argv.append(f"--match={target.match}")
-        if target.max_samples is not None:
-            argv.append(f"--max-samples={target.max_samples}")
-        argv.append(spec_abs)
-
-        env = build_quint_env(
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
-            quint_home=toolchain.quint_home,
-        )
-        request = ProcessRequest(
-            argv=tuple(argv),
-            cwd=project_root.resolve(),
-            env=env,
+        request, out_json = _build_spec_test_request(
+            toolchain=toolchain,
+            project_root=project_root,
+            target=target,
+            scratch=scratch,
             timeout_seconds=timeout_seconds,
         )
         try:
-            result = runner.run(request)
+            result = await runner.run(request)
         except ToolExecutionError as exc:
             return SpecTestResult(
                 target=target,
@@ -352,8 +392,8 @@ def run_spec_test(
                 returncode=result.returncode,
                 passed_tests=(),
                 failed_tests=(),
-                stdout=result.stdout,
-                stderr=result.stderr,
+                stdout=result.stdout if result.drain_completed else "",
+                stderr=result.stderr if result.drain_completed else "",
                 error=f"tool error: quint test timed out after {timeout_seconds:g}s",
                 tool_error=True,
             )
