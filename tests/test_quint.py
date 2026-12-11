@@ -365,31 +365,44 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     assert res_sig.stdout == ""
     assert res_sig.stderr == ""
 
-    timeout_runner = _make_passthrough_fake_runner(returncode=-signal.SIGTERM, timed_out=True)
-    timeout_runtime, _, _ = _make_runtime(tmp_path, async_process_runner=timeout_runner)
-    monkeypatch.setattr(cli_module, "_build_runtime", lambda: timeout_runtime)
+    teardown_timed_runner = _make_passthrough_fake_runner(returncode=0, timed_out=True)
+    teardown_timed_runtime, _, _ = _make_runtime(
+        tmp_path, async_process_runner=teardown_timed_runner
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: teardown_timed_runtime)
 
-    res_timeout = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
-    assert res_timeout.exit_code == 1
-    assert "timed out" in res_timeout.stderr
+    res_teardown = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
+    assert res_teardown.exit_code == 0
+    assert res_teardown.stdout == ""
+    assert res_teardown.stderr == ""
 
 
 @pytest.mark.anyio
 async def test_run_quint_passthrough_direct_timeout_message_on_both_backends(
     tmp_path: Path,
 ) -> None:
-    """Direct `run_quint_passthrough` raises `ToolExecutionError` naming the timeout duration."""
+    """Direct `run_quint_passthrough` raises `ToolExecutionError` when wait scope times out."""
     project = tmp_path / "project"
     project.mkdir()
-    timeout_runner = _make_passthrough_fake_runner(returncode=-signal.SIGTERM, timed_out=True)
 
-    with pytest.raises(ToolExecutionError, match="timed out after 5s"):
+    async def _block_forever(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+        await anyio.Event().wait()
+        return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover  Never exits.
+
+    timeout_runner = FakeAsyncProcessRunner(
+        start_handler=lambda req: FakeAsyncManagedProcess(
+            wait_handler=_block_forever,
+            stdio=req.stdio,
+        )
+    )
+
+    with pytest.raises(ToolExecutionError, match=r"timed out after 0\.05s"):
         await run_quint_passthrough(
             toolchain=QuintToolchain(binary=tmp_path / "quint", quint_home=tmp_path / "qh"),
             cwd=project,
             args=("run",),
             runner=timeout_runner,
-            timeout_seconds=5.0,
+            timeout_seconds=0.05,
         )
 
 

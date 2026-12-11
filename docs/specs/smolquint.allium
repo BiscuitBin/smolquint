@@ -1344,18 +1344,23 @@ rule RunQuintPassthroughSucceeds {
     @guidance
         -- Runs through the `cli.py` `run_command` AnyIO boundary (preparing the
         -- pinned Quint binary and managed `QUINT_HOME` via limited
-        -- `anyio.to_thread.run_sync` until cache migration, settling pending
-        -- signals before spawning) and executes the pinned Quint binary via
-        -- `AsyncProcessRunner.start` in inherited-stdio mode (passing stdin,
-        -- stdout, stderr byte for byte with no decoding and no wrapper
-        -- banners), forwarding all arguments verbatim (including `--help`,
-        -- `--version`, and `--`) and forwarding `SIGINT`/`SIGTERM`/`SIGHUP`
-        -- (skipping inherited `SIG_IGN`) to the child's process group through
-        -- `CommandContext.forward_signals_to(proc.send_signal)` while waiting
-        -- and across shielded time-bounded process-group teardown (draining
-        -- queued signals before restoring the cancel policy) inside a
-        -- controlled environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`, plus
-        -- allow-listed terminal/locale variables), and returning exit code 0.
+        -- `anyio.to_thread.run_sync` until cache migration). Enforces one
+        -- atomic spawn decision point: settles pending signals before commit
+        -- (cancelling without spawning Quint if a signal arrived before the
+        -- decision point), then synchronously installs a buffering signal
+        -- forwarder before `AsyncProcessRunner.start` in inherited-stdio mode
+        -- (passing stdin, stdout, stderr byte for byte with no decoding and no
+        -- wrapper banners), forwarding all arguments verbatim (including
+        -- `--help`, `--version`, and `--`) and replaying any post-decision
+        -- signals (including those arriving between spawn and `start()`
+        -- yielding the handle) to `proc.send_signal` rather than turning them
+        -- into a teardown. Once the child group is gone, keeps the forwarder
+        -- installed as a no-op until `run_command_async` closes the signal
+        -- receiver so late signals never add wrapper stderr or drop the child's
+        -- exit code. Runs inside a controlled environment (`PATH`, `HOME`,
+        -- `TMPDIR`, `QUINT_HOME`, plus allow-listed terminal/locale variables),
+        -- spending the shielded teardown budget at most once, and returns exit
+        -- code 0 (even if a lingering descendant outlives the teardown budget).
 }
 
 rule RunQuintPassthroughNonZero {
@@ -1375,10 +1380,16 @@ rule RunQuintPassthroughNonZero {
     )
 
     @guidance
-        -- Returns Quint's exact non-zero exit code (or `128 + signal` when
-        -- terminated by a POSIX signal, including after forwarding
-        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group and tearing
-        -- down any surviving descendants) without modifying stdout or stderr.
+        -- Returns Quint's exact non-zero exit code, or `128 + signal` when
+        -- terminated by a POSIX signal (including after forwarding
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group) or when
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` arrives during active descendant
+        -- teardown after the leader exits (matching base `process.py` exit
+        -- status parity while still completing shielded teardown), without
+        -- modifying stdout or stderr. Keeps the forwarder installed as a no-op
+        -- once the child group is gone until `run_command_async` closes the
+        -- signal receiver so late signals preserve both the exit code and empty
+        -- stderr.
 }
 
 rule QuintFailsOnCacheInsideProject {
@@ -1449,8 +1460,11 @@ rule QuintFailsOnToolError {
     )
 
     @guidance
-        -- When Quint cannot be launched or times out, tears down any started
-        -- child process group, writes a clear error to stderr, and exits 1.
+        -- When Quint cannot be launched or the wait timeout scope itself
+        -- expires (`wait_scope.cancelled_caught`), tears down any started child
+        -- process group at most once, writes a clear error to stderr, and exits
+        -- 1. Teardown-budget expiry on a lingering descendant after the leader
+        -- already exited does not raise a child-timeout error.
 }
 
 rule QuintInterruptedBeforeChildSpawns {
@@ -1464,10 +1478,11 @@ rule QuintInterruptedBeforeChildSpawns {
 
     @guidance
         -- When `SIGINT`, `SIGTERM`, or `SIGHUP` (not inherited as `SIG_IGN`)
-        -- arrives during setup or toolchain preparation before the child
-        -- process spawns, the command boundary cancels the command scope,
-        -- awaits any in-flight limited `to_thread` cache worker without
-        -- abandoning it, skips spawning Quint, writes
+        -- arrives before the single spawn decision point (during setup,
+        -- toolchain preparation, or pre-spawn signal settlement), the command
+        -- boundary cancels the command scope synchronously, awaits any
+        -- in-flight limited `to_thread` cache worker without abandoning it,
+        -- skips spawning Quint completely, writes
         -- `Error: Quint interrupted by <SIG>.` to stderr, restores prior host
         -- signal dispositions, and exits with `128 + signal`.
 }
@@ -2655,10 +2670,13 @@ rule StartPassthroughAsyncCommand {
         -- `run_command_async` on both `asyncio` and `trio`), skipping inherited
         -- `SIG_IGN` signals, keeping one `open_signal_receiver` active across
         -- toolchain setup, child execution, shielded process-group teardown,
-        -- and post-body signal draining, forwarding `SIGINT`/`SIGTERM`/`SIGHUP`
-        -- to the child's process group via `CommandContext.forward_signals_to`
-        -- once spawned (and cancelling cleanly if interrupted before spawn),
-        -- and restoring prior host signal dispositions on exit.
+        -- and post-body signal draining. Uses one spawn decision point:
+        -- signals before commit cancel without spawning; signals from commit
+        -- onward are buffered until the handle exists and replayed to
+        -- `proc.send_signal` (recording `128 + signal` if a signal arrives
+        -- during active descendant teardown), and the forwarder stays installed
+        -- as a no-op once the group is gone until `run_command_async` closes
+        -- the signal receiver and restores prior host dispositions.
 }
 
 rule SpawnCapturedScopedChildProcess {
@@ -3124,10 +3142,14 @@ surface CliCommands {
         -- `smolquint quint ...` runs through the `cli.py` `run_command` AnyIO
         -- boundary on `AsyncProcessRunner.start` in inherited-stdio mode,
         -- passing its arguments, stdin/stdout/stderr (byte for byte), and exit
-        -- code (`0`, non-zero, or `128 + signal`) through unchanged while
-        -- forwarding `SIGINT`/`SIGTERM`/`SIGHUP` (skipping inherited `SIG_IGN`)
-        -- to the child's process group and preserving shielded time-bounded
-        -- process-group teardown and prior host signal dispositions.
+        -- code (`0`, non-zero, or `128 + signal`, including signals received
+        -- during active descendant teardown) through unchanged, using one
+        -- spawn decision point (cancelling without spawning before commit;
+        -- buffering and forwarding `SIGINT`/`SIGTERM`/`SIGHUP` after commit and
+        -- keeping a no-op forwarder until the receiver closes), spending the
+        -- shielded teardown budget at most once, raising timeout errors only
+        -- when the wait scope itself expires, and restoring prior host signal
+        -- dispositions.
 
     @guarantee CheckReportsEverySpecAndTest
         -- `smolquint check` fails when no specs are configured or any

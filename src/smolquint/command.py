@@ -64,18 +64,26 @@ class CommandContext:
         finally:
             self._active_check_id = previous
 
+    def set_signal_forwarder(
+        self,
+        forwarder: Callable[[signal.Signals], None] | None,
+    ) -> Callable[[signal.Signals], None] | None:
+        """Install `forwarder` on this command context and return the previous one."""
+        previous = self._signal_forwarder
+        self._signal_forwarder = forwarder
+        return previous
+
     @contextlib.contextmanager
     def forward_signals_to(
         self,
         forwarder: Callable[[signal.Signals], None],
     ) -> Iterator[None]:
         """Forward handled OS signals to `forwarder` instead of cancelling the command scope."""
-        previous = self._signal_forwarder
-        self._signal_forwarder = forwarder
+        previous = self.set_signal_forwarder(forwarder)
         try:
             yield
         finally:
-            self._signal_forwarder = previous
+            self.set_signal_forwarder(previous)
 
     def forward_signal(self, sig: signal.Signals) -> bool:
         """Dispatch `sig` to the active forwarder if installed; return True if forwarded."""

@@ -1,18 +1,18 @@
 # Copyright 2026 Steven Cutting
 """Quint invocation helpers following decision 0011's isolated child-environment contract."""
 
-import contextlib
 import json
 import os
 import signal
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 import anyio
 
-from smolquint.async_process import AsyncProcessRunnerProtocol
+from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunnerProtocol
 from smolquint.command import CommandContext
 from smolquint.config import SpecTestTarget
 from smolquint.errors import ToolExecutionError
@@ -449,6 +449,103 @@ def _build_passthrough_request(
     )
 
 
+class _ForwarderState(StrEnum):
+    """Lifecycle state of the passthrough signal forwarder."""
+
+    BUFFERING = "buffering"
+    FORWARDING = "forwarding"
+    TEARDOWN = "teardown"
+    FINISHED = "finished"
+
+
+class _PassthroughSignalForwarder:
+    """State machine forwarding post-decision signals to a passthrough child group.
+
+    States:
+    - `BUFFERING`: installed synchronously at the spawn decision point before `runner.start()`,
+        buffering signals until `start()` yields the handle.
+    - `FORWARDING`: replays buffered signals to `proc.send_signal()` and forwards live signals.
+    - `TEARDOWN`: entered when a live process group requires teardown after `proc.wait()` returns;
+        records the first signal received during active teardown (`teardown_signal`) for
+        `128 + signal` exit-code parity while forwarding to the group.
+    - `FINISHED`: no-op once the child group is gone; remains installed on `CommandContext` until
+        `run_command_async` closes its signal receiver so late signals never add wrapper stderr or
+        drop the child's exit code.
+    """
+
+    def __init__(self) -> None:
+        self._state = _ForwarderState.BUFFERING
+        self._buffered: list[signal.Signals] = []
+        self._proc: AsyncManagedProcess | None = None
+        self.teardown_signal: signal.Signals | None = None
+
+    def __call__(self, sig: signal.Signals) -> None:
+        if self._state is _ForwarderState.BUFFERING:
+            self._buffered.append(sig)
+            return
+        if self._state is _ForwarderState.FORWARDING:
+            if self._proc is not None:
+                self._proc.send_signal(sig)
+            return
+        if self._state is _ForwarderState.TEARDOWN:
+            if self.teardown_signal is None:
+                self.teardown_signal = sig
+            if self._proc is not None:
+                self._proc.send_signal(sig)
+
+    def attach_process(self, proc: AsyncManagedProcess) -> None:
+        """Bind `proc`, switch to live forwarding, and replay any buffered signals in order."""
+        self._proc = proc
+        self._state = _ForwarderState.FORWARDING
+        buffered = self._buffered
+        self._buffered = []
+        for sig in buffered:
+            proc.send_signal(sig)
+
+    def enter_teardown(self) -> None:
+        """Record signals arriving during active descendant teardown for `128+sig` exit."""
+        self._state = _ForwarderState.TEARDOWN
+
+    def mark_finished(self) -> None:
+        """Switch to no-op mode once the child process group is gone."""
+        self._state = _ForwarderState.FINISHED
+        self._proc = None
+        self._buffered.clear()
+
+
+async def _wait_for_passthrough_process(
+    proc: AsyncManagedProcess,
+    *,
+    timeout_seconds: float | None,
+) -> tuple[int, bool]:
+    """Wait for `proc` to exit up to `timeout_seconds`, returning `(returncode, timed_out)`."""
+    if timeout_seconds is None:
+        return await proc.wait(), False
+    returncode = -1
+    with anyio.move_on_after(timeout_seconds) as wait_scope:
+        returncode = await proc.wait()
+    return returncode, wait_scope.cancelled_caught
+
+
+def _resolve_passthrough_exit_code(
+    *,
+    returncode: int,
+    timed_out: bool,
+    timeout_seconds: float | None,
+    teardown_signal: signal.Signals | None,
+) -> int:
+    """Map passthrough child exit, wait timeout, or teardown signal to the CLI exit code."""
+    if teardown_signal is not None:
+        return SIGNAL_EXIT_OFFSET + int(teardown_signal)
+    if timed_out:
+        assert timeout_seconds is not None  # noqa: S101  `timed_out` is only set with a timeout.
+        msg = f"quint timed out after {timeout_seconds:g}s"
+        raise ToolExecutionError(msg)
+    if returncode < 0:
+        return SIGNAL_EXIT_OFFSET + (-returncode)
+    return returncode
+
+
 async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match check helpers.
     *,
     toolchain: QuintToolchain,
@@ -459,6 +556,13 @@ async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match 
     timeout_seconds: float | None = None,
 ) -> int:
     """Run the pinned Quint binary with inherited stdio and isolated environment."""
+    forwarder = _PassthroughSignalForwarder()
+    previous_forwarder: Callable[[signal.Signals], None] | None = None
+    returncode = -1
+    timed_out = False
+    launched = False
+    needs_teardown = False
+
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
         request = _build_passthrough_request(
             toolchain=toolchain,
@@ -467,35 +571,40 @@ async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match 
             scratch=scratch,
             timeout_seconds=timeout_seconds,
         )
+        # Spawn decision point: settle any signal delivered before this point (cancelling without
+        # spawning Quint), then synchronously install the buffering forwarder before entering
+        # `runner.start()` so post-decision signals are forwarded, never turned into a teardown.
         if command_context is not None:
             await command_context.settle_signals()
+            previous_forwarder = command_context.set_signal_forwarder(forwarder)
 
-        returncode = -1
-        timed_out = False
-        async with runner.start(request) as proc:
-            forward_ctx = (
-                command_context.forward_signals_to(proc.send_signal)
-                if command_context is not None
-                else contextlib.nullcontext()
-            )
-            with forward_ctx:
-                if timeout_seconds is not None:
-                    with anyio.move_on_after(timeout_seconds) as wait_scope:
-                        returncode = await proc.wait()
-                    timed_out = wait_scope.cancelled_caught
+        try:
+            async with runner.start(request) as proc:
+                launched = True
+                forwarder.attach_process(proc)
+                returncode, timed_out = await _wait_for_passthrough_process(
+                    proc,
+                    timeout_seconds=timeout_seconds,
+                )
+                needs_teardown = timed_out or proc.process_group_alive()
+                if needs_teardown:
+                    forwarder.enter_teardown()
                 else:
-                    returncode = await proc.wait()
-                term_result = await proc.terminate()
-                if command_context is not None:
-                    await command_context.settle_signals()
+                    forwarder.mark_finished()
 
-    if timed_out or term_result.timed_out:
-        detail = (
-            f"quint timed out after {timeout_seconds:g}s"
-            if timeout_seconds is not None
-            else "quint timed out"
-        )
-        raise ToolExecutionError(detail)
-    if returncode < 0:
-        return SIGNAL_EXIT_OFFSET + (-returncode)
-    return returncode
+            if needs_teardown and command_context is not None:
+                await command_context.settle_signals()
+        except BaseException:
+            if not launched and command_context is not None:
+                command_context.set_signal_forwarder(previous_forwarder)
+            raise
+        finally:
+            if launched:
+                forwarder.mark_finished()
+
+    return _resolve_passthrough_exit_code(
+        returncode=returncode,
+        timed_out=timed_out,
+        timeout_seconds=timeout_seconds,
+        teardown_signal=forwarder.teardown_signal,
+    )

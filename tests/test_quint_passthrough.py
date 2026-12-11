@@ -10,7 +10,8 @@ import select
 import signal
 import sys
 import tarfile
-from collections.abc import AsyncIterator
+import tempfile
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +19,9 @@ import anyio
 import pytest
 import typer
 
+import smolquint.async_process as async_proc_mod
 import smolquint.cli as cli_module
+import smolquint.quint as quint_mod
 from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME
@@ -38,6 +41,7 @@ SIGNAL_EXIT_OFFSET = 128
 EXPECTED_TWO_PIDS = 2
 TRAPPED_EXIT_CODE = 42
 CLI_RAW_EXIT_CODE = 19
+LEADER_NONZERO_EXIT = 37
 
 
 def _build_deterministic_evaluator_tar(binary_bytes: bytes = b"#!/bin/sh\nexit 0\n") -> bytes:
@@ -1081,3 +1085,471 @@ async def test_quint_passthrough_outer_cancel_propagates_and_kills_child_group(
         await _assert_process_group_gone(pids[0])
     finally:
         _kill_fixture_group(cancel_ready)
+
+
+# ---------- Review 04 (1)-(4): signal timing, post-exit, teardown, budget ---
+
+
+def _trapping_single_signal_script(
+    ready_file: Path,
+    *,
+    exit_code: int = TRAPPED_EXIT_CODE,
+) -> bytes:
+    """Build a fake `quint` that traps SIGTERM, writes `ready_file`, and exits `exit_code`."""
+    script = "\n".join(
+        [
+            f"#!{sys.executable}",
+            "import pathlib, signal, sys, time",
+            "got = []",
+            "def _on_sig(signum, _frame):",
+            "    got.append(signum)",
+            "signal.signal(signal.SIGTERM, _on_sig)",
+            f"ready = pathlib.Path({str(ready_file)!r})",
+            "tmp = ready.with_suffix('.tmp')",
+            "tmp.write_text('ready', encoding='utf-8')",
+            "tmp.replace(ready)",
+            "deadline = time.monotonic() + 10.0",
+            "while not got and time.monotonic() < deadline:",
+            "    time.sleep(0.01)",
+            f"sys.exit({exit_code} if got else 99)",
+        ]
+    )
+    return (script + "\n").encode()
+
+
+def _leader_with_sigterm_acking_descendant_script(
+    *,
+    leader_exit: int,
+    descendant_ready: Path,
+    sigterm_ack: Path,
+    descendant_pid_file: Path,
+    hold_seconds: float = 0.25,
+) -> bytes:
+    """Build a fake `quint` that exits `leader_exit` leaving a SIGTERM-acking descendant."""
+    descendant_code = "\n".join(
+        [
+            "import os, pathlib, signal, sys, time",
+            f"ack = pathlib.Path({str(sigterm_ack)!r})",
+            "acked = [False]",
+            "def _on_term(_signum, _frame):",
+            "    acked[0] = True",
+            "    tmp = ack.with_suffix('.tmp')",
+            "    tmp.write_text('acked', encoding='utf-8')",
+            "    tmp.replace(ack)",
+            "signal.signal(signal.SIGTERM, _on_term)",
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)",
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)",
+            f"ready = pathlib.Path({str(descendant_ready)!r})",
+            "tmp_r = ready.with_suffix('.tmp')",
+            "tmp_r.write_text(str(os.getpid()), encoding='utf-8')",
+            "tmp_r.replace(ready)",
+            "deadline = time.monotonic() + 10.0",
+            "while not acked[0] and time.monotonic() < deadline:",
+            "    time.sleep(0.01)",
+            f"time.sleep({hold_seconds!r})",
+            "sys.exit(0)",
+        ]
+    )
+    script = "\n".join(
+        [
+            f"#!{sys.executable}",
+            "import pathlib, subprocess, sys, time",
+            (
+                f"child = subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+            ),
+            f"ready = pathlib.Path({str(descendant_ready)!r})",
+            "deadline = time.monotonic() + 10.0",
+            "while not ready.is_file() and time.monotonic() < deadline:",
+            "    time.sleep(0.01)",
+            (
+                f"pathlib.Path({str(descendant_pid_file)!r})"
+                ".write_text(str(child.pid), encoding='utf-8')"
+            ),
+            f"sys.exit({leader_exit})",
+        ]
+    )
+    return (script + "\n").encode()
+
+
+@pytest.mark.anyio
+async def test_review04_1a_single_spawn_decision_point_never_cancels_after_launching_quint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signal at spawn boundary either cancels with zero launch OR forwards without cancelling."""
+    project = tmp_path / "decision-point-project"
+    project.mkdir()
+    quint_home = tmp_path / "decision-point-qh"
+    quint_home.mkdir()
+    launched_marker = tmp_path / "decision-launched.marker"
+    detached_pid_file = tmp_path / "decision-detached.pid"
+    quint_bin = tmp_path / "quint-decision"
+
+    detached_code = "\n".join(
+        [
+            "import os, pathlib, time",
+            (
+                f"pathlib.Path({str(detached_pid_file)!r})"
+                ".write_text(str(os.getpid()), encoding='utf-8')"
+            ),
+            "time.sleep(60)",
+        ]
+    )
+    quint_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+        f"pathlib.Path({str(launched_marker)!r}).write_text('launched', encoding='utf-8')\n"
+        f"subprocess.Popen([sys.executable, '-I', '-c', {detached_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "start_new_session=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    quint_bin.chmod(0o755)
+
+    # Case A: signal delivered before the spawn decision point (during request building)
+    # MUST cancel and spawn nothing.
+    real_build = quint_mod._build_passthrough_request  # noqa: SLF001  Boundary timing hook.
+
+    def _build_with_pre_decision_signal(
+        *,
+        toolchain: QuintToolchain,
+        cwd: Path,
+        args: tuple[str, ...] | list[str],
+        scratch: str,
+        timeout_seconds: float | None,
+    ) -> ProcessRequest:
+        req = real_build(
+            toolchain=toolchain,
+            cwd=cwd,
+            args=args,
+            scratch=scratch,
+            timeout_seconds=timeout_seconds,
+        )
+        os.kill(os.getpid(), signal.SIGTERM)
+        return req
+
+    monkeypatch.setattr(quint_mod, "_build_passthrough_request", _build_with_pre_decision_signal)
+    try:
+        with pytest.raises(CommandCancelledError) as pre_exc:
+            await cli_module.run_command_async(
+                lambda ctx: run_quint_passthrough(
+                    toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+                    cwd=project,
+                    args=("run",),
+                    runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+                    command_context=ctx,
+                ),
+                command_label="Quint",
+            )
+        assert pre_exc.value.sig is signal.SIGTERM
+        assert not launched_marker.exists()
+        assert not detached_pid_file.exists()
+    finally:
+        monkeypatch.setattr(quint_mod, "_build_passthrough_request", real_build)
+        _kill_fixture_group(detached_pid_file)
+
+    # Case B: signal delivered right as `anyio.open_process` runs inside `async_process.py:275`'s
+    # registration shield (after `settle_signals()` returned, before `forward_signals_to()` was
+    # installed). On HEAD, both backends launch Quint AND raise `CommandCancelledError` (turning
+    # the signal into a teardown and stranding a helper in its own session). With one spawn
+    # decision point before `start()`, it must NEVER both launch and cancel.
+    real_open_process = anyio.open_process
+
+    async def _open_with_signal_in_shield(
+        *args: object,
+        **kwargs: object,
+    ) -> anyio.abc.Process:
+        os.kill(os.getpid(), signal.SIGTERM)
+        for _ in range(8):
+            await anyio.sleep(0)  # noqa: ASYNC115  Deliver signal inside registration shield.
+        proc = await real_open_process(*args, **kwargs)  # type: ignore[arg-type]
+        await _wait_for_file(launched_marker, timeout_seconds=10.0)
+        return proc
+
+    monkeypatch.setattr(anyio, "open_process", _open_with_signal_in_shield)
+    try:
+        cancelled_exc: CommandCancelledError | None = None
+        exit_code: int | None = None
+        try:
+            exit_code = await cli_module.run_command_async(
+                lambda ctx: run_quint_passthrough(
+                    toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+                    cwd=project,
+                    args=("run",),
+                    runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+                    command_context=ctx,
+                ),
+                command_label="Quint",
+            )
+        except CommandCancelledError as exc:
+            cancelled_exc = exc
+
+        if cancelled_exc is not None:
+            assert not launched_marker.exists(), (
+                "Quint was launched even though command reported pre-spawn cancellation"
+            )
+            assert not detached_pid_file.exists()
+        else:
+            assert exit_code == SIGNAL_EXIT_OFFSET + int(signal.SIGTERM)
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open_process)
+        _kill_fixture_group(detached_pid_file)
+
+
+@pytest.mark.anyio
+async def test_review04_1b_signal_between_spawn_and_start_yield_is_forwarded_not_torn_down(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signal arriving before `__aenter__` post-spawn checkpoint replays to `proc.send_signal`."""
+    project = tmp_path / "post-spawn-window-project"
+    project.mkdir()
+    quint_home = tmp_path / "post-spawn-window-qh"
+    quint_home.mkdir()
+    ready_file = tmp_path / "post-spawn-trapping.ready"
+    quint_bin = tmp_path / "quint-trapping"
+    quint_bin.write_bytes(_trapping_single_signal_script(ready_file, exit_code=TRAPPED_EXIT_CODE))
+    quint_bin.chmod(0o755)
+
+    real_open_process = anyio.open_process
+
+    async def _open_and_signal_before_aenter_checkpoint(
+        *args: object,
+        **kwargs: object,
+    ) -> anyio.abc.Process:
+        proc = await real_open_process(*args, **kwargs)  # type: ignore[arg-type]
+        await _wait_for_file(ready_file, timeout_seconds=10.0)
+        os.kill(os.getpid(), signal.SIGTERM)
+        # Yield enough turns that `_watch_signals` processes SIGTERM BEFORE `async_process.py:858`.
+        for _ in range(8):
+            await anyio.sleep(0)  # noqa: ASYNC115  Test deterministic signal delivery ordering.
+        return proc
+
+    monkeypatch.setattr(anyio, "open_process", _open_and_signal_before_aenter_checkpoint)
+    rc = await cli_module.run_command_async(
+        lambda ctx: run_quint_passthrough(
+            toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+            cwd=project,
+            args=("repl",),
+            runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+            command_context=ctx,
+        ),
+        command_label="Quint",
+    )
+    assert rc == TRAPPED_EXIT_CODE
+
+
+@pytest.mark.anyio
+async def test_review04_2_late_signal_after_child_exit_keeps_exit_code_and_empty_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signals during temp-dir cleanup, `cli.py:444`, and final drain are no-ops after exit."""
+    project = tmp_path / "post-exit-project"
+    project.mkdir()
+    quint_home = tmp_path / "post-exit-qh"
+    quint_home.mkdir()
+    quint_bin = tmp_path / "quint-exit-37"
+    quint_bin.write_text(f"#!{sys.executable}\nimport sys\nsys.exit({LEADER_NONZERO_EXIT})\n")
+    quint_bin.chmod(0o755)
+
+    # 1. Signal arriving during `TemporaryDirectory` cleanup (after `runner.start()` exited).
+    real_cleanup = tempfile.TemporaryDirectory.__exit__
+    injected = [False]
+
+    def _cleanup_with_late_signal(
+        self: tempfile.TemporaryDirectory[str],
+        exc: type[BaseException] | None,
+        value: BaseException | None,
+        tb: object,
+    ) -> None:
+        if not injected[0]:
+            injected[0] = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        real_cleanup(self, exc, value, tb)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "__exit__", _cleanup_with_late_signal)
+    try:
+        rc = await cli_module.run_command_async(
+            lambda ctx: run_quint_passthrough(
+                toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+                cwd=project,
+                args=("check",),
+                runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+                command_context=ctx,
+            ),
+            command_label="Quint",
+        )
+    finally:
+        monkeypatch.setattr(tempfile.TemporaryDirectory, "__exit__", real_cleanup)
+
+    assert injected[0] is True
+    assert rc == LEADER_NONZERO_EXIT
+
+    # 2. Signal arriving between `run_quint_passthrough` returning and `cli.py:444` / final drain.
+    async def _cli_like_body(ctx: CommandContext) -> int:
+        exit_code = await run_quint_passthrough(
+            toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+            cwd=project,
+            args=("check",),
+            runner=AsyncProcessRunner(terminate_grace_seconds=0.15),
+            command_context=ctx,
+        )
+        os.kill(os.getpid(), signal.SIGINT)
+        await ctx.settle_signals()
+        return exit_code
+
+    rc_after = await cli_module.run_command_async(_cli_like_body, command_label="Quint")
+    assert rc_after == LEADER_NONZERO_EXIT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("leader_exit", "sig"),
+    [
+        (LEADER_NONZERO_EXIT, signal.SIGINT),
+        (LEADER_NONZERO_EXIT, signal.SIGTERM),
+        (LEADER_NONZERO_EXIT, signal.SIGHUP),
+        (0, signal.SIGINT),
+    ],
+)
+async def test_review04_3_signal_during_descendant_teardown_returns_128_plus_sig(
+    tmp_path: Path,
+    leader_exit: int,
+    sig: signal.Signals,
+) -> None:
+    """SIGINT/SIGTERM/SIGHUP during descendant teardown returns 128+sig with empty stderr."""
+    project = tmp_path / f"teardown-sig-{leader_exit}-{sig.name}"
+    project.mkdir()
+    quint_home = tmp_path / f"teardown-sig-qh-{leader_exit}-{sig.name}"
+    quint_home.mkdir()
+    desc_ready = tmp_path / f"desc-ready-{leader_exit}-{sig.name}"
+    sigterm_ack = tmp_path / f"sigterm-ack-{leader_exit}-{sig.name}"
+    desc_pid_file = tmp_path / f"desc-pid-{leader_exit}-{sig.name}"
+
+    quint_bin = tmp_path / f"quint-teardown-{leader_exit}-{sig.name}"
+    quint_bin.write_bytes(
+        _leader_with_sigterm_acking_descendant_script(
+            leader_exit=leader_exit,
+            descendant_ready=desc_ready,
+            sigterm_ack=sigterm_ack,
+            descendant_pid_file=desc_pid_file,
+        )
+    )
+    quint_bin.chmod(0o755)
+
+    body_done = anyio.Event()
+    exit_codes: list[int] = []
+
+    async def _send_signal_during_teardown() -> None:
+        await _wait_for_file(sigterm_ack, timeout_seconds=10.0)
+        if not body_done.is_set():
+            os.kill(os.getpid(), sig)
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_send_signal_during_teardown)
+            try:
+                rc = await cli_module.run_command_async(
+                    lambda ctx: run_quint_passthrough(
+                        toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+                        cwd=project,
+                        args=("run",),
+                        runner=AsyncProcessRunner(terminate_grace_seconds=1.0),
+                        command_context=ctx,
+                    ),
+                    command_label="Quint",
+                )
+                exit_codes.append(rc)
+            finally:
+                body_done.set()
+
+        desc_pid = int(desc_pid_file.read_text(encoding="utf-8").strip())
+        await _assert_process_gone(desc_pid)
+        assert exit_codes == [SIGNAL_EXIT_OFFSET + int(sig)]
+    finally:
+        _kill_fixture_group(desc_pid_file)
+
+
+@pytest.mark.anyio
+async def test_review04_4_teardown_budget_expiry_keeps_child_exit_and_runs_budget_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descendant surviving teardown budget keeps child exit 0 and spends teardown budget once."""
+    project = tmp_path / "budget-project"
+    project.mkdir()
+    quint_home = tmp_path / "budget-qh"
+    quint_home.mkdir()
+    desc_ready = tmp_path / "budget-desc-ready"
+    desc_pid_file = tmp_path / "budget-desc.pid"
+    quint_bin = tmp_path / "quint-budget"
+
+    desc_code = "\n".join(
+        [
+            "import os, pathlib, signal, time",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            f"r = pathlib.Path({str(desc_ready)!r})",
+            "t = r.with_suffix('.tmp')",
+            "t.write_text(str(os.getpid()), encoding='utf-8')",
+            "t.replace(r)",
+            "while True:",
+            "    time.sleep(60)",
+        ]
+    )
+    quint_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-I', '-c', {desc_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"ready = pathlib.Path({str(desc_ready)!r})\n"
+        "deadline = time.monotonic() + 10.0\n"
+        "while not ready.is_file() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        f"pathlib.Path({str(desc_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    quint_bin.chmod(0o755)
+
+    real_signal_pg = async_proc_mod._signal_process_group  # noqa: SLF001  Teardown budget seam.
+    real_teardown: Callable[..., object] = async_proc_mod._teardown_and_close_process  # noqa: SLF001  Spy count.
+    teardown_calls = 0
+
+    async def _counting_teardown(*args: object, **kwargs: object) -> None:
+        nonlocal teardown_calls
+        teardown_calls += 1
+        await real_teardown(*args, **kwargs)  # type: ignore[misc]
+        # Simulate teardown outliving `_teardown_process_shielded`'s budget (e.g. a lingering
+        # descendant that survives SIGTERM and SIGKILL past the budget), triggering
+        # `async_process.py:787-789` (`term_result.timed_out = True`).
+        await anyio.sleep(10.0)
+
+    # Suppress SIGTERM/SIGKILL to the descendant's group so it survives the entire teardown budget.
+    def _swallow_group_signal(_pgid: int, _sig: int) -> None:
+        return
+
+    monkeypatch.setattr(async_proc_mod, "_KILL_WAIT_FLOOR_SECONDS", 0.05)
+    monkeypatch.setattr(async_proc_mod, "_CLOSE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(async_proc_mod, "_signal_process_group", _swallow_group_signal)
+    monkeypatch.setattr(async_proc_mod, "_teardown_and_close_process", _counting_teardown)
+
+    try:
+        rc = await cli_module.run_command_async(
+            lambda ctx: run_quint_passthrough(
+                toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+                cwd=project,
+                args=("--version",),
+                runner=AsyncProcessRunner(terminate_grace_seconds=0.05),
+                command_context=ctx,
+            ),
+            command_label="Quint",
+        )
+        assert rc == 0
+        assert teardown_calls == 1
+    finally:
+        monkeypatch.setattr(async_proc_mod, "_signal_process_group", real_signal_pg)
+        _kill_fixture_group(desc_pid_file)

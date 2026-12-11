@@ -438,6 +438,9 @@ class AsyncManagedProcess(Protocol):
     def send_signal(self, sig: signal.Signals | int) -> None:
         """Deliver `sig` to the child's process group if still active."""
 
+    def process_group_alive(self) -> bool:
+        """Return True iff the child leader or any process in its group is still active."""
+
     async def owns_tcp_port(
         self,
         port: int,
@@ -639,6 +642,12 @@ class _AnyioManagedProcess:
         if self._proc.returncode is not None and not _process_group_alive(self._proc.pid):
             return
         _signal_process_group(self._proc.pid, int(sig))
+
+    def process_group_alive(self) -> bool:
+        """Return True iff the child leader or any process in its group is still active."""
+        if self._process_torn_down or self._result is not None or self._terminal_error is not None:
+            return False
+        return self._proc.returncode is None or _process_group_alive(self._proc.pid)
 
     async def owns_tcp_port(
         self,

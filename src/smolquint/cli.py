@@ -210,13 +210,16 @@ async def run_command_async(
                             continue
                         received_signal = sig
                         cancelled_check_id = ctx.active_check_id
-                        await scope_ready.wait()
+                        if not command_scope_box:
+                            await scope_ready.wait()
                         command_scope_box[0].cancel()
 
                 await tg.start(_watch_signals)
                 try:
                     with anyio.CancelScope() as command_scope:
                         command_scope_box.append(command_scope)
+                        if received_signal is not None:
+                            command_scope.cancel()
                         scope_ready.set()
                         body_result.append(await body(ctx))
                 except BaseException as exc:
