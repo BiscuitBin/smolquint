@@ -12,6 +12,7 @@
 - [ ] The artifact lock uses non-blocking `flock` with `anyio.sleep` back-off, and a test shows a waiter being cancelled while another holder keeps the lock
 - [ ] Hashing and extraction run in limited worker threads that are never abandoned on cancel
 - [ ] A test cancels mid-download and shows no partial artifact remains in the cache
+- [ ] A real SIGINT, SIGTERM or SIGHUP sent to `smolquint check` while it is blocked on a slow download, or waiting for an artifact lock held by another process, ends the command promptly (within the bounded teardown) with the interrupt exit code and message; a second signal is never needed. This removes the waits accepted in ticket 03 for the `to_thread` cache bridge
 - [ ] Download tests use `pytest-httpx2` (or `httpx2-respx` with the reason in decision 0025); lock-contention tests use anyio tasks or subprocesses, not threads
 - [ ] Decision 0025 records httpx2 and the mocking library and supersedes decision 0015's stdlib-only clause; the `to_thread` cache bridges from tickets 03-06 are gone
 - [ ] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
