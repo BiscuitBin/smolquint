@@ -8,12 +8,12 @@
 
 **Status:** ready-for-agent
 
-- [ ] `AsyncProcessRunner.run` returns captured stdout and stderr (drained concurrently, bounded drain after exit) and supports inherited stdio; `async with AsyncProcessRunner.start(...)` yields an `AsyncManagedProcess` and always tears its group down on exit
-- [ ] Teardown is SIGTERM to the group, a bounded wait, then SIGKILL, run inside a shielded scope with a time limit; the PR cites the anyio source showing its own terminate/kill/aclose signal only the leader
-- [ ] Real-process tests on both backends prove: a descendant that outlives the leader is killed; a child that ignores SIGTERM is escalated to SIGKILL; output drain is bounded; cancelling during spawn and during the wait still tears the group down; no file descriptors leak
-- [ ] Async `owns_tcp_port` uses `/proc` on Linux and `lsof` through anyio with a time limit elsewhere, with tests for both paths through injectable seams
-- [ ] An async fake runner with the same shape exists and has its own contract tests
-- [ ] The synchronous runner, its fake and all callers are unchanged
-- [ ] The Allium spec was updated before the code and `just spec-gate` passes
+- [x] `AsyncProcessRunner.run` returns captured stdout and stderr (drained concurrently, bounded drain after exit) and supports inherited stdio; `async with AsyncProcessRunner.start(...)` yields an `AsyncManagedProcess` and always tears its group down on exit
+- [x] Teardown is SIGTERM to the group, a bounded wait, then SIGKILL, run inside a shielded scope with a time limit; the PR cites the anyio source showing its own terminate/kill/aclose signal only the leader
+- [x] Real-process tests on both backends prove: a descendant that outlives the leader is killed; a child that ignores SIGTERM is escalated to SIGKILL; output drain is bounded; cancelling during spawn and during the wait still tears the group down; no file descriptors leak
+- [x] Async `owns_tcp_port` uses `/proc` on Linux and `lsof` through anyio with a time limit elsewhere, with tests for both paths through injectable seams
+- [x] An async fake runner with the same shape exists and has its own contract tests
+- [x] The synchronous runner, its fake and all callers are unchanged
+- [x] The Allium spec was updated before the code and `just spec-gate` passes
 - [ ] `just check` passes on both backends (asyncio and trio) with the 95% coverage floor, and CI's six gate legs are green
-- [ ] The PR body maps every removed or rewritten test to the test that replaces it
+- [x] The PR body maps every removed or rewritten test to the test that replaces it
