@@ -8,7 +8,6 @@ from pathlib import Path
 
 import anyio
 
-from smolquint.async_process import AsyncProcessRunner, AsyncProcessRunnerProtocol
 from smolquint.cache import ToolCache, ensure_cache_outside_project, resolve_cache_dir
 from smolquint.command import CommandContext
 from smolquint.config import ProjectConfig, find_project_root, load_config
@@ -23,10 +22,10 @@ from smolquint.errors import (
 from smolquint.mutants import PatchApplier, UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import SHIPPED_PINS, PinSet, Platform, detect_platform
 from smolquint.process import (
+    AnyioProcessRunner,
     LoopbackPortAllocator,
     PortAllocator,
     ProcessRunner,
-    SubprocessRunner,
 )
 from smolquint.quint import (
     QuintToolchain,
@@ -72,7 +71,6 @@ class Runtime:
     pins: PinSet = SHIPPED_PINS
     port_allocator: PortAllocator = field(default_factory=LoopbackPortAllocator)
     patch_applier: PatchApplier = field(default_factory=UnifiedDiffPatchApplier)
-    async_process_runner: AsyncProcessRunnerProtocol = field(default_factory=AsyncProcessRunner)
 
 
 def default_runtime() -> Runtime:
@@ -81,11 +79,10 @@ def default_runtime() -> Runtime:
         platform=detect_platform(),
         cache_dir=resolve_cache_dir(),
         downloader=HttpxDownloader(),
-        process_runner=SubprocessRunner(),
+        process_runner=AnyioProcessRunner(),
         pins=SHIPPED_PINS,
         port_allocator=LoopbackPortAllocator(),
         patch_applier=UnifiedDiffPatchApplier(),
-        async_process_runner=AsyncProcessRunner(),
     )
 
 
@@ -131,7 +128,7 @@ async def _prepare_quint_toolchain(
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
-        thread_limiter=runtime.async_process_runner.thread_limiter(),
+        thread_limiter=runtime.process_runner.thread_limiter(),
     )
     quint_binary = await cache.ensure_binary(runtime.pins.quint_for(runtime.platform))
     quint_home = await cache.ensure_project_quint_home(
@@ -168,7 +165,7 @@ async def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
                 toolchain=toolchain,
                 project_root=config.root,
                 spec_relpath=spec,
-                runner=runtime.async_process_runner,
+                runner=runtime.process_runner,
             )
             for spec in config.specs
         ]
@@ -183,7 +180,7 @@ async def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
                 toolchain=toolchain,
                 project_root=config.root,
                 target=target,
-                runner=runtime.async_process_runner,
+                runner=runtime.process_runner,
             )
             for target in config.tests
         ]
@@ -205,7 +202,7 @@ async def run_quint(
         toolchain=toolchain,
         cwd=cwd,
         args=args,
-        runner=runtime.async_process_runner,
+        runner=runtime.process_runner,
         command_context=command_context,
     )
 
@@ -246,7 +243,7 @@ async def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> Ver
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
-        thread_limiter=runtime.async_process_runner.thread_limiter(),
+        thread_limiter=runtime.process_runner.thread_limiter(),
     )
     quint_pin = runtime.pins.quint_for(runtime.platform)
     evaluator_pin = runtime.pins.evaluator_for(runtime.platform)
@@ -304,7 +301,7 @@ async def _run_planned_verify_check(
             toolchain=toolchain,
             project_root=config.root,
             instance=check.instance,
-            runner=runtime.async_process_runner,
+            runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
             command_ctx=command_ctx,
         )
@@ -313,7 +310,7 @@ async def _run_planned_verify_check(
             toolchain=toolchain,
             project_root=config.root,
             instance=check.instance,
-            runner=runtime.async_process_runner,
+            runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
             command_ctx=command_ctx,
         )
@@ -323,7 +320,7 @@ async def _run_planned_verify_check(
             toolchain=toolchain,
             project_root=config.root,
             target=WitnessTarget(instance=check.instance, witness=check.target),
-            runner=runtime.async_process_runner,
+            runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
             command_ctx=command_ctx,
         )
@@ -333,7 +330,7 @@ async def _run_planned_verify_check(
         project_root=config.root,
         instance=check.instance,
         mutant=check.mutant,
-        runner=runtime.async_process_runner,
+        runner=runtime.process_runner,
         port_allocator=runtime.port_allocator,
         patch_applier=runtime.patch_applier,
         configured_specs=config.specs,
@@ -430,7 +427,7 @@ async def run_verify(
                     toolchain=toolchain,
                     project_root=config.root,
                     instance=inst,
-                    runner=runtime.async_process_runner,
+                    runner=runtime.process_runner,
                     port_allocator=runtime.port_allocator,
                     command_ctx=command_ctx,
                 )
@@ -442,7 +439,7 @@ async def run_verify(
                     project_root=config.root,
                     instance=instances_by_name[mutant.instance],
                     mutant=mutant,
-                    runner=runtime.async_process_runner,
+                    runner=runtime.process_runner,
                     port_allocator=runtime.port_allocator,
                     patch_applier=runtime.patch_applier,
                     configured_specs=config.specs,

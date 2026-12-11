@@ -13,11 +13,16 @@ from typing import NoReturn
 
 import anyio
 
-from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunnerProtocol
 from smolquint.command import CommandContext
 from smolquint.config import VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
-from smolquint.process import PortAllocator, ProcessRequest, ProcessResult
+from smolquint.process import (
+    ManagedProcess,
+    PortAllocator,
+    ProcessRequest,
+    ProcessResult,
+    ProcessRunner,
+)
 from smolquint.quint import build_quint_env, describe_signal, normalize_path
 
 VERIFY_EXIT_OK = 0
@@ -503,7 +508,7 @@ class _ReadinessState:
 
 async def _poll_server_port(
     *,
-    server: AsyncManagedProcess,
+    server: ManagedProcess,
     port: int,
     deadline: float,
     state: _ReadinessState,
@@ -533,7 +538,7 @@ async def _poll_server_port(
 
 async def _wait_for_server_ready(
     *,
-    server: AsyncManagedProcess,
+    server: ManagedProcess,
     port: int,
     deadline: float,
 ) -> tuple[bool, ProcessResult | None]:
@@ -583,7 +588,7 @@ class _InstanceContext:
     check: VerifyCheckSpec
     spec_abs: str
     deadline: float
-    runner: AsyncProcessRunnerProtocol
+    runner: ProcessRunner
 
 
 @dataclass(frozen=True)
@@ -599,7 +604,7 @@ class _AttemptOutcome:
     server_lost_port: bool = False
 
 
-async def _server_lost_outcome(server: AsyncManagedProcess) -> _AttemptOutcome:
+async def _server_lost_outcome(server: ManagedProcess) -> _AttemptOutcome:
     """Record whether the owned Apalache server exited or lost its listener port."""
     exited = server.returncode is not None
     server_result = await server.terminate()
@@ -608,7 +613,7 @@ async def _server_lost_outcome(server: AsyncManagedProcess) -> _AttemptOutcome:
     return _AttemptOutcome(proc=server_result, server_lost_port=True)
 
 
-async def _timed_out_quint_outcome(quint_proc: AsyncManagedProcess) -> _AttemptOutcome:
+async def _timed_out_quint_outcome(quint_proc: ManagedProcess) -> _AttemptOutcome:
     """Terminate Quint on deadline expiry and return a timed-out outcome."""
     quint_result = await quint_proc.terminate()
     return _AttemptOutcome(
@@ -635,8 +640,8 @@ def _timed_out_result(quint_result: ProcessResult) -> _AttemptOutcome:
 
 async def _finalize_completed_quint(
     *,
-    quint_proc: AsyncManagedProcess,
-    server: AsyncManagedProcess,
+    quint_proc: ManagedProcess,
+    server: ManagedProcess,
     port: int,
     deadline: float,
 ) -> _AttemptOutcome:
@@ -670,7 +675,7 @@ class _SupervisionState:
 
 async def _recheck_server_port(
     *,
-    server: AsyncManagedProcess,
+    server: ManagedProcess,
     port: int,
     deadline: float,
     state: _SupervisionState,
@@ -707,8 +712,8 @@ async def _recheck_server_port(
 
 async def _supervise_quint_with_server(
     *,
-    quint_proc: AsyncManagedProcess,
-    server: AsyncManagedProcess,
+    quint_proc: ManagedProcess,
+    server: ManagedProcess,
     port: int,
     deadline: float,
 ) -> _AttemptOutcome:
@@ -969,7 +974,7 @@ async def run_verify_check(  # noqa: PLR0913  Explicit injected seams plus optio
     toolchain: VerifyToolchain,
     project_root: Path,
     check: VerifyCheckSpec,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
@@ -997,7 +1002,7 @@ async def _run_verify_check_attempts(
     toolchain: VerifyToolchain,
     project_root: Path,
     check: VerifyCheckSpec,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
 ) -> VerifyCheckResult:
     """Execute bounded port-retry attempts for one check spec within its deadline."""
@@ -1080,7 +1085,7 @@ async def verify_instance(  # noqa: PLR0913  Explicit injected seams plus option
     toolchain: VerifyToolchain,
     project_root: Path,
     instance: VerifyInstanceConfig,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
@@ -1121,7 +1126,7 @@ async def verify_canary(  # noqa: PLR0913  Explicit injected seams plus optional
     toolchain: VerifyToolchain,
     project_root: Path,
     instance: VerifyInstanceConfig,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
@@ -1158,7 +1163,7 @@ async def verify_witness(  # noqa: PLR0913  Explicit injected seams plus optiona
     toolchain: VerifyToolchain,
     project_root: Path,
     target: WitnessTarget,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
@@ -1187,7 +1192,7 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
     toolchain: VerifyToolchain,
     project_root: Path,
     instance: VerifyInstanceConfig,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> tuple[VerifyCheckResult, ...]:

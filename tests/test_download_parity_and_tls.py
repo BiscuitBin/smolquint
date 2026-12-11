@@ -26,7 +26,6 @@ import respx
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
-from smolquint.async_process import AsyncProcessRunner
 from smolquint.cache import CacheInspection, CacheState, ToolCache
 from smolquint.command import CommandCancelledError
 from smolquint.download import (
@@ -35,9 +34,9 @@ from smolquint.download import (
     _resolve_proxy_for_url,
 )
 from smolquint.errors import DownloadError
-from smolquint.fakes import FakeAsyncProcessRunner, FakeDownloader, FakeProcessRunner
+from smolquint.fakes import FakeDownloader, FakeProcessRunner
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 from smolquint.verify import VERIFY_EXIT_TOOL_ERROR
 from smolquint.workflows import Runtime, run_check
 
@@ -120,7 +119,7 @@ def _close_fds(fds: tuple[int, ...]) -> None:
             os.close(fd)
 
 
-async def _run_openssl(runner: AsyncProcessRunner, *args: str) -> str:
+async def _run_openssl(runner: AnyioProcessRunner, *args: str) -> str:
     # macOS ships LibreSSL as /usr/bin/openssl, which signs with SHA-1 unless `-sha256` is
     # passed; Python 3.13+ strict verification rejects SHA-1 signatures.
     res = await runner.run(ProcessRequest(argv=("openssl", *args), timeout_seconds=15.0))
@@ -128,7 +127,7 @@ async def _run_openssl(runner: AsyncProcessRunner, *args: str) -> str:
     return res.stdout.strip()
 
 
-async def _generate_named_curve_ec_key(runner: AsyncProcessRunner, key_path: Path) -> None:
+async def _generate_named_curve_ec_key(runner: AnyioProcessRunner, key_path: Path) -> None:
     """Generate a P-256 EC private key encoded with the named-curve OID (no explicit params)."""
     await _run_openssl(
         runner,
@@ -144,7 +143,7 @@ async def _generate_named_curve_ec_key(runner: AsyncProcessRunner, key_path: Pat
     )
 
 
-async def _assert_named_curve_cert(runner: AsyncProcessRunner, cert_path: Path) -> None:
+async def _assert_named_curve_cert(runner: AnyioProcessRunner, cert_path: Path) -> None:
     """Confirm `cert_path` uses named curve `prime256v1` with no explicit ECC parameters."""
     cert_text = await _run_openssl(runner, "x509", "-noout", "-text", "-in", str(cert_path))
     assert "ASN1 OID: prime256v1" in cert_text, cert_text
@@ -152,7 +151,7 @@ async def _assert_named_curve_cert(runner: AsyncProcessRunner, cert_path: Path) 
 
 
 async def _sign_leaf(
-    runner: AsyncProcessRunner,
+    runner: AnyioProcessRunner,
     work_dir: Path,
     spec: _LeafSpec,
 ) -> tuple[Path, Path]:
@@ -205,7 +204,7 @@ async def _sign_leaf(
 
 
 async def _generate_ca_and_leaf(
-    runner: AsyncProcessRunner,
+    runner: AnyioProcessRunner,
     work_dir: Path,
     spec: _CertSpec,
 ) -> tuple[Path, Path, Path, Path]:
@@ -264,7 +263,7 @@ async def _ensure_tls_material(tmp_path_factory: pytest.TempPathFactory) -> _Tls
         return _CACHED_TLS
 
     work_dir = tmp_path_factory.mktemp("local-tls-certs")
-    runner = AsyncProcessRunner()
+    runner = AnyioProcessRunner()
     ca1_cert, ca1_key, srv1_cert, srv1_key = await _generate_ca_and_leaf(
         runner,
         work_dir,
@@ -397,7 +396,6 @@ def _make_tls_check_project(tmp_path: Path, port: int) -> tuple[Path, Runtime]:
         cache_dir=tmp_path / "tls-cancel-cache",
         downloader=HttpxDownloader(timeout_seconds=30.0),
         process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(),
         pins=pins,
     )
     return project, runtime
@@ -1097,7 +1095,7 @@ async def test_two_real_installer_processes_serialize_and_download_once(
     child_env = {k: v for k, v in os.environ.items() if k not in excluded}
     child_env["SSL_CERT_FILE"] = str(tls.ca1_cert)
 
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
     results: list[tuple[int, str, str]] = []
 
     async def _run_installer() -> None:

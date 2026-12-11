@@ -17,7 +17,6 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
-from smolquint.async_process import AsyncManagedProcess
 from smolquint.command import CommandCancelledError
 from smolquint.config import (
     CONFIG_FILENAME,
@@ -31,9 +30,8 @@ from smolquint.errors import (
     PatchApplyError,
 )
 from smolquint.fakes import (
-    FakeAsyncManagedProcess,
-    FakeAsyncProcessRunner,
     FakeDownloader,
+    FakeManagedProcess,
     FakePatchApplier,
     FakePortAllocator,
     FakeProcessRunner,
@@ -46,7 +44,7 @@ from smolquint.mutants import (
     verify_mutant,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -231,13 +229,12 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
 _CANARY = "canary_reaches_one"
 
 
-class _VerifyFakeRunner(FakeAsyncProcessRunner):
+class _VerifyFakeRunner(FakeProcessRunner):
     """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
     def __init__(
         self,
-        quint_handler: Callable[[ProcessRequest], ProcessResult | AsyncManagedProcess]
-        | None = None,
+        quint_handler: Callable[[ProcessRequest], ProcessResult | ManagedProcess] | None = None,
     ) -> None:
         self._quint_handler = quint_handler
         self.server_calls: list[ProcessRequest] = []
@@ -245,11 +242,11 @@ class _VerifyFakeRunner(FakeAsyncProcessRunner):
         self.canary_calls: list[ProcessRequest] = []
         super().__init__(start_handler=self._dispatch_start)
 
-    def _dispatch_start(self, request: ProcessRequest) -> AsyncManagedProcess:
+    def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             self.server_calls.append(request)
             port = int(_extract_flag(request.argv, "--port="))
-            return FakeAsyncManagedProcess(owned_ports={port})
+            return FakeManagedProcess(owned_ports={port})
         if f"--invariant={_CANARY}" in request.argv:
             # Instance canaries (ticket 08) always catch the vacuity probe here, so
             # these tests observe only instance and mutant invocations.
@@ -264,15 +261,15 @@ class _VerifyFakeRunner(FakeAsyncProcessRunner):
                 },
             )
             canary_result = ProcessResult(returncode=1, stdout="", stderr="")
-            return FakeAsyncManagedProcess(exit_result=canary_result)
+            return FakeManagedProcess(exit_result=canary_result)
         self.quint_calls.append(request)
         if self._quint_handler is None:
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=0, stdout="", stderr="")
             )
         handled = self._quint_handler(request)
         if isinstance(handled, ProcessResult):
-            return FakeAsyncManagedProcess(exit_result=handled)
+            return FakeManagedProcess(exit_result=handled)
         return handled
 
 
@@ -287,8 +284,7 @@ def _make_runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "user-cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=process_runner,
+        process_runner=process_runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=43_000),
         patch_applier=UnifiedDiffPatchApplier() if patch_applier is None else patch_applier,
@@ -1091,16 +1087,16 @@ async def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_pat
     cfg = load_config(project)
     captured_copy_roots: list[Path] = []
 
-    def sigterm_quint(request: ProcessRequest) -> AsyncManagedProcess:
+    def sigterm_quint(request: ProcessRequest) -> ManagedProcess:
         spec_path = Path(request.argv[-1])
         captured_copy_roots.append(spec_path.parent.parent)
 
-        async def _wait(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+        async def _wait(_proc: FakeManagedProcess) -> ProcessResult:
             os.kill(os.getpid(), signal.SIGTERM)
             await anyio.sleep(60)
             return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
-        return FakeAsyncManagedProcess(wait_handler=_wait)
+        return FakeManagedProcess(wait_handler=_wait)
 
     runner = _VerifyFakeRunner(sigterm_quint)
     with pytest.raises(CommandCancelledError) as exc_info:
@@ -1552,15 +1548,15 @@ async def test_finding_2_signal_during_verification_removes_temp_copy(
     cfg = load_config(project)
     captured_roots: list[Path] = []
 
-    def signal_during_quint(request: ProcessRequest) -> AsyncManagedProcess:
+    def signal_during_quint(request: ProcessRequest) -> ManagedProcess:
         captured_roots.append(Path(request.argv[-1]).parent.parent)
 
-        async def _wait(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+        async def _wait(_proc: FakeManagedProcess) -> ProcessResult:
             os.kill(os.getpid(), sig)
             await anyio.sleep(60)
             return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
-        return FakeAsyncManagedProcess(wait_handler=_wait)
+        return FakeManagedProcess(wait_handler=_wait)
 
     with pytest.raises(CommandCancelledError) as exc_info:
         await cli_module.run_command_async(

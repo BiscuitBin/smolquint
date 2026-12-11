@@ -95,6 +95,15 @@ git worktree remove ../smolquint-<name>
 - **Releases:** Versioning, PyPI publishing, and failure recovery are documented in [docs/releasing.md](docs/releasing.md) and tracked in [CHANGELOG.md](CHANGELOG.md).
 - **Agent instructions:** Coding-agent rules live in [AGENTS.md](AGENTS.md).
 
+### Structured concurrency
+
+`smolquint` runs all process management, signal handling, waiting, file locking, and HTTPS downloads on AnyIO under the rules in [decision 0024](docs/decisions/0024-structured-concurrency-on-anyio.md), [decision 0025](docs/decisions/0025-httpx2-downloader-and-async-cache.md), [decision 0026](docs/decisions/0026-async-process-core.md), and [decision 0027](docs/decisions/0027-command-boundary-and-check.md):
+
+- **Single CLI boundary:** Only `src/smolquint/cli.py` calls `anyio.run(..., backend="asyncio")` (once, inside `run_command`).
+- **Scope-owned processes and downloads:** Run external processes through `smolquint.process.ProcessRunner` (`await runner.run(...)` / `async with runner.start(...) as proc`) and HTTPS transfers through `smolquint.download.Downloader` (`HttpxDownloader`). Banned APIs (`subprocess`, `threading`, `asyncio`, `concurrent.futures`, `multiprocessing`, `signal.signal`, `time.sleep`, `os.fork`, `os.system`, `os.popen`, `urllib.request`) are rejected by Ruff `TID251` across `src/` and `tests/`.
+- **Bounded shields, structured waits, and limited threads:** Use task groups under finite deadline scopes (`move_on_after`/`fail_after`), give every `CancelScope(shield=True)` a finite time limit, and pass an explicit non-`None` `CapacityLimiter` without `abandon_on_cancel=True` to `anyio.to_thread.run_sync`. Never import `anyio.from_thread` or `anyio.lowlevel`. Keep pure domain logic synchronous.
+- **Gates and backends:** `just check` enforces Ruff (`TID251` and `ASYNC`), the AST gate (`just concurrency-gate` via `scripts/check_structured_concurrency.py`), and the 95% branch-coverage floor independently on both `asyncio` and `trio` (run a single backend locally with `just py-test asyncio` / `just py-test trio` or `just coverage <backend>`).
+
 ## License
 
 Contributions are licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).

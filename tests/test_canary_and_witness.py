@@ -20,19 +20,17 @@ from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
 import smolquint.verify as verify_module
-from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
 from smolquint.fakes import (
-    FakeAsyncManagedProcess,
-    FakeAsyncProcessRunner,
     FakeDownloader,
+    FakeManagedProcess,
     FakePortAllocator,
     FakeProcessRunner,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -101,33 +99,33 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-class _VerifyFakeRunner(FakeAsyncProcessRunner):
+class _VerifyFakeRunner(FakeProcessRunner):
     """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
     def __init__(
         self,
         quint_handler: Callable[[ProcessRequest], ProcessResult],
         *,
-        server_handler: Callable[[ProcessRequest], AsyncManagedProcess] | None = None,
+        server_handler: Callable[[ProcessRequest], ManagedProcess] | None = None,
     ) -> None:
         self._quint_handler = quint_handler
         self._server_handler = server_handler
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
-        self.server_handles: list[FakeAsyncManagedProcess] = []
+        self.server_handles: list[FakeManagedProcess] = []
         super().__init__(start_handler=self._dispatch_start)
 
-    def _dispatch_start(self, request: ProcessRequest) -> AsyncManagedProcess:
+    def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             self.server_calls.append(request)
             if self._server_handler is not None:
                 return self._server_handler(request)
             port = int(_extract_flag(request.argv, "--port="))
-            handle = FakeAsyncManagedProcess(owned_ports={port})
+            handle = FakeManagedProcess(owned_ports={port})
             self.server_handles.append(handle)
             return handle
         self.quint_calls.append(request)
-        return FakeAsyncManagedProcess(exit_result=self._quint_handler(request))
+        return FakeManagedProcess(exit_result=self._quint_handler(request))
 
 
 def _make_runtime(
@@ -233,8 +231,7 @@ def _make_runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "user-cache",
         downloader=downloader,
-        process_runner=FakeProcessRunner(),
-        async_process_runner=process_runner,
+        process_runner=process_runner,
         pins=pins,
         port_allocator=ports,
     )
@@ -1096,7 +1093,7 @@ def test_cli_verify_witness_exits_3_when_deadline_crosses_during_final_ownership
 
     server_index = [0]
 
-    class _SlowFinalProbeServer(FakeAsyncManagedProcess):
+    class _SlowFinalProbeServer(FakeManagedProcess):
         """Returns True on final ownership probe after advancing clock past the deadline."""
 
         def __init__(self, port: int) -> None:
@@ -1110,13 +1107,13 @@ def test_cli_verify_witness_exits_3_when_deadline_crosses_during_final_ownership
                 now[0] += 6.0
             return True
 
-    def start_server(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def start_server(request: ProcessRequest) -> FakeManagedProcess:
         server_index[0] += 1
         port = int(_extract_flag(request.argv, "--port="))
         expected_witness_server_idx = 3
         if server_index[0] == expected_witness_server_idx:
             return _SlowFinalProbeServer(port)
-        return FakeAsyncManagedProcess(owned_ports={port})
+        return FakeManagedProcess(owned_ports={port})
 
     def handle(request: ProcessRequest) -> ProcessResult:
         if _has_flag_prefix(request.argv, "--observation="):
@@ -1329,8 +1326,7 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "sig-cache",
         downloader=downloader,
-        process_runner=FakeProcessRunner(),
-        async_process_runner=AsyncProcessRunner(terminate_grace_seconds=0.04),
+        process_runner=AnyioProcessRunner(terminate_grace_seconds=0.04),
         pins=pins,
         port_allocator=FakePortAllocator(free_ports),
     )

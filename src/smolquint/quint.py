@@ -12,11 +12,16 @@ from pathlib import Path
 
 import anyio
 
-from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunnerProtocol
 from smolquint.command import CommandContext
 from smolquint.config import SpecTestTarget
 from smolquint.errors import ToolExecutionError
-from smolquint.process import ProcessRequest, ProcessResult, StdioMode
+from smolquint.process import (
+    ManagedProcess,
+    ProcessRequest,
+    ProcessResult,
+    ProcessRunner,
+    StdioMode,
+)
 
 DEFAULT_TYPECHECK_TIMEOUT_SECONDS = 120.0
 DEFAULT_TEST_TIMEOUT_SECONDS = 120.0
@@ -300,7 +305,7 @@ async def typecheck_spec(
     toolchain: QuintToolchain,
     project_root: Path,
     spec_relpath: Path,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     timeout_seconds: float = DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
 ) -> TypecheckSpecResult:
     """Run `quint typecheck` on one spec inside an isolated temporary child environment."""
@@ -362,7 +367,7 @@ async def run_spec_test(
     toolchain: QuintToolchain,
     project_root: Path,
     target: SpecTestTarget,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     timeout_seconds: float = DEFAULT_TEST_TIMEOUT_SECONDS,
 ) -> SpecTestResult:
     """Run `quint test` for one configured `[[tests]]` target using `--out <file.json>`."""
@@ -478,7 +483,7 @@ class _PassthroughSignalForwarder:
         self._command_context = command_context
         self._state = _ForwarderState.BUFFERING
         self._buffered: list[signal.Signals] = []
-        self._proc: AsyncManagedProcess | None = None
+        self._proc: ManagedProcess | None = None
         self.interrupt_signal: signal.Signals | None = None
 
     def _record_interrupt(self, sig: signal.Signals) -> None:
@@ -502,7 +507,7 @@ class _PassthroughSignalForwarder:
             return
         self._record_interrupt(sig)
 
-    def attach_process(self, proc: AsyncManagedProcess) -> None:
+    def attach_process(self, proc: ManagedProcess) -> None:
         """Bind `proc`, switch to live forwarding, and replay any buffered signals in order."""
         self._proc = proc
         self._state = _ForwarderState.FORWARDING
@@ -523,7 +528,7 @@ class _PassthroughSignalForwarder:
 
 
 async def _wait_for_passthrough_process(
-    proc: AsyncManagedProcess,
+    proc: ManagedProcess,
     *,
     timeout_seconds: float | None,
 ) -> tuple[int, bool]:
@@ -560,7 +565,7 @@ async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match 
     toolchain: QuintToolchain,
     cwd: Path,
     args: Sequence[str],
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     command_context: CommandContext | None = None,
     timeout_seconds: float | None = None,
 ) -> int:

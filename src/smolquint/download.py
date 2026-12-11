@@ -23,8 +23,8 @@ import httpcore2
 import httpx2
 
 import smolquint
-from smolquint.async_process import DEFAULT_THREAD_LIMITER_TOKENS
 from smolquint.errors import DownloadError
+from smolquint.process import DEFAULT_THREAD_LIMITER_TOKENS
 
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
 DEFAULT_CHUNK_SIZE = 65_536

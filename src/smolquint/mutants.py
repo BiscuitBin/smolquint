@@ -12,7 +12,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
-from smolquint.async_process import AsyncProcessRunnerProtocol
 from smolquint.command import CommandContext
 from smolquint.config import (
     VerifyInstanceConfig,
@@ -20,7 +19,7 @@ from smolquint.config import (
     is_valid_quint_identifier,
 )
 from smolquint.errors import MutantHeaderError, PatchApplyError
-from smolquint.process import PortAllocator
+from smolquint.process import PortAllocator, ProcessRunner
 from smolquint.verify import (
     QuintVerifyStatus,
     VerifyCheckKind,
@@ -930,7 +929,7 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
     project_root: Path,
     instance: VerifyInstanceConfig,
     mutant: VerifyMutantConfig,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
     patch_applier: PatchApplier,
     configured_specs: tuple[Path, ...],
@@ -1031,7 +1030,7 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
     project_root: Path,
     instance: VerifyInstanceConfig,
     mutant: VerifyMutantConfig,
-    runner: AsyncProcessRunnerProtocol,
+    runner: ProcessRunner,
     port_allocator: PortAllocator,
     patch_applier: PatchApplier,
     configured_specs: tuple[Path, ...] = (),

@@ -41,48 +41,6 @@ ban-relative-imports = "all"
   "TID251", # Repository scripts under scripts/ are standalone sync tooling outside src/ and tests/.
 ]
 
-# Legacy banned-API allowlist (decision 0024). Each entry names the ticket that
-# removes it; ticket 08 empties this section.
-"src/smolquint/process.py" = [
-  "TID251", # Legacy sync SubprocessRunner and signal machinery; removed by ticket 08.
-]
-"tests/test_seams.py" = [
-  "TID251", # Legacy SubprocessRunner tests; removed by ticket 08.
-]
-"tests/git_helpers.py" = [
-  "TID251", # Legacy subprocess git test helper; removed by ticket 08.
-]
-"tests/test_api.py" = [
-  "TID251", # Legacy subprocess import-probe tests; removed by ticket 08.
-]
-"tests/test_check_runner.py" = [
-  "TID251", # Legacy subprocess check-runner tests; removed by ticket 08.
-]
-"tests/test_cli.py" = [
-  "TID251", # Legacy subprocess CLI tests; removed by ticket 08.
-]
-"tests/test_coverage.py" = [
-  "TID251", # Legacy subprocess coverage tests; removed by ticket 08.
-]
-"tests/test_hooks.py" = [
-  "TID251", # Legacy subprocess hook tests; removed by ticket 08.
-]
-"tests/test_install_routes.py" = [
-  "TID251", # Legacy subprocess/urllib.request install-route tests; removed by ticket 08.
-]
-"tests/test_live_contract.py" = [
-  "TID251", # Legacy subprocess live-smoke contract tests; removed by ticket 08.
-]
-"tests/test_release.py" = [
-  "TID251", # Legacy subprocess release-guard tests; removed by ticket 08.
-]
-"tests/test_spec_gate.py" = [
-  "TID251", # Legacy subprocess spec-gate tests; removed by ticket 08.
-]
-"tests/test_wheel_smoke.py" = [
-  "TID251", # Legacy subprocess wheel-smoke tests; removed by ticket 08.
-]
-
 # ruff 0.17 also formats Python blocks inside Markdown; exclude Markdown so
 # `just format` never rewrites prose or tickets.
 [format]

@@ -20,22 +20,20 @@ import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
 
-import smolquint.async_process as async_process_module
 import smolquint.cli as cli_module
+import smolquint.process as process_module
 import smolquint.verify as verify_module
-from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner
 from smolquint.command import CommandCancelledError
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig
 from smolquint.errors import DownloadError, ToolExecutionError, UnsupportedPlatformError
 from smolquint.fakes import (
-    FakeAsyncManagedProcess,
-    FakeAsyncProcessRunner,
     FakeDownloader,
+    FakeManagedProcess,
     FakePortAllocator,
     FakeProcessRunner,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -241,14 +239,14 @@ def _make_project(tmp_path: Path, verify_toml: str) -> Path:
     return project
 
 
-class _VerifyFakeRunner(FakeAsyncProcessRunner):
+class _VerifyFakeRunner(FakeProcessRunner):
     """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
     def __init__(
         self,
         quint_handler: Callable[[ProcessRequest], ProcessResult] | None = None,
         *,
-        server_handler: Callable[[ProcessRequest], AsyncManagedProcess] | None = None,
+        server_handler: Callable[[ProcessRequest], ManagedProcess] | None = None,
     ) -> None:
         self._quint_handler = quint_handler
         self._server_handler = server_handler
@@ -256,19 +254,19 @@ class _VerifyFakeRunner(FakeAsyncProcessRunner):
         self.quint_calls: list[ProcessRequest] = []
         super().__init__(start_handler=self._dispatch_start)
 
-    def _dispatch_start(self, request: ProcessRequest) -> AsyncManagedProcess:
+    def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             self.server_calls.append(request)
             if self._server_handler is not None:
                 return self._server_handler(request)
             port = int(_extract_flag(request.argv, "--port="))
-            return FakeAsyncManagedProcess(owned_ports={port})
+            return FakeManagedProcess(owned_ports={port})
         self.quint_calls.append(request)
         if self._quint_handler is None:
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=0, stdout="", stderr="")
             )
-        return FakeAsyncManagedProcess(exit_result=self._quint_handler(request))
+        return FakeManagedProcess(exit_result=self._quint_handler(request))
 
 
 def _make_runtime(
@@ -287,8 +285,7 @@ def _make_runtime(
         platform=platform,
         cache_dir=(tmp_path / "user-cache") if cache_dir is None else cache_dir,
         downloader=active_downloader,
-        process_runner=FakeProcessRunner(),
-        async_process_runner=runner,
+        process_runner=runner,
         pins=pins,
         port_allocator=ports,
     )
@@ -567,11 +564,11 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
     monkeypatch.chdir(project)
 
     observed_quint_homes: list[Path] = []
-    started_handles: list[FakeAsyncManagedProcess] = []
+    started_handles: list[FakeManagedProcess] = []
 
-    def start_server(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def start_server(request: ProcessRequest) -> FakeManagedProcess:
         port = int(_extract_flag(request.argv, "--port="))
-        handle = FakeAsyncManagedProcess(owned_ports={port})
+        handle = FakeManagedProcess(owned_ports={port})
         started_handles.append(handle)
         return handle
 
@@ -990,7 +987,7 @@ async def test_verify_competing_listener_triggers_port_retry_and_real_server_own
         apalache_mc=apalache_mc,
         apalache_version="0.62.4",
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.05)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competing:
         competing.bind(("127.0.0.1", 0))
@@ -1056,8 +1053,8 @@ async def test_verify_non_bind_apalache_server_crash_fails_immediately_without_r
         timeout_seconds=10.0,
     )
 
-    def crashing_server(_request: ProcessRequest) -> FakeAsyncManagedProcess:
-        return FakeAsyncManagedProcess(
+    def crashing_server(_request: ProcessRequest) -> FakeManagedProcess:
+        return FakeManagedProcess(
             owned_ports=set(),
             exit_result=ProcessResult(returncode=1, stdout="", stderr="Error: corrupt jar"),
         )
@@ -1120,12 +1117,12 @@ async def test_verify_single_monotonic_deadline_shared_across_port_retries(
 
     attempt_idx = [0]
 
-    def start_bind_then_ok(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def start_bind_then_ok(request: ProcessRequest) -> FakeManagedProcess:
         attempt_idx[0] += 1
         port = int(_extract_flag(request.argv, "--port="))
         if attempt_idx[0] == 1:
             now[0] += 4.0
-            return FakeAsyncManagedProcess(
+            return FakeManagedProcess(
                 owned_ports=set(),
                 exit_result=ProcessResult(
                     returncode=1,
@@ -1134,7 +1131,7 @@ async def test_verify_single_monotonic_deadline_shared_across_port_retries(
                 ),
             )
         now[0] += 1.0
-        return FakeAsyncManagedProcess(owned_ports={port})
+        return FakeManagedProcess(owned_ports={port})
 
     def ok_quint(request: ProcessRequest) -> ProcessResult:
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
@@ -1157,9 +1154,9 @@ async def test_verify_single_monotonic_deadline_shared_across_port_retries(
     # Case 2: Attempt 1 bind conflict consumes full 10.0s budget -> stops retrying immediately.
     now[0] = 200.0
 
-    def start_slow_bind_conflict(_request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def start_slow_bind_conflict(_request: ProcessRequest) -> FakeManagedProcess:
         now[0] += 11.0
-        return FakeAsyncManagedProcess(
+        return FakeManagedProcess(
             owned_ports=set(),
             exit_result=ProcessResult(
                 returncode=1,
@@ -1209,17 +1206,17 @@ async def test_verify_hung_server_is_terminated_when_deadline_expires(
     now = [300.0]
     monkeypatch.setattr(verify_module, "_current_time", lambda: now[0])
     monkeypatch.setattr(verify_module, "_SERVER_POLL_INTERVAL_SECONDS", 0.001)
-    hung_handles: list[FakeAsyncManagedProcess] = []
+    hung_handles: list[FakeManagedProcess] = []
     probe_timeouts: list[float | None] = []
 
-    class _AdvancingNeverReadyServer(FakeAsyncManagedProcess):
+    class _AdvancingNeverReadyServer(FakeManagedProcess):
         async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
             del port
             probe_timeouts.append(timeout_seconds)
             now[0] += 6.0
             return False
 
-    def start_hung(_request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def start_hung(_request: ProcessRequest) -> FakeManagedProcess:
         handle = _AdvancingNeverReadyServer(owned_ports=set())
         hung_handles.append(handle)
         return handle
@@ -1251,7 +1248,7 @@ async def test_verify_hung_server_is_terminated_when_deadline_expires(
 async def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(
     tmp_path: Path,
 ) -> None:
-    """Real AsyncProcessRunner kills Apalache server and Quint descendants on failure & SIGTERM."""
+    """Real AnyioProcessRunner kills Apalache server and Quint descendants on failure & SIGTERM."""
     project = _make_project(tmp_path, "")
     jre_bin = tmp_path / "jre-bin"
     jre_bin.mkdir()
@@ -1304,7 +1301,7 @@ async def test_verify_stops_descendant_apalache_server_on_failure_and_sigterm(
         canary="canary_bad",
         timeout_seconds=10.0,
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.05)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as p1:
         p1.bind(("127.0.0.1", 0))
         port1 = p1.getsockname()[1]
@@ -1405,7 +1402,6 @@ def test_cli_verify_cancellation_during_tool_preparation_exits_3(
         cache_dir=tmp_path / "cache",
         downloader=_SigtermDownloader(),
         process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(),
         pins=pins,
         port_allocator=FakePortAllocator(),
     )
@@ -1502,8 +1498,7 @@ def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_e
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "cache",
         downloader=FakeDownloader(payloads=payloads),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=_VerifyFakeRunner(ok_quint),
+        process_runner=_VerifyFakeRunner(ok_quint),
         pins=pins,
         port_allocator=_FlakyPortAllocator(),
     )
@@ -1744,7 +1739,6 @@ def test_verify_edge_cases_json_diagnostics_and_missing_required_executables(
         cache_dir=tmp_path / "jre-no-exec-cache",
         downloader=FakeDownloader(payloads=payloads),
         process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(),
         pins=bad_jre_pins,
         port_allocator=FakePortAllocator(),
     )
@@ -1774,7 +1768,6 @@ def test_verify_edge_cases_json_diagnostics_and_missing_required_executables(
         cache_dir=tmp_path / "ap-no-exec-cache",
         downloader=FakeDownloader(payloads=payloads),
         process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(),
         pins=bad_ap_pins,
         port_allocator=FakePortAllocator(),
     )
@@ -1847,7 +1840,7 @@ async def test_verify_sighup_stops_both_apalache_and_quint_process_groups(
         canary="canary_bad",
         timeout_seconds=15.0,
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.05)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -1907,7 +1900,6 @@ def test_cli_verify_sighup_during_download_exits_3(
         cache_dir=tmp_path / "hup-cli-cache",
         downloader=_SighupDownloader(),
         process_runner=FakeProcessRunner(),
-        async_process_runner=FakeAsyncProcessRunner(),
         pins=pins,
         port_allocator=FakePortAllocator(),
     )
@@ -1976,7 +1968,7 @@ async def test_verify_stops_quint_and_classifies_tool_error_when_owned_server_ex
         canary="canary_bad",
         timeout_seconds=15.0,
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.15)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -2079,7 +2071,7 @@ async def test_verify_rejects_ok_result_after_server_dies_and_foreign_listener_t
         canary="canary_bad",
         timeout_seconds=10.0,
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.15)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -2202,7 +2194,7 @@ async def test_cli_verify_emfile_on_capture_file_is_per_instance_tool_error_and_
 
     monkeypatch.setattr(_tempfile, "TemporaryFile", emfile_on_second)
 
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.15)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -2280,10 +2272,10 @@ async def test_verify_lsof_launch_failure_reports_tool_error_immediately(
         canary="canary_bad",
         timeout_seconds=30.0,
     )
-    runner = AsyncProcessRunner(
+    runner = AnyioProcessRunner(
         terminate_grace_seconds=0.15,
         port_checker=functools.partial(
-            async_process_module.owns_tcp_port,
+            process_module.owns_tcp_port,
             proc_root=tmp_path / "no-proc",
             lsof_bin=missing_lsof,
         ),
@@ -2384,7 +2376,7 @@ async def test_verify_stops_quint_when_live_server_loses_port_ownership_mid_run(
     )
     monkeypatch.setattr(verify_module, "_OWNERSHIP_RECHECK_INTERVAL_SECONDS", 0.01)
 
-    class _DroppingPortServer(FakeAsyncManagedProcess):
+    class _DroppingPortServer(FakeManagedProcess):
         def __init__(self, port: int) -> None:
             super().__init__(owned_ports={port})
             self._checks = 0
@@ -2394,13 +2386,13 @@ async def test_verify_stops_quint_when_live_server_loses_port_ownership_mid_run(
             self._checks += 1
             return self._checks == 1
 
-    quint_handles: list[FakeAsyncManagedProcess] = []
+    quint_handles: list[FakeManagedProcess] = []
 
-    def dispatch(request: ProcessRequest) -> AsyncManagedProcess:
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(_extract_flag(request.argv, "--port="))
             return _DroppingPortServer(port)
-        handle = FakeAsyncManagedProcess()
+        handle = FakeManagedProcess()
         quint_handles.append(handle)
         return handle
 
@@ -2414,7 +2406,7 @@ async def test_verify_stops_quint_when_live_server_loses_port_ownership_mid_run(
         ),
         project_root=project,
         instance=inst,
-        runner=FakeAsyncProcessRunner(start_handler=dispatch),
+        runner=FakeProcessRunner(start_handler=dispatch),
         port_allocator=FakePortAllocator([46_111]),
     )
     assert res.outcome is VerifyOutcome.TOOL_ERROR
@@ -2447,13 +2439,13 @@ async def test_verify_supervised_quint_stops_and_times_out_when_deadline_expires
         timeout_seconds=0.04,
     )
 
-    quint_handles: list[FakeAsyncManagedProcess] = []
+    quint_handles: list[FakeManagedProcess] = []
 
-    def dispatch(request: ProcessRequest) -> AsyncManagedProcess:
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             port = int(_extract_flag(request.argv, "--port="))
-            return FakeAsyncManagedProcess(owned_ports={port})
-        handle = FakeAsyncManagedProcess()
+            return FakeManagedProcess(owned_ports={port})
+        handle = FakeManagedProcess()
         quint_handles.append(handle)
         return handle
 
@@ -2467,7 +2459,7 @@ async def test_verify_supervised_quint_stops_and_times_out_when_deadline_expires
         ),
         project_root=project,
         instance=inst,
-        runner=FakeAsyncProcessRunner(start_handler=dispatch),
+        runner=FakeProcessRunner(start_handler=dispatch),
         port_allocator=FakePortAllocator([46_112]),
     )
     assert res.outcome is VerifyOutcome.TOOL_ERROR
@@ -2570,9 +2562,9 @@ async def test_verify_readiness_deadline_edge_cases(
     now = [1000.0]
     monkeypatch.setattr(verify_module, "_current_time", lambda: now[0])
 
-    def slow_start(_request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def slow_start(_request: ProcessRequest) -> FakeManagedProcess:
         now[0] += 6.0
-        return FakeAsyncManagedProcess(owned_ports=set())
+        return FakeManagedProcess(owned_ports=set())
 
     res1 = await verify_instance(
         toolchain=toolchain,
@@ -2588,13 +2580,13 @@ async def test_verify_readiness_deadline_edge_cases(
     # Case 2: Readiness probe returns True just as deadline expires -> times out before Quint.
     now[0] = 2000.0
 
-    class _JustInTimeReadyServer(FakeAsyncManagedProcess):
+    class _JustInTimeReadyServer(FakeManagedProcess):
         async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
             del port, timeout_seconds
             now[0] += 6.0
             return True
 
-    def ready_at_expiry(request: ProcessRequest) -> FakeAsyncManagedProcess:
+    def ready_at_expiry(request: ProcessRequest) -> FakeManagedProcess:
         port = int(_extract_flag(request.argv, "--port="))
         return _JustInTimeReadyServer(owned_ports={port})
 
@@ -2646,8 +2638,8 @@ async def test_verify_supervision_detects_server_exit_during_quint_completion(
     """Server exit observed right after Quint exits is reported as a server crash."""
     project, toolchain, inst = _make_edge_toolchain(tmp_path)
 
-    class _DieOnQuintTerminate(FakeAsyncManagedProcess):
-        def __init__(self, server_ref: list[FakeAsyncManagedProcess]) -> None:
+    class _DieOnQuintTerminate(FakeManagedProcess):
+        def __init__(self, server_ref: list[FakeManagedProcess]) -> None:
             super().__init__(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
             self._server_ref = server_ref
 
@@ -2657,13 +2649,11 @@ async def test_verify_supervision_detects_server_exit_during_quint_completion(
             )
             return await super().terminate()
 
-    srv_ref: list[FakeAsyncManagedProcess] = []
+    srv_ref: list[FakeManagedProcess] = []
 
-    def dispatch(request: ProcessRequest) -> AsyncManagedProcess:
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
-            srv = FakeAsyncManagedProcess(
-                owned_ports={int(_extract_flag(request.argv, "--port="))}
-            )
+            srv = FakeManagedProcess(owned_ports={int(_extract_flag(request.argv, "--port="))})
             srv_ref[:] = [srv]
             return srv
         return _DieOnQuintTerminate(srv_ref)
@@ -2672,7 +2662,7 @@ async def test_verify_supervision_detects_server_exit_during_quint_completion(
         toolchain=toolchain,
         project_root=project,
         instance=inst,
-        runner=FakeAsyncProcessRunner(start_handler=dispatch),
+        runner=FakeProcessRunner(start_handler=dispatch),
         port_allocator=FakePortAllocator([46_210]),
     )
     assert res.outcome is VerifyOutcome.TOOL_ERROR
@@ -2690,16 +2680,14 @@ async def test_verify_supervision_deadline_expiry_during_quint_completion(
     now = [4000.0]
     monkeypatch.setattr(verify_module, "_current_time", lambda: now[0])
 
-    class _ExpireOnTerminateQuint(FakeAsyncManagedProcess):
+    class _ExpireOnTerminateQuint(FakeManagedProcess):
         async def terminate(self) -> ProcessResult:
             now[0] += 6.0
             return await super().terminate()
 
-    def dispatch(request: ProcessRequest) -> AsyncManagedProcess:
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
-            return FakeAsyncManagedProcess(
-                owned_ports={int(_extract_flag(request.argv, "--port="))}
-            )
+            return FakeManagedProcess(owned_ports={int(_extract_flag(request.argv, "--port="))})
         return _ExpireOnTerminateQuint(
             exit_result=ProcessResult(returncode=0, stdout="", stderr="")
         )
@@ -2708,7 +2696,7 @@ async def test_verify_supervision_deadline_expiry_during_quint_completion(
         toolchain=toolchain,
         project_root=project,
         instance=inst,
-        runner=FakeAsyncProcessRunner(start_handler=dispatch),
+        runner=FakeProcessRunner(start_handler=dispatch),
         port_allocator=FakePortAllocator([46_211]),
     )
     assert res.outcome is VerifyOutcome.TOOL_ERROR
@@ -2723,7 +2711,7 @@ async def test_verify_supervision_server_exit_discovered_by_final_port_probe(
     """If the final ownership probe fails because the server died, report the server exit."""
     project, toolchain, inst = _make_edge_toolchain(tmp_path)
 
-    class _DieDuringFinalProbeServer(FakeAsyncManagedProcess):
+    class _DieDuringFinalProbeServer(FakeManagedProcess):
         def __init__(self, port: int) -> None:
             super().__init__(owned_ports={port})
             self._probes = 0
@@ -2736,18 +2724,16 @@ async def test_verify_supervision_server_exit_discovered_by_final_port_probe(
             self.finish(ProcessResult(returncode=137, stdout="", stderr="oom"))
             return False
 
-    def dispatch(request: ProcessRequest) -> AsyncManagedProcess:
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             return _DieDuringFinalProbeServer(int(_extract_flag(request.argv, "--port=")))
-        return FakeAsyncManagedProcess(
-            exit_result=ProcessResult(returncode=0, stdout="", stderr="")
-        )
+        return FakeManagedProcess(exit_result=ProcessResult(returncode=0, stdout="", stderr=""))
 
     res = await verify_instance(
         toolchain=toolchain,
         project_root=project,
         instance=inst,
-        runner=FakeAsyncProcessRunner(start_handler=dispatch),
+        runner=FakeProcessRunner(start_handler=dispatch),
         port_allocator=FakePortAllocator([46_212]),
     )
     assert res.outcome is VerifyOutcome.TOOL_ERROR
@@ -2766,7 +2752,7 @@ async def test_verify_supervision_periodic_recheck_advances_past_deadline(
     monkeypatch.setattr(verify_module, "_current_time", lambda: now[0])
     monkeypatch.setattr(verify_module, "_OWNERSHIP_RECHECK_INTERVAL_SECONDS", 0.01)
 
-    class _SlowPeriodicProbeServer(FakeAsyncManagedProcess):
+    class _SlowPeriodicProbeServer(FakeManagedProcess):
         def __init__(self, port: int) -> None:
             super().__init__(owned_ports={port})
             self._probes = 0
@@ -2778,16 +2764,16 @@ async def test_verify_supervision_periodic_recheck_advances_past_deadline(
                 now[0] += 6.0
             return True
 
-    def dispatch(request: ProcessRequest) -> AsyncManagedProcess:
+    def dispatch(request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             return _SlowPeriodicProbeServer(int(_extract_flag(request.argv, "--port=")))
-        return FakeAsyncManagedProcess()
+        return FakeManagedProcess()
 
     res = await verify_instance(
         toolchain=toolchain,
         project_root=project,
         instance=inst,
-        runner=FakeAsyncProcessRunner(start_handler=dispatch),
+        runner=FakeProcessRunner(start_handler=dispatch),
         port_allocator=FakePortAllocator([46_213]),
     )
     assert res.outcome is VerifyOutcome.TOOL_ERROR

@@ -18,7 +18,6 @@ from typer.testing import CliRunner
 
 import smolquint
 import smolquint.cli as cli_module
-from smolquint.async_process import AsyncProcessRunner
 from smolquint.cache import CacheInspection, CacheState, ToolCache
 from smolquint.capabilities import (
     Feature,
@@ -30,9 +29,9 @@ from smolquint.capabilities import (
 )
 from smolquint.doctor import DoctorRuntime, ToolState, run_doctor
 from smolquint.errors import SmolquintError, StudioUnavailableError, ToolExecutionError
-from smolquint.fakes import FakeAsyncProcessRunner, FakeDownloader, FakeVirtualizationProbe
+from smolquint.fakes import FakeDownloader, FakeProcessRunner, FakeVirtualizationProbe
 from smolquint.pins import ArtifactKind, ArtifactPin, HostPlatform, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
@@ -266,8 +265,8 @@ async def test_system_virtualization_probe_darwin_uses_process_runner_seam(
     expected_available: bool,
     detail_fragment: str,
 ) -> None:
-    """On macOS, the probe queries `sysctl -n kern.hv_support` via AsyncProcessRunner."""
-    runner = FakeAsyncProcessRunner(lambda _req: result)
+    """On macOS, the probe queries `sysctl -n kern.hv_support` via AnyioProcessRunner."""
+    runner = FakeProcessRunner(lambda _req: result)
     probe = SystemVirtualizationProbe(process_runner=runner)
 
     status = await probe.probe(system="Darwin")
@@ -290,7 +289,7 @@ async def test_system_virtualization_probe_darwin_handles_launch_error() -> None
         msg = "Failed to start /usr/sbin/sysctl: No such file"
         raise ToolExecutionError(msg)
 
-    probe = SystemVirtualizationProbe(process_runner=FakeAsyncProcessRunner(fail_launch))
+    probe = SystemVirtualizationProbe(process_runner=FakeProcessRunner(fail_launch))
 
     status = await probe.probe(system="Darwin")
 
@@ -353,7 +352,7 @@ async def test_system_virtualization_probe_linux_kvm_states() -> None:
 @pytest.mark.anyio
 async def test_system_virtualization_probe_unsupported_os() -> None:
     """Non-Linux/non-Darwin operating systems report virtualization unavailable cleanly."""
-    probe = SystemVirtualizationProbe(process_runner=FakeAsyncProcessRunner())
+    probe = SystemVirtualizationProbe(process_runner=FakeProcessRunner())
     status = await probe.probe(system="Windows")
     assert status.available is False
     assert "Windows" in status.detail
@@ -1347,7 +1346,7 @@ def test_default_doctor_runtime_uses_cache_override_and_host_detection(
     assert runtime.cache_error is None
     assert runtime.host.system
     assert runtime.host.machine
-    assert isinstance(runtime.async_process_runner, AsyncProcessRunner)
+    assert isinstance(runtime.process_runner, AnyioProcessRunner)
 
 
 @pytest.mark.anyio
@@ -1358,7 +1357,7 @@ async def test_installed_console_script_doctor_json(tmp_path: Path) -> None:
 
     env = os.environ.copy()
     env["SMOLQUINT_CACHE_DIR"] = str(tmp_path / "cli-cache")
-    result = await AsyncProcessRunner().run(
+    result = await AnyioProcessRunner().run(
         ProcessRequest(
             argv=(script, "doctor", "--json"),
             cwd=tmp_path,

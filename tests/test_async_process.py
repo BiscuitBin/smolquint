@@ -17,16 +17,19 @@ from typing import TYPE_CHECKING, ParamSpec
 import anyio
 import pytest
 
-import smolquint.async_process as async_proc_mod
-from smolquint.async_process import (
-    AsyncManagedProcess,
-    AsyncProcessRunner,
-    AsyncProcessRunnerProtocol,
+import smolquint.process as proc_mod
+from smolquint.errors import ToolExecutionError
+from smolquint.fakes import FakeManagedProcess, FakeProcessRunner
+from smolquint.process import (
+    AnyioProcessRunner,
+    LoopbackPortAllocator,
+    ManagedProcess,
+    ProcessRequest,
+    ProcessResult,
+    ProcessRunner,
+    StdioMode,
     owns_tcp_port,
 )
-from smolquint.errors import ToolExecutionError
-from smolquint.fakes import FakeAsyncManagedProcess, FakeAsyncProcessRunner
-from smolquint.process import LoopbackPortAllocator, ProcessRequest, ProcessResult, StdioMode
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -62,7 +65,7 @@ def _resolve_path(path: Path) -> str:
     return str(path.resolve())
 
 
-def _assert_active(proc: AsyncManagedProcess) -> None:
+def _assert_active(proc: ManagedProcess) -> None:
     """Assert `proc` is currently live without narrowing caller locals across `__aexit__`."""
     assert proc.pid > 0
     assert proc.returncode is None
@@ -93,8 +96,8 @@ async def _wait_for_file(path: Path, *, timeout_seconds: float = 5.0) -> None:
     raise AssertionError(msg)
 
 
-def _protocol_check(runner: AsyncProcessRunnerProtocol) -> AsyncProcessRunnerProtocol:
-    """Static typing check verifying a concrete runner satisfies `AsyncProcessRunnerProtocol`."""
+def _protocol_check(runner: ProcessRunner) -> ProcessRunner:
+    """Static typing check verifying a concrete runner satisfies `ProcessRunner`."""
     return runner
 
 
@@ -168,8 +171,8 @@ def _sigterm_ignoring_descendant_code(ready_file: Path, sigterm_marker: Path) ->
 async def test_async_runner_run_captures_output_exit_code_cwd_and_clean_env(
     tmp_path: Path,
 ) -> None:
-    """`AsyncProcessRunner.run` respects cwd and clean env and captures stdout/stderr/rc."""
-    runner = AsyncProcessRunner()
+    """`AnyioProcessRunner.run` respects cwd and clean env and captures stdout/stderr/rc."""
+    runner = AnyioProcessRunner()
     assert _protocol_check(runner) is runner
     script = (
         "import os, pathlib, sys; "
@@ -198,7 +201,7 @@ async def test_async_runner_run_captures_output_exit_code_cwd_and_clean_env(
 @pytest.mark.anyio
 async def test_async_runner_run_drains_large_stdout_and_stderr_concurrently() -> None:
     """Writing >256 KiB concurrently to stdout and stderr never deadlocks on pipe buffers."""
-    runner = AsyncProcessRunner()
+    runner = AnyioProcessRunner()
     chunk_count = LARGE_STREAM_BYTES // 1024
     script = "\n".join(
         [
@@ -233,13 +236,13 @@ async def test_async_runner_run_drains_large_stdout_and_stderr_concurrently() ->
 async def test_async_runner_validates_config_empty_argv_and_missing_executable() -> None:
     """Invalid timeouts, empty argv, and missing executables fail clearly."""
     with pytest.raises(ValueError, match="terminate_grace_seconds"):
-        AsyncProcessRunner(terminate_grace_seconds=0.0)
+        AnyioProcessRunner(terminate_grace_seconds=0.0)
     with pytest.raises(ValueError, match="drain_timeout_seconds"):
-        AsyncProcessRunner(drain_timeout_seconds=-1.0)
+        AnyioProcessRunner(drain_timeout_seconds=-1.0)
     with pytest.raises(ValueError, match="spawn_timeout_seconds"):
-        AsyncProcessRunner(spawn_timeout_seconds=float("inf"))
+        AnyioProcessRunner(spawn_timeout_seconds=float("inf"))
 
-    runner = AsyncProcessRunner()
+    runner = AnyioProcessRunner()
 
     with pytest.raises(ToolExecutionError, match="empty"):
         await runner.run(ProcessRequest(argv=()))
@@ -270,7 +273,7 @@ async def test_async_runner_run_terminates_process_group_on_timeout(
         f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
         "time.sleep(60)"
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.2)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.2)
     monkeypatch.setattr(
         anyio, "open_process", _wrap_open_with_ready_file(anyio.open_process, pid_file)
     )
@@ -304,7 +307,7 @@ async def test_async_runner_run_escalates_to_sigkill_when_sigterm_ignored(
         f"pathlib.Path({str(ready_file)!r}).write_text('ready', encoding='utf-8'); "
         "time.sleep(60)"
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.06)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.06)
     monkeypatch.setattr(
         anyio, "open_process", _wrap_open_with_ready_file(anyio.open_process, ready_file)
     )
@@ -355,7 +358,7 @@ async def test_async_runner_run_kills_descendant_outliving_leader(
             f"pathlib.Path({str(leader_ready)!r}).write_text('ready', encoding='utf-8')",
         ]
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.06, drain_timeout_seconds=0.1)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.06, drain_timeout_seconds=0.1)
     if not close_descendant_stdio:
         monkeypatch.setattr(
             anyio,
@@ -402,7 +405,7 @@ async def test_async_runner_run_bounds_output_drain_on_escaped_descendant(
         "print('leader-out', flush=True); "
         f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')"
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.05, drain_timeout_seconds=0.08)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.05, drain_timeout_seconds=0.08)
     real_open = anyio.open_process
     monkeypatch.setattr(anyio, "open_process", _wrap_open_with_ready_file(real_open, pid_file))
 
@@ -448,7 +451,7 @@ async def test_async_runner_run_cancel_during_wait_tears_down_sigterm_ignoring_g
         "encoding='utf-8'); "
         "time.sleep(60)"
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.06)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.06)
     cancelled_caught = False
 
     async def _run_target() -> None:
@@ -494,7 +497,7 @@ async def test_async_runner_run_cancel_during_spawn_and_before_spawn(
     monkeypatch.setattr(
         anyio, "open_process", _wrap_open_process(real_open_process, on_before=_inc_calls)
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.06)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.06)
     req = ProcessRequest(argv=("/bin/sh", "-c", "exec sleep 60"), env={"PATH": "/usr/bin:/bin"})
 
     # Case 1: Already cancelled before `run()` -> never invokes `open_process`.
@@ -526,7 +529,7 @@ async def test_async_runner_run_cancel_during_spawn_and_before_spawn(
 
     # Case 3: Spawn hanging past `spawn_timeout_seconds` raises ToolExecutionError.
     monkeypatch.setattr(anyio, "open_process", _make_hanging_open(real_open_process))
-    short_spawn_runner = AsyncProcessRunner(spawn_timeout_seconds=0.05)
+    short_spawn_runner = AnyioProcessRunner(spawn_timeout_seconds=0.05)
     with pytest.raises(ToolExecutionError, match="Timed out starting"):
         await short_spawn_runner.run(req)
 
@@ -551,10 +554,10 @@ async def test_async_runner_run_inherit_passes_raw_bytes_and_exit_code_unchanged
     driver_code = "\n".join(
         [
             "import anyio, os, pathlib, sys",
-            "from smolquint.async_process import AsyncProcessRunner",
+            "from smolquint.process import AnyioProcessRunner",
             "from smolquint.process import ProcessRequest, StdioMode",
             "async def main() -> int:",
-            "    runner = AsyncProcessRunner()",
+            "    runner = AnyioProcessRunner()",
             "    res = await runner.run(ProcessRequest(",
             f"        argv=(sys.executable, '-I', '-c', {child_code!r}),",
             f"        cwd=pathlib.Path({str(tmp_path)!r}),",
@@ -584,7 +587,7 @@ async def test_async_runner_run_inherit_timeout_cancel_and_lingering_descendant(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`StdioMode.INHERIT` handles timeout, external cancel, and lingering descendants cleanly."""
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.06)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.06)
     real_open = anyio.open_process
 
     # 1. Timeout kills leader and grandchild (with readiness handshake before arming timeout).
@@ -681,7 +684,7 @@ async def test_async_runner_start_tears_down_group_on_normal_exit_error_and_canc
     tmp_path: Path,
 ) -> None:
     """`async with runner.start(...)` always tears down its group on exit, error, and cancel."""
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.06)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.06)
     grand_code = (
         "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
     )
@@ -715,7 +718,7 @@ async def test_async_runner_start_tears_down_group_on_normal_exit_error_and_canc
 
     # 2. Exception raised inside `async with` body.
     err_file = tmp_path / "start-err.pids"
-    err_proc_ref: list[AsyncManagedProcess] = []
+    err_proc_ref: list[ManagedProcess] = []
 
     async def _raise_in_scope() -> None:
         async with runner.start(_spawn_group_request(err_file)) as err_proc:
@@ -734,7 +737,7 @@ async def test_async_runner_start_tears_down_group_on_normal_exit_error_and_canc
 
     # 3. External cancellation while waiting inside `async with` body.
     cancel_file = tmp_path / "start-cancel.pids"
-    cancel_proc_ref: list[AsyncManagedProcess] = []
+    cancel_proc_ref: list[ManagedProcess] = []
 
     async def _run_managed() -> None:
         async with runner.start(_spawn_group_request(cancel_file)) as managed:
@@ -760,7 +763,7 @@ async def test_async_runner_start_cancel_during_spawn_and_before_spawn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancelling `start()` before or during spawn never leaks processes or capture files."""
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.15)
     req = ProcessRequest(
         argv=(sys.executable, "-I", "-c", "import time; time.sleep(60)"),
         env={"PATH": "/usr/bin:/bin"},
@@ -801,7 +804,7 @@ async def test_async_runner_start_wait_output_send_signal_and_idempotent_termina
     tmp_path: Path,
 ) -> None:
     """`start()` supports `wait()`, output capture, `send_signal()`, inherit, and idempotency."""
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.2)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.2)
 
     # 1. Normal exit with captured stdout/stderr and idempotent terminate().
     req = ProcessRequest(
@@ -860,9 +863,9 @@ async def test_async_runner_start_wraps_emfile_on_capture_and_devnull_files(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """EMFILE opening capture or /dev/null files closes opened handles and raises ToolError."""
-    import smolquint.async_process as async_proc_mod  # noqa: PLC0415  Local alias for monkeypatch.
+    import smolquint.process as proc_mod  # noqa: PLC0415  Local alias for monkeypatch.
 
-    runner = AsyncProcessRunner()
+    runner = AnyioProcessRunner()
     req = ProcessRequest(argv=(sys.executable, "-I", "-c", "pass"))
     real_temp_file = tempfile.TemporaryFile
 
@@ -906,7 +909,7 @@ async def test_async_runner_start_wraps_emfile_on_capture_and_devnull_files(
         raise OSError(errno.EMFILE, "Too many open files on devnull")
 
     monkeypatch.setattr(tempfile, "TemporaryFile", _track_temp)
-    monkeypatch.setattr(async_proc_mod, "_open_devnull", _fail_devnull)
+    monkeypatch.setattr(proc_mod, "_open_devnull", _fail_devnull)
     with pytest.raises(ToolExecutionError, match="Too many open files on devnull"):
         async with runner.start(req):
             pass  # pragma: no cover
@@ -917,7 +920,7 @@ async def test_async_runner_start_wraps_emfile_on_capture_and_devnull_files(
 
 
 async def _run_fd_leak_cycle(  # noqa: PLR0913  Explicit test cycle inputs.
-    runner: AsyncProcessRunner,
+    runner: AnyioProcessRunner,
     *,
     tmp_path: Path,
     idx: int,
@@ -986,7 +989,7 @@ async def test_async_runner_leaks_no_file_descriptors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Repeated run/start lifecycles (normal, timeout, cancel, drain, error) leak zero FDs."""
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.05, drain_timeout_seconds=0.05)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.05, drain_timeout_seconds=0.05)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     fast_req = ProcessRequest(
         argv=("/bin/sh", "-c", "printf 'ok\\n'; printf 'e\\n' >&2"),
@@ -1034,7 +1037,7 @@ async def test_async_runner_leaks_no_file_descriptors(
 
 @pytest.mark.anyio
 async def test_async_runner_start_owns_tcp_port_live_and_after_teardown() -> None:
-    """`AsyncManagedProcess.owns_tcp_port` verifies live ownership and False after teardown."""
+    """`ManagedProcess.owns_tcp_port` verifies live ownership and False after teardown."""
     allocator = LoopbackPortAllocator()
     port = allocator.allocate()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competing:
@@ -1049,7 +1052,7 @@ async def test_async_runner_start_owns_tcp_port_live_and_after_teardown() -> Non
             "s.listen(5); "
             "time.sleep(60)"
         )
-        runner = AsyncProcessRunner(terminate_grace_seconds=0.3)
+        runner = AnyioProcessRunner(terminate_grace_seconds=0.3)
         async with runner.start(
             ProcessRequest(
                 argv=(sys.executable, "-I", "-c", listener_code),
@@ -1153,7 +1156,7 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(
             raise ProcessLookupError
         return 42
 
-    fake_runner = FakeAsyncProcessRunner(_lsof_match)
+    fake_runner = FakeProcessRunner(_lsof_match)
     assert (
         await owns_tcp_port(
             42,
@@ -1212,7 +1215,7 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(
     assert fake_runner.calls[1].timeout_seconds == pytest.approx(PORT_PROBE_TIMEOUT_CAP)
     assert fake_runner.calls[2].timeout_seconds == pytest.approx(PORT_PROBE_TIMEOUT_CAP)
 
-    timeout_runner = FakeAsyncProcessRunner(
+    timeout_runner = FakeProcessRunner(
         lambda _req: ProcessResult(
             returncode=-signal.SIGTERM, stdout="", stderr="", timed_out=True
         )
@@ -1238,7 +1241,7 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(
             8822,
             timeout_seconds=1.0,
             proc_root=missing_proc,
-            runner=FakeAsyncProcessRunner(_fail_launch),
+            runner=FakeProcessRunner(_fail_launch),
         )
 
     # Real AnyIO process execution of the lsof path using injectable `lsof_bin` script.
@@ -1277,8 +1280,8 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(
     monkeypatch.setattr(
         anyio, "open_process", _wrap_open_with_ready_file(real_open, slow_pid_file)
     )
-    monkeypatch.setattr(async_proc_mod, "_LSOF_TERMINATE_GRACE_SECONDS", 0.05)
-    monkeypatch.setattr(async_proc_mod, "_LSOF_DRAIN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(proc_mod, "_LSOF_TERMINATE_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(proc_mod, "_LSOF_DRAIN_TIMEOUT_SECONDS", 0.05)
     try:
         start = anyio.current_time()
         assert (
@@ -1300,9 +1303,9 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(
 
 
 @pytest.mark.anyio
-async def test_fake_async_process_runner_run_contract() -> None:
-    """`FakeAsyncProcessRunner.run` records calls, supports sync/async handlers, and timeouts."""
-    default_runner = FakeAsyncProcessRunner()
+async def test_fake_process_runner_run_contract() -> None:
+    """`FakeProcessRunner.run` records calls, supports sync/async handlers, and timeouts."""
+    default_runner = FakeProcessRunner()
     assert _protocol_check(default_runner) is default_runner
 
     res = await default_runner.run(ProcessRequest(argv=("quint", "--version")))
@@ -1316,7 +1319,7 @@ async def test_fake_async_process_runner_run_contract() -> None:
     assert res_inherit == ProcessResult(returncode=0, stdout="", stderr="")
     assert default_runner.calls[1].stdio is StdioMode.INHERIT
 
-    sync_runner = FakeAsyncProcessRunner(
+    sync_runner = FakeProcessRunner(
         lambda req: ProcessResult(returncode=EXPECTED_NONZERO_RC, stdout=req.argv[0], stderr="err")
     )
     sync_res = await sync_runner.run(ProcessRequest(argv=("quint", "typecheck")))
@@ -1326,7 +1329,7 @@ async def test_fake_async_process_runner_run_contract() -> None:
         await anyio.sleep(0.01)
         return ProcessResult(returncode=0, stdout=" ".join(req.argv), stderr="")
 
-    async_runner = FakeAsyncProcessRunner(_async_handler)
+    async_runner = FakeProcessRunner(_async_handler)
     async_res = await async_runner.run(ProcessRequest(argv=("quint", "test"), timeout_seconds=5.0))
     assert async_res == ProcessResult(returncode=0, stdout="quint test", stderr="")
 
@@ -1337,12 +1340,12 @@ async def test_fake_async_process_runner_run_contract() -> None:
         await anyio.sleep(60)
         return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
-    slow_runner = FakeAsyncProcessRunner(_slow_handler)
+    slow_runner = FakeProcessRunner(_slow_handler)
     timed_res = await slow_runner.run(ProcessRequest(argv=("slow",), timeout_seconds=0.05))
     assert timed_res.timed_out is True
     assert timed_res.returncode == -signal.SIGTERM
 
-    # Pre-cancelled scope cancels `FakeAsyncProcessRunner.run`.
+    # Pre-cancelled scope cancels `FakeProcessRunner.run`.
     with anyio.CancelScope() as cancelled_scope:
         cancelled_scope.cancel()
         await default_runner.run(ProcessRequest(argv=("never",)))
@@ -1350,10 +1353,10 @@ async def test_fake_async_process_runner_run_contract() -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_async_process_runner_start_default_error_and_signals() -> None:
-    """`FakeAsyncProcessRunner.start` extracts ports, tracks signals, and tears down on exit."""
+async def test_fake_process_runner_start_default_error_and_signals() -> None:
+    """`FakeProcessRunner.start` extracts ports, tracks signals, and tears down on exit."""
     expected_port = 41_234
-    runner = FakeAsyncProcessRunner()
+    runner = FakeProcessRunner()
 
     async with runner.start(
         ProcessRequest(argv=("apalache-mc", "server", f"--port={expected_port}"))
@@ -1362,7 +1365,7 @@ async def test_fake_async_process_runner_start_default_error_and_signals() -> No
         assert await proc.owns_tcp_port(expected_port) is True
         assert await proc.owns_tcp_port(expected_port + 1) is False
         proc.send_signal(signal.SIGINT)
-    assert isinstance(proc, FakeAsyncManagedProcess)
+    assert isinstance(proc, FakeManagedProcess)
     assert proc.terminated is True
     assert proc.signals == [int(signal.SIGINT)]
     assert proc.returncode == -signal.SIGTERM
@@ -1372,11 +1375,11 @@ async def test_fake_async_process_runner_start_default_error_and_signals() -> No
     proc.send_signal(signal.SIGTERM)
     assert proc.signals == [int(signal.SIGINT)]
 
-    err_holder: list[FakeAsyncManagedProcess] = []
+    err_holder: list[FakeManagedProcess] = []
 
     async def _raise_in_fake() -> None:
         async with runner.start(ProcessRequest(argv=("quint", "verify"))) as err_proc:
-            assert isinstance(err_proc, FakeAsyncManagedProcess)
+            assert isinstance(err_proc, FakeManagedProcess)
             err_holder.append(err_proc)
             assert await err_proc.owns_tcp_port(expected_port) is False
             msg = "fake-err"
@@ -1388,14 +1391,14 @@ async def test_fake_async_process_runner_start_default_error_and_signals() -> No
 
 
 @pytest.mark.anyio
-async def test_fake_async_process_runner_start_wait_and_finish() -> None:
-    """`FakeAsyncManagedProcess` supports concurrent `wait()`, `finish()`, and `terminate()`."""
+async def test_fake_process_runner_start_wait_and_finish() -> None:
+    """`FakeManagedProcess` supports concurrent `wait()`, `finish()`, and `terminate()`."""
     expected_port = 41_234
-    long_proc = FakeAsyncManagedProcess(owned_ports={expected_port})
-    custom_runner = FakeAsyncProcessRunner(start_handler=lambda _req: long_proc)
+    long_proc = FakeManagedProcess(owned_ports={expected_port})
+    custom_runner = FakeProcessRunner(start_handler=lambda _req: long_proc)
     waited_codes: list[int] = []
 
-    async def _waiter(handle: AsyncManagedProcess) -> None:
+    async def _waiter(handle: ManagedProcess) -> None:
         waited_codes.append(await handle.wait())
 
     async with custom_runner.start(ProcessRequest(argv=("server",))) as managed:
@@ -1413,17 +1416,17 @@ async def test_fake_async_process_runner_start_wait_and_finish() -> None:
     assert long_proc.terminated is True
 
     # Calling `finish()` before `wait()` transitions immediately without creating an event.
-    pre_finished = FakeAsyncManagedProcess(owned_ports={expected_port})
+    pre_finished = FakeManagedProcess(owned_ports={expected_port})
     pre_finished.finish(ProcessResult(returncode=0, stdout="ready", stderr=""))
     assert await pre_finished.wait() == 0
 
 
 @pytest.mark.anyio
-async def test_fake_async_process_runner_start_handlers_and_cancellation() -> None:
-    """`FakeAsyncProcessRunner.start` supports async handlers and tears down on cancellation."""
+async def test_fake_process_runner_start_handlers_and_cancellation() -> None:
+    """`FakeProcessRunner.start` supports async handlers and tears down on cancellation."""
     expected_port = 41_234
-    cancel_proc = FakeAsyncManagedProcess(owned_ports={expected_port})
-    cancel_runner = FakeAsyncProcessRunner(start_handler=lambda _req: cancel_proc)
+    cancel_proc = FakeManagedProcess(owned_ports={expected_port})
+    cancel_runner = FakeProcessRunner(start_handler=lambda _req: cancel_proc)
     with anyio.move_on_after(0.05) as scope:
         async with cancel_runner.start(ProcessRequest(argv=("server",))) as live:
             await live.wait()
@@ -1433,17 +1436,17 @@ async def test_fake_async_process_runner_start_handlers_and_cancellation() -> No
     # Async `start_handler` + custom `wait_handler`.
     wait_called = False
 
-    async def _wait_cb(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+    async def _wait_cb(_proc: FakeManagedProcess) -> ProcessResult:
         nonlocal wait_called
         wait_called = True
         await anyio.sleep(0.01)
         return ProcessResult(returncode=TRAPPED_EXIT_CODE, stdout="done", stderr="")
 
-    async def _async_start(_req: ProcessRequest) -> AsyncManagedProcess:
+    async def _async_start(_req: ProcessRequest) -> ManagedProcess:
         await anyio.sleep(0.01)
-        return FakeAsyncManagedProcess(wait_handler=_wait_cb)
+        return FakeManagedProcess(wait_handler=_wait_cb)
 
-    async_start_runner = FakeAsyncProcessRunner(start_handler=_async_start)
+    async_start_runner = FakeProcessRunner(start_handler=_async_start)
     async with async_start_runner.start(ProcessRequest(argv=("custom",))) as custom_proc:
         assert await custom_proc.wait() == TRAPPED_EXIT_CODE
     assert wait_called is True
@@ -1452,15 +1455,15 @@ async def test_fake_async_process_runner_start_handlers_and_cancellation() -> No
     )
 
     # Cancellation during async `start_handler` still terminates the created fake process.
-    mid_cancel_proc = FakeAsyncManagedProcess(owned_ports={expected_port})
+    mid_cancel_proc = FakeManagedProcess(owned_ports={expected_port})
     scope_holder: list[anyio.CancelScope] = []
 
-    async def _cancelling_start(_req: ProcessRequest) -> AsyncManagedProcess:
+    async def _cancelling_start(_req: ProcessRequest) -> ManagedProcess:
         scope_holder[0].cancel()
         return mid_cancel_proc
 
-    mid_runner: Callable[[ProcessRequest], Awaitable[AsyncManagedProcess]] = _cancelling_start
-    fake_mid = FakeAsyncProcessRunner(start_handler=mid_runner)
+    mid_runner: Callable[[ProcessRequest], Awaitable[ManagedProcess]] = _cancelling_start
+    fake_mid = FakeProcessRunner(start_handler=mid_runner)
     with anyio.CancelScope() as mid_scope:
         scope_holder.append(mid_scope)
         async with fake_mid.start(ProcessRequest(argv=("server",))):
@@ -1489,7 +1492,7 @@ async def test_async_runner_start_kills_descendant_outliving_leader(tmp_path: Pa
             "print('managed-leader-done')",
         ]
     )
-    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.15)
 
     async with runner.start(
         ProcessRequest(

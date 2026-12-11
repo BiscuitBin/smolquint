@@ -9,7 +9,6 @@ from pathlib import Path
 import anyio
 
 import smolquint
-from smolquint.async_process import AsyncProcessRunner, AsyncProcessRunnerProtocol
 from smolquint.cache import ToolCache, resolve_cache_dir
 from smolquint.capabilities import (
     HostCapabilities,
@@ -20,6 +19,7 @@ from smolquint.capabilities import (
 from smolquint.download import HttpxDownloader
 from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, ArtifactPin, HostPlatform, PinSet, detect_host_platform
+from smolquint.process import AnyioProcessRunner, ProcessRunner
 
 DOCTOR_SCHEMA_VERSION = 1
 
@@ -40,14 +40,14 @@ class ToolState(StrEnum):
 
 @dataclass(frozen=True)
 class DoctorRuntime:
-    """Injected host, cache, virtualization probe, pin set, and async runner seams."""
+    """Injected host, cache, virtualization probe, pin set, and process runner seams."""
 
     host: HostPlatform
     cache_dir: Path | None
     virtualization_probe: VirtualizationProbe
     pins: PinSet = SHIPPED_PINS
     cache_error: str | None = None
-    async_process_runner: AsyncProcessRunnerProtocol = field(default_factory=AsyncProcessRunner)
+    process_runner: ProcessRunner = field(default_factory=AnyioProcessRunner)
 
 
 def default_doctor_runtime() -> DoctorRuntime:
@@ -62,14 +62,14 @@ def default_doctor_runtime() -> DoctorRuntime:
         cache_dir = None
         cache_error = f"Failed to resolve tool cache directory: {exc}"
 
-    runner = AsyncProcessRunner()
+    runner = AnyioProcessRunner()
     return DoctorRuntime(
         host=host,
         cache_dir=cache_dir,
         virtualization_probe=SystemVirtualizationProbe(process_runner=runner),
         pins=SHIPPED_PINS,
         cache_error=cache_error,
-        async_process_runner=runner,
+        process_runner=runner,
     )
 
 
@@ -225,7 +225,7 @@ async def run_doctor(runtime: DoctorRuntime) -> DoctorReport:
         host=runtime.host,
         virtualization_probe=runtime.virtualization_probe,
     )
-    limiter = runtime.async_process_runner.thread_limiter()
+    limiter = runtime.process_runner.thread_limiter()
     cache, cache_error = _open_cache_best_effort(runtime, thread_limiter=limiter)
 
     tools: tuple[ToolReport, ...]

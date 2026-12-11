@@ -24,9 +24,8 @@ from smolquint.errors import (
     UnsupportedPlatformError,
 )
 from smolquint.fakes import (
-    FakeAsyncManagedProcess,
-    FakeAsyncProcessRunner,
     FakeDownloader,
+    FakeManagedProcess,
     FakeProcessRunner,
 )
 from smolquint.pins import ArtifactPin, PinSet, Platform
@@ -114,10 +113,10 @@ def _make_passthrough_fake_runner(
     *,
     returncode: int = 0,
     timed_out: bool = False,
-) -> FakeAsyncProcessRunner:
-    """Build a FakeAsyncProcessRunner whose `start()` yields an exited passthrough process."""
-    return FakeAsyncProcessRunner(
-        start_handler=lambda req: FakeAsyncManagedProcess(
+) -> FakeProcessRunner:
+    """Build a FakeProcessRunner whose `start()` yields an exited passthrough process."""
+    return FakeProcessRunner(
+        start_handler=lambda req: FakeManagedProcess(
             exit_result=ProcessResult(
                 returncode=returncode,
                 stdout="",
@@ -133,9 +132,9 @@ def _make_runtime(
     tmp_path: Path,
     *,
     download_errors: dict[str, Exception] | None = None,
-    async_process_runner: FakeAsyncProcessRunner | None = None,
+    process_runner: FakeProcessRunner | None = None,
     platform: Platform = Platform.LINUX_X86_64,
-) -> tuple[Runtime, FakeDownloader, FakeAsyncProcessRunner]:
+) -> tuple[Runtime, FakeDownloader, FakeProcessRunner]:
     pins = _test_pin_set()
     quint_pin = pins.quint_for(platform)
     eval_pin = pins.evaluator_for(platform)
@@ -143,13 +142,12 @@ def _make_runtime(
         payloads={quint_pin.url: FAKE_QUINT_BYTES, eval_pin.url: FAKE_EVALUATOR_TAR},
         errors=download_errors,
     )
-    async_runner = async_process_runner or _make_passthrough_fake_runner()
+    async_runner = process_runner or _make_passthrough_fake_runner()
     runtime = Runtime(
         platform=platform,
         cache_dir=tmp_path / "user-cache",
         downloader=downloader,
-        process_runner=FakeProcessRunner(),
-        async_process_runner=async_runner,
+        process_runner=async_runner,
         pins=pins,
     )
     return runtime, downloader, async_runner
@@ -348,7 +346,7 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     monkeypatch.chdir(project)
 
     nonzero_runner = _make_passthrough_fake_runner(returncode=EXPECTED_PASSTHROUGH_EXIT)
-    runtime, _, _ = _make_runtime(tmp_path, async_process_runner=nonzero_runner)
+    runtime, _, _ = _make_runtime(tmp_path, process_runner=nonzero_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     res_rc = _cli_runner().invoke(cli_module.app, ["quint", "typecheck"], prog_name="smolquint")
@@ -357,7 +355,7 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     assert res_rc.stderr == ""
 
     sig_runner = _make_passthrough_fake_runner(returncode=-signal.SIGTERM)
-    sig_runtime, _, _ = _make_runtime(tmp_path, async_process_runner=sig_runner)
+    sig_runtime, _, _ = _make_runtime(tmp_path, process_runner=sig_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: sig_runtime)
 
     res_sig = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
@@ -366,9 +364,7 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     assert res_sig.stderr == ""
 
     teardown_timed_runner = _make_passthrough_fake_runner(returncode=0, timed_out=True)
-    teardown_timed_runtime, _, _ = _make_runtime(
-        tmp_path, async_process_runner=teardown_timed_runner
-    )
+    teardown_timed_runtime, _, _ = _make_runtime(tmp_path, process_runner=teardown_timed_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: teardown_timed_runtime)
 
     res_teardown = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
@@ -385,12 +381,12 @@ async def test_run_quint_passthrough_direct_timeout_message_on_both_backends(
     project = tmp_path / "project"
     project.mkdir()
 
-    async def _block_forever(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+    async def _block_forever(_proc: FakeManagedProcess) -> ProcessResult:
         await anyio.Event().wait()
         return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover  Never exits.
 
-    timeout_runner = FakeAsyncProcessRunner(
-        start_handler=lambda req: FakeAsyncManagedProcess(
+    timeout_runner = FakeProcessRunner(
+        start_handler=lambda req: FakeManagedProcess(
             wait_handler=_block_forever,
             stdio=req.stdio,
         )
@@ -456,8 +452,7 @@ def test_cli_quint_outside_project_uses_global_quint_home_even_from_cache_ancest
         downloader=FakeDownloader(
             {quint_pin.url: FAKE_QUINT_BYTES, eval_pin.url: FAKE_EVALUATOR_TAR}
         ),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=async_runner,
+        process_runner=async_runner,
         pins=pins,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
@@ -497,8 +492,7 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
         platform=Platform.LINUX_X86_64,
         cache_dir=project / ".cache",
         downloader=FakeDownloader(),
-        process_runner=FakeProcessRunner(),
-        async_process_runner=_make_passthrough_fake_runner(),
+        process_runner=_make_passthrough_fake_runner(),
         pins=pins,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: bad_cache_runtime)
@@ -517,13 +511,13 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
     assert "offline" in dl_res.stderr
 
     # Launch failure.
-    def fail_launch(_req: ProcessRequest) -> FakeAsyncManagedProcess:
+    def fail_launch(_req: ProcessRequest) -> FakeManagedProcess:
         msg = "Failed to start quint"
         raise ToolExecutionError(msg)
 
     launch_runtime, _, _ = _make_runtime(
         tmp_path,
-        async_process_runner=FakeAsyncProcessRunner(start_handler=fail_launch),
+        process_runner=FakeProcessRunner(start_handler=fail_launch),
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: launch_runtime)
     launch_res = _cli_runner().invoke(
@@ -540,7 +534,7 @@ async def test_run_quint_real_async_passthrough_preserves_env_isolation_and_raw_
     tmp_path: Path,
     anyio_backend: str,
 ) -> None:
-    """`run_quint` on AsyncProcessRunner passes raw bytes/exit code with isolated QUINT_HOME."""
+    """`run_quint` on AnyioProcessRunner passes raw bytes/exit code with isolated QUINT_HOME."""
     project = tmp_path / "project"
     project.mkdir()
     cache_dir = tmp_path / "user-cache"
@@ -571,8 +565,8 @@ async def test_run_quint_real_async_passthrough_preserves_env_isolation_and_raw_
         [
             "import anyio, pathlib, sys",
             "import smolquint.cli as cli_module",
-            "from smolquint.async_process import AsyncProcessRunner",
-            "from smolquint.fakes import FakeDownloader, FakeProcessRunner",
+            "from smolquint.process import AnyioProcessRunner",
+            "from smolquint.fakes import FakeDownloader",
             "from smolquint.pins import ArtifactPin, PinSet, Platform",
             "from smolquint.workflows import Runtime, run_quint",
             f"q_bytes = {fake_quint_script!r}",
@@ -594,7 +588,7 @@ async def test_run_quint_real_async_passthrough_preserves_env_isolation_and_raw_
                 "rt = Runtime(Platform.LINUX_X86_64, "
                 f"pathlib.Path({str(cache_dir)!r}), "
                 "FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes}), "
-                "FakeProcessRunner(), pins=pins, async_process_runner=AsyncProcessRunner())"
+                "AnyioProcessRunner(), pins=pins)"
             ),
             "async def _main() -> int:",
             "    return await cli_module.run_command_async(",
@@ -660,10 +654,10 @@ def test_cli_check_runs_configured_quint_tests_after_typechecking(
             )
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    async_runner = FakeAsyncProcessRunner(handle)
+    async_runner = FakeProcessRunner(handle)
     runtime, downloader, _proc_runner = _make_runtime(
         tmp_path,
-        async_process_runner=async_runner,
+        process_runner=async_runner,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
@@ -747,8 +741,8 @@ def test_cli_check_names_every_failing_spec_test_and_continues_across_targets(
         )
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    async_runner = FakeAsyncProcessRunner(handle)
-    runtime, _, _ = _make_runtime(tmp_path, async_process_runner=async_runner)
+    async_runner = FakeProcessRunner(handle)
+    runtime, _, _ = _make_runtime(tmp_path, process_runner=async_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
@@ -777,8 +771,8 @@ def test_cli_check_skips_tests_when_typechecking_fails(
     def handle(_request: ProcessRequest) -> ProcessResult:
         return ProcessResult(returncode=1, stdout="", stderr="Error [QNT000]: type error")
 
-    async_runner = FakeAsyncProcessRunner(handle)
-    runtime, _, _ = _make_runtime(tmp_path, async_process_runner=async_runner)
+    async_runner = FakeProcessRunner(handle)
+    runtime, _, _ = _make_runtime(tmp_path, process_runner=async_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
@@ -803,8 +797,8 @@ def test_cli_check_fails_before_downloading_when_test_spec_file_is_missing(
     )
     monkeypatch.chdir(project)
 
-    async_runner = FakeAsyncProcessRunner()
-    runtime, downloader, _ = _make_runtime(tmp_path, async_process_runner=async_runner)
+    async_runner = FakeProcessRunner()
+    runtime, downloader, _ = _make_runtime(tmp_path, process_runner=async_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
@@ -894,10 +888,10 @@ def test_cli_check_reports_test_tool_and_out_json_contract_errors(
     (project / CONFIG_FILENAME).write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
     monkeypatch.chdir(project)
 
-    async_runner = FakeAsyncProcessRunner(_contract_error_response)
+    async_runner = FakeProcessRunner(_contract_error_response)
     runtime, _, _ = _make_runtime(
         tmp_path,
-        async_process_runner=async_runner,
+        process_runner=async_runner,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 

@@ -125,28 +125,29 @@
 --   - Reusable Studio capability check: allows Studio only on macOS arm64 with
 --     hardware virtualization available, and refuses clearly otherwise so later
 --     Studio commands can reuse it directly.
---   - Structured concurrency contract (decisions 0024, 0025): every async CLI
---     command enters the single `run_command` boundary (`anyio.run(...,
---     backend="asyncio")`) in `cli.py` (tested on both asyncio and trio), owns
---     every child process in a scope with shielded time-bounded process-group
---     teardown, keeps one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)`
---     active across execution and teardown (promptly cancelling slow downloads
---     and artifact lock waits with no second signal needed), uses task groups
---     under deadline scopes for waiting, streams artifact downloads via
---     `httpx2.AsyncClient` (HTTPS only, TLS 1.2+, HTTPS-only redirects,
---     chunked temporary-file writes cleaned up on mid-download cancel),
---     serializes per-artifact mutations via cancellable non-blocking `flock`
---     with `anyio.sleep` back-off, runs heavy blocking disk work (SHA-256
---     hashing and archive extraction inside `ToolCache`) in limited
---     `anyio.to_thread.run_sync` workers never abandoned on cancel, keeps pure
---     logic synchronous, provides an async process core (`AsyncProcessRunner`,
---     `AsyncManagedProcess`, async `owns_tcp_port` via `/proc` or time-bounded
---     AnyIO `lsof`, and `FakeAsyncProcessRunner`) beside the unchanged sync
---     runner during migration, runs `smolquint check`, `smolquint quint`,
---     `smolquint doctor`, `smolquint verify`, `verify --part`, and `verify
---     join` async end to end through `run_command` on the async runner and
---     async cache, and preserves sequential checks, exit codes, messages, and
---     receipts.
+--   - Structured concurrency contract (decisions 0024, 0025, 0026, 0027,
+--     0030): every async CLI command enters the single `run_command` boundary
+--     (`anyio.run(..., backend="asyncio")`) in `cli.py` (tested on both
+--     asyncio and trio), owns every child process in a scope with shielded
+--     time-bounded process-group teardown, keeps one
+--     `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` active across execution
+--     and teardown (promptly cancelling slow downloads and artifact lock waits
+--     with no second signal needed), uses task groups under deadline scopes
+--     for waiting, streams artifact downloads via `httpx2.AsyncClient` (HTTPS
+--     only, TLS 1.2+, HTTPS-only redirects, chunked temporary-file writes
+--     cleaned up on mid-download cancel), serializes per-artifact mutations
+--     via cancellable non-blocking `flock` with `anyio.sleep` back-off, runs
+--     heavy blocking disk work (SHA-256 hashing and archive extraction inside
+--     `ToolCache`) in limited `anyio.to_thread.run_sync` workers never
+--     abandoned on cancel, keeps pure logic synchronous, exposes the single
+--     process seam (`ProcessRunner`, `AnyioProcessRunner`, `ManagedProcess`,
+--     async `owns_tcp_port` via `/proc` or time-bounded AnyIO `lsof`, and
+--     `FakeProcessRunner`) in `smolquint.process` / `smolquint.fakes` with all
+--     legacy synchronous runner, global cancellation helpers, and legacy
+--     banned-API/AST allowlist entries deleted, runs `smolquint check`,
+--     `smolquint quint`, `smolquint doctor`, `smolquint verify`, `verify
+--     --part`, and `verify join` async end to end through `run_command`, and
+--     preserves sequential checks, exit codes, messages, and receipts.
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
@@ -1236,7 +1237,7 @@ rule CheckPassesWhenAllSpecsAndTestsPass {
         -- Runs `quint typecheck` for every configured spec, then runs
         -- `quint test --out <fresh.json>` for every configured `[[tests]]`
         -- target sequentially through the `cli.py` `run_command` AnyIO
-        -- boundary on `AsyncProcessRunner`, using the same cleared child
+        -- boundary on `AnyioProcessRunner`, using the same cleared child
         -- environment (`PATH`, `HOME`, `TMPDIR`, and the project's
         -- pre-populated `QUINT_HOME`). Tool-cache setup runs natively async
         -- via `ToolCache` and `HttpxDownloader`, using the runner's
@@ -1383,7 +1384,7 @@ rule RunQuintPassthroughSucceeds {
         -- atomic spawn decision point: settles pending signals before commit
         -- (cancelling without spawning Quint if a signal arrived before the
         -- decision point), then synchronously installs a buffering signal
-        -- forwarder before `AsyncProcessRunner.start` in inherited-stdio mode
+        -- forwarder before `AnyioProcessRunner.start` in inherited-stdio mode
         -- (passing stdin, stdout, stderr byte for byte with no decoding and no
         -- wrapper banners), forwarding all arguments verbatim (including
         -- `--help`, `--version`, and `--`) and replaying any post-decision
@@ -1563,7 +1564,7 @@ rule DoctorReportsSupportedHost {
         -- symlinks are reported as `corrupt` without blocking. Reports
         -- platform, virtualization availability via the async probe seam
         -- (passing the macOS `sysctl` timeout on `ProcessRequest.timeout_seconds`
-        -- so `AsyncProcessRunner` enforces it with a finite `anyio.move_on_after`
+        -- so `AnyioProcessRunner` enforces it with a finite `anyio.move_on_after`
         -- cancel scope around the process wait only while keeping group teardown
         -- separately bounded — tearing down any hanging child process group and
         -- reporting virtualization unavailable on timeout, without misclassifying
@@ -3254,7 +3255,7 @@ surface CliCommands {
 
     @guarantee QuintPassthroughUnchanged
         -- `smolquint quint ...` runs through the `cli.py` `run_command` AnyIO
-        -- boundary on `AsyncProcessRunner.start` in inherited-stdio mode,
+        -- boundary on `AnyioProcessRunner.start` in inherited-stdio mode,
         -- passing its arguments, stdin/stdout/stderr (byte for byte), and exit
         -- code (`0`, non-zero, or `128 + signal`, including signals received
         -- during active descendant teardown or absorbed post-exit before the
@@ -3463,41 +3464,49 @@ surface CliCommands {
         -- back-off, runs heavy blocking disk work (SHA-256 hashing and archive
         -- extraction inside `ToolCache`, with no `to_thread` cache bridges in
         -- callers) in limited `anyio.to_thread.run_sync` workers taking the
-        -- `CapacityLimiter` from the async runner and never abandoned on
-        -- cancel, keeps pure logic synchronous, and preserves sequential
-        -- checks, exit codes, messages, and receipts (decisions 0024, 0025,
-        -- 0027, 0030).
+        -- `CapacityLimiter` from `ProcessRunner` and never abandoned on
+        -- cancel, keeps pure logic synchronous, enforces empty legacy
+        -- banned-API (`ruff.toml` `TID251` for `src/` and `tests/`, keeping
+        -- only one reasoned inline `# noqa: TID251` in `cli.py` and one in
+        -- `download.py`) and AST-gate (`LEGACY_ALLOWLIST`) allowlists, and
+        -- preserves sequential checks, exit codes, messages, and receipts
+        -- (decisions 0024, 0025, 0026, 0027, 0030).
 
     @guarantee AsyncProcessCoreContract
-        -- The async process seam (`AsyncProcessRunner` and `AsyncManagedProcess`)
-        -- sits beside the unchanged synchronous `SubprocessRunner` during
-        -- migration: captured `run` waits for both leader exit and EOF on stdout
-        -- and stderr up to `request.timeout_seconds` (matching sync
-        -- `communicate(timeout)` and translating universal newlines `\r\n`/`\r`
-        -- to `\n`), runs a single shielded time-bounded `os.killpg` SIGTERM ->
-        -- SIGKILL escalation pass plus bounded post-timeout drain on expiry
-        -- (recording `drain_completed` on `ProcessResult` while keeping partial
-        -- bytes for runner clients so `check` discards incomplete post-timeout
-        -- output for parity with `SubprocessRunner`, and cleaning up any
-        -- lingering group members after EOF), inherited `run` passes raw bytes
-        -- unchanged, single-use `start` enters a scope-owned process group
+        -- The sole process seam (`ProcessRunner`, `AnyioProcessRunner`, and
+        -- `ManagedProcess` in `smolquint.process`, with legacy `SubprocessRunner`,
+        -- its fake, `CancellationError`, `_CANCELLATION`, `cancellation_scope`,
+        -- `cancellation_check_context`, `defer_cancellation`,
+        -- `is_cancellation_pending`, main-thread guards, and
+        -- `_forward_signals_to_group` deleted) implements captured `run`
+        -- waiting for both leader exit and EOF on stdout and stderr up to
+        -- `request.timeout_seconds` (translating universal newlines
+        -- `\r\n`/`\r` to `\n`), running a single shielded time-bounded
+        -- `os.killpg` SIGTERM -> SIGKILL escalation pass plus bounded
+        -- post-timeout drain on expiry (recording `drain_completed` on
+        -- `ProcessResult` while keeping partial bytes for runner clients so
+        -- `check` discards incomplete post-timeout output, and cleaning up any
+        -- lingering group members after EOF), inherited `run` passing raw bytes
+        -- unchanged, single-use `start` entering a scope-owned process group
         -- (`start_new_session`) supporting both captured temp files and
         -- inherited stdio that always tears down its group inside one finite
         -- shielded cancel scope on exit, error, or cancellation (including
-        -- mid-spawn), reads capture files unshielded and cancellably afterward
+        -- mid-spawn), reading capture files unshielded and cancellably afterward
         -- through the runner's limited worker thread (where a cancelled read
         -- publishes nothing and leaves files open for a retry, while only the
         -- single publishing read, a terminal read error, or context exit closes
-        -- both descriptors), records terminal read errors consistently, checkpoints outside the shield
-        -- after cleanup so caller cancellation is never swallowed (while
-        -- preserving propagating body exceptions), calls `proc.aclose()` only
-        -- after reap is confirmed while closing streams boundedly under the
-        -- shared teardown deadline, async `owns_tcp_port` enforces a monotonic
-        -- deadline under the runner's lazily created `CapacityLimiter` on Linux
-        -- `/proc` and gives `/usr/sbin/lsof` the full capped caller timeout with
-        -- normal spawn backstop (returning false on spawn timeout) and short
-        -- teardown grace elsewhere, and `FakeAsyncProcessRunner` mirrors the
-        -- same contract offline (decisions 0024, 0026, 0027).
+        -- both descriptors), recording terminal read errors consistently,
+        -- checkpointing outside the shield after cleanup so caller cancellation
+        -- is never swallowed (while preserving propagating body exceptions),
+        -- calling `proc.aclose()` only after reap is confirmed while closing
+        -- streams boundedly under the shared teardown deadline, async
+        -- `owns_tcp_port` enforcing a monotonic deadline under the runner's
+        -- lazily created `CapacityLimiter` on Linux `/proc` and giving
+        -- `/usr/sbin/lsof` the full capped caller timeout with normal spawn
+        -- backstop (returning false on spawn timeout) and short teardown grace
+        -- elsewhere, and `FakeProcessRunner` / `FakeManagedProcess` in
+        -- `smolquint.fakes` mirroring the same contract offline (decisions
+        -- 0015, 0024, 0026, 0027).
 }
 
 surface VersionOutput {

@@ -23,21 +23,19 @@ from typer.testing import CliRunner
 import smolquint.cli as cli_module
 import smolquint.split as split_module
 import smolquint.workflows as workflows_module
-from smolquint.async_process import AsyncManagedProcess, AsyncProcessRunner
 from smolquint.command import CommandCancelledError
 from smolquint.config import CONFIG_FILENAME, load_config
 from smolquint.errors import ConfigError, ReceiptError, UnsupportedPlatformError
 from smolquint.fakes import (
-    FakeAsyncManagedProcess,
-    FakeAsyncProcessRunner,
     FakeDownloader,
+    FakeManagedProcess,
     FakePatchApplier,
     FakePortAllocator,
     FakeProcessRunner,
 )
 from smolquint.mutants import UnifiedDiffPatchApplier, discover_spec_files
 from smolquint.pins import SHIPPED_PINS, ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.split import (
     RECEIPT_SCHEMA_VERSION,
     PinSetSummary,
@@ -296,31 +294,30 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-class _SplitVerifyFakeRunner(FakeAsyncProcessRunner):
+class _SplitVerifyFakeRunner(FakeProcessRunner):
     """Fake async runner responding cleanly to instance, canary, witness, and mutant calls."""
 
     def __init__(
         self,
-        quint_handler: Callable[[ProcessRequest], ProcessResult | AsyncManagedProcess]
-        | None = None,
+        quint_handler: Callable[[ProcessRequest], ProcessResult | ManagedProcess] | None = None,
     ) -> None:
         self._quint_handler = quint_handler
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
         super().__init__(start_handler=self._dispatch_start)
 
-    def _dispatch_start(self, request: ProcessRequest) -> AsyncManagedProcess:
+    def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
             self.server_calls.append(request)
             port = int(_extract_flag(request.argv, "--port="))
-            return FakeAsyncManagedProcess(owned_ports={port})
+            return FakeManagedProcess(owned_ports={port})
         self.quint_calls.append(request)
         if self._quint_handler is not None:
             handled = self._quint_handler(request)
             if isinstance(handled, ProcessResult):
-                return FakeAsyncManagedProcess(exit_result=handled)
+                return FakeManagedProcess(exit_result=handled)
             return handled
-        return FakeAsyncManagedProcess(exit_result=_default_passing_quint_handler(request))
+        return FakeManagedProcess(exit_result=_default_passing_quint_handler(request))
 
 
 def _default_passing_quint_handler(request: ProcessRequest) -> ProcessResult:
@@ -359,7 +356,7 @@ def _make_runtime(
     pins: PinSet | None = None,
     payloads: dict[str, bytes] | None = None,
     platform: Platform = Platform.LINUX_X86_64,
-    runner: FakeAsyncProcessRunner | None = None,
+    runner: FakeProcessRunner | None = None,
 ) -> tuple[Runtime, FakeDownloader, _SplitVerifyFakeRunner, FakePatchApplier]:
     if pins is None or payloads is None:
         pins, payloads = _test_pin_set()
@@ -371,8 +368,7 @@ def _make_runtime(
         platform=platform,
         cache_dir=cache_dir,
         downloader=downloader,
-        process_runner=FakeProcessRunner(),
-        async_process_runner=active_runner,
+        process_runner=active_runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=43_000),
         patch_applier=active_patcher,
@@ -544,7 +540,7 @@ async def test_partition_and_hashes_are_identical_across_python_hash_seeds(tmp_p
         "for i in range(1, 4)]"
         "}))"
     )
-    runner = AsyncProcessRunner()
+    runner = AnyioProcessRunner()
     outputs: list[str] = []
     for seed in ("1", "424242"):
         env = os.environ.copy()
@@ -1188,13 +1184,13 @@ def test_interrupted_part_does_not_write_partial_receipt(
     pins, payloads = _test_pin_set()
     out_path = tmp_path / "cancelled.json"
 
-    def send_sigterm(_request: ProcessRequest) -> AsyncManagedProcess:
-        async def _wait(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+    def send_sigterm(_request: ProcessRequest) -> ManagedProcess:
+        async def _wait(_proc: FakeManagedProcess) -> ProcessResult:
             os.kill(os.getpid(), signal.SIGTERM)
             await anyio.sleep(60)
             return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
-        return FakeAsyncManagedProcess(wait_handler=_wait)
+        return FakeManagedProcess(wait_handler=_wait)
 
     rt, _, _, _ = _make_runtime(
         tmp_path,
