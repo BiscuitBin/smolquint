@@ -127,6 +127,37 @@ def _make_hanging_open(
     return _hanging
 
 
+def _wrap_open_with_ready_file(
+    open_fn: "Callable[_P, Awaitable[anyio.abc.Process]]",
+    ready_file: Path,
+) -> "Callable[_P, Awaitable[anyio.abc.Process]]":
+    """Wait for `ready_file` right after spawn so short timeouts never race Python startup."""
+
+    async def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> anyio.abc.Process:
+        proc = await open_fn(*args, **kwargs)
+        await _wait_for_file(ready_file)
+        return proc
+
+    return _wrapped
+
+
+def _sigterm_ignoring_descendant_code(ready_file: Path, sigterm_marker: Path) -> str:
+    """Return child code that traps SIGTERM (recording it without exiting) before ready."""
+    return "\n".join(
+        [
+            "import os, pathlib, signal, time",
+            "def _on_term(_s, _f):",
+            f"    pathlib.Path({str(sigterm_marker)!r}).write_text(",
+            "        'sigterm-ignored', encoding='utf-8'",
+            "    )",
+            "signal.signal(signal.SIGTERM, _on_term)",
+            f"pathlib.Path({str(ready_file)!r}).write_text(str(os.getpid()), encoding='utf-8')",
+            "while True:",
+            "    time.sleep(60)",
+        ]
+    )
+
+
 @pytest.mark.anyio
 async def test_async_runner_run_captures_output_exit_code_cwd_and_clean_env(
     tmp_path: Path,
@@ -221,7 +252,10 @@ async def test_async_runner_validates_config_empty_argv_and_missing_executable()
 
 
 @pytest.mark.anyio
-async def test_async_runner_run_terminates_process_group_on_timeout(tmp_path: Path) -> None:
+async def test_async_runner_run_terminates_process_group_on_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A timed-out process and its descendant process group are terminated."""
     pid_file = tmp_path / "child.pid"
     code = (
@@ -231,12 +265,15 @@ async def test_async_runner_run_terminates_process_group_on_timeout(tmp_path: Pa
         "time.sleep(60)"
     )
     runner = AsyncProcessRunner(terminate_grace_seconds=0.5)
+    monkeypatch.setattr(
+        anyio, "open_process", _wrap_open_with_ready_file(anyio.open_process, pid_file)
+    )
 
     result = await runner.run(
         ProcessRequest(
             argv=(sys.executable, "-I", "-c", code),
             env={"PATH": "/usr/bin:/bin"},
-            timeout_seconds=0.6,
+            timeout_seconds=0.15,
         )
     )
 
@@ -248,21 +285,29 @@ async def test_async_runner_run_terminates_process_group_on_timeout(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_async_runner_run_escalates_to_sigkill_when_sigterm_ignored() -> None:
+async def test_async_runner_run_escalates_to_sigkill_when_sigterm_ignored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A timed-out child ignoring SIGTERM is escalated to SIGKILL after the grace period."""
+    ready_file = tmp_path / "armed.ready"
     code = (
-        "import signal, sys, time; "
+        "import pathlib, signal, sys, time; "
         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         "sys.stdout.write('armed\\n'); sys.stdout.flush(); "
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready', encoding='utf-8'); "
         "time.sleep(60)"
     )
     runner = AsyncProcessRunner(terminate_grace_seconds=0.1)
+    monkeypatch.setattr(
+        anyio, "open_process", _wrap_open_with_ready_file(anyio.open_process, ready_file)
+    )
 
     result = await runner.run(
         ProcessRequest(
             argv=(sys.executable, "-I", "-c", code),
             env={"PATH": "/usr/bin:/bin"},
-            timeout_seconds=0.5,
+            timeout_seconds=0.15,
         )
     )
 
@@ -280,20 +325,26 @@ async def test_async_runner_run_kills_descendant_outliving_leader(
 ) -> None:
     """A SIGTERM-ignoring descendant outliving the leader is escalated to SIGKILL and cleaned."""
     pid_file = tmp_path / f"descendant-{close_descendant_stdio}.pid"
-    descendant_code = (
-        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
-    )
+    sigterm_marker = tmp_path / f"descendant-{close_descendant_stdio}.sigterm"
+    descendant_code = _sigterm_ignoring_descendant_code(pid_file, sigterm_marker)
     stdio_args = (
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL"
         if close_descendant_stdio
         else ""
     )
-    leader_code = (
-        "import pathlib, subprocess, sys; "
-        f"child = subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}], "
-        f"{stdio_args}); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
-        "print('leader-done')"
+    leader_code = "\n".join(
+        [
+            "import pathlib, subprocess, sys, time",
+            f"subprocess.Popen([sys.executable, '-I', '-c', {descendant_code!r}], {stdio_args})",
+            f"ready = pathlib.Path({str(pid_file)!r})",
+            "deadline = time.monotonic() + 10.0",
+            (
+                "while (not ready.is_file() or not ready.read_text(encoding='utf-8').strip()) "
+                "and time.monotonic() < deadline:"
+            ),
+            "    time.sleep(0.01)",
+            "print('leader-done', flush=True)",
+        ]
     )
     runner = AsyncProcessRunner(terminate_grace_seconds=0.15, drain_timeout_seconds=0.5)
 
@@ -302,14 +353,20 @@ async def test_async_runner_run_kills_descendant_outliving_leader(
         ProcessRequest(
             argv=(sys.executable, "-I", "-c", leader_code),
             env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=0.4 if not close_descendant_stdio else None,
         )
     )
     elapsed = anyio.current_time() - start
 
-    assert result.timed_out is False
+    # When the descendant holds stdout open, waiting for EOF matches communicate(timeout):
+    # timeout expires -> timed_out=True -> SIGTERM -> SIGKILL kills descendant.
+    # When the descendant closed stdio, pipes reach EOF immediately -> timed_out=False -> finally
+    # tears down the lingering group.
+    assert result.timed_out is (not close_descendant_stdio)
     assert result.returncode == 0
     assert result.stdout == "leader-done\n"
     assert elapsed < 3.0  # noqa: PLR2004  Proves cleanup did not block for 60s.
+    assert _read_nonempty_text(sigterm_marker) == "sigterm-ignored"
     pid_text = _read_nonempty_text(pid_file)
     assert pid_text is not None
     await _assert_process_gone(int(pid_text))
@@ -319,7 +376,7 @@ async def test_async_runner_run_kills_descendant_outliving_leader(
 async def test_async_runner_run_bounds_output_drain_on_escaped_descendant(
     tmp_path: Path,
 ) -> None:
-    """Post-exit output drain is bounded even when an escaped descendant holds pipes open."""
+    """When an escaped descendant holds pipes open, timeout fires and post-timeout drain bounds."""
     pid_file = tmp_path / "escaped.pid"
     leader_code = (
         "import pathlib, subprocess, sys; "
@@ -337,11 +394,12 @@ async def test_async_runner_run_bounds_output_drain_on_escaped_descendant(
             ProcessRequest(
                 argv=(sys.executable, "-I", "-c", leader_code),
                 env={"PATH": "/usr/bin:/bin"},
+                timeout_seconds=0.35,
             )
         )
         elapsed = anyio.current_time() - start
 
-        assert result.timed_out is False
+        assert result.timed_out is True
         assert result.returncode == 0
         assert result.stdout == "leader-out\n"
         assert elapsed < 3.0  # noqa: PLR2004  Proves drain did not hang for 60s.
@@ -507,11 +565,13 @@ async def test_async_runner_run_inherit_passes_raw_bytes_and_exit_code_unchanged
 @pytest.mark.anyio
 async def test_async_runner_run_inherit_timeout_cancel_and_lingering_descendant(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`StdioMode.INHERIT` handles timeout, external cancel, and lingering descendants cleanly."""
     runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    real_open = anyio.open_process
 
-    # 1. Timeout kills leader and grandchild.
+    # 1. Timeout kills leader and grandchild (with readiness handshake before arming timeout).
     timeout_pid_file = tmp_path / "inherit-timeout.pid"
     timeout_code = (
         "import pathlib, subprocess, sys, time; "
@@ -519,14 +579,20 @@ async def test_async_runner_run_inherit_timeout_cancel_and_lingering_descendant(
         f"pathlib.Path({str(timeout_pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
         "time.sleep(60)"
     )
-    timed_res = await runner.run(
-        ProcessRequest(
-            argv=(sys.executable, "-I", "-c", timeout_code),
-            env={"PATH": "/usr/bin:/bin"},
-            timeout_seconds=0.4,
-            stdio=StdioMode.INHERIT,
-        )
+    monkeypatch.setattr(
+        anyio, "open_process", _wrap_open_with_ready_file(real_open, timeout_pid_file)
     )
+    try:
+        timed_res = await runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", timeout_code),
+                env={"PATH": "/usr/bin:/bin"},
+                timeout_seconds=0.15,
+                stdio=StdioMode.INHERIT,
+            )
+        )
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open)
     assert timed_res.timed_out is True
     assert timed_res.returncode != 0
     assert timed_res.stdout == ""
@@ -535,16 +601,25 @@ async def test_async_runner_run_inherit_timeout_cancel_and_lingering_descendant(
     assert timeout_pid_text is not None
     await _assert_process_gone(int(timeout_pid_text))
 
-    # 2. Lingering descendant after normal exit is killed.
+    # 2. Lingering descendant acknowledging SIGTERM handler is escalated to SIGKILL.
     linger_pid_file = tmp_path / "inherit-linger.pid"
-    desc_code = (
-        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
-    )
-    linger_code = (
-        "import pathlib, subprocess, sys; "
-        f"child = subprocess.Popen([sys.executable, '-I', '-c', {desc_code!r}], "
-        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-        f"pathlib.Path({str(linger_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')"
+    linger_sigterm = tmp_path / "inherit-linger.sigterm"
+    desc_code = _sigterm_ignoring_descendant_code(linger_pid_file, linger_sigterm)
+    linger_code = "\n".join(
+        [
+            "import pathlib, subprocess, sys, time",
+            (
+                f"subprocess.Popen([sys.executable, '-I', '-c', {desc_code!r}], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+            ),
+            f"ready = pathlib.Path({str(linger_pid_file)!r})",
+            "deadline = time.monotonic() + 10.0",
+            (
+                "while (not ready.is_file() or not ready.read_text(encoding='utf-8').strip()) "
+                "and time.monotonic() < deadline:"
+            ),
+            "    time.sleep(0.01)",
+        ]
     )
     ok_res = await runner.run(
         ProcessRequest(
@@ -555,6 +630,7 @@ async def test_async_runner_run_inherit_timeout_cancel_and_lingering_descendant(
     )
     assert ok_res.timed_out is False
     assert ok_res.returncode == 0
+    assert _read_nonempty_text(linger_sigterm) == "sigterm-ignored"
     linger_pid_text = _read_nonempty_text(linger_pid_file)
     assert linger_pid_text is not None
     await _assert_process_gone(int(linger_pid_text))
@@ -882,7 +958,13 @@ async def test_async_runner_leaks_no_file_descriptors(tmp_path: Path) -> None:
                 " start_new_session=True); "
                 f"pathlib.Path({str(esc_file)!r}).write_text(str(c.pid), encoding='utf-8')"
             )
-            await runner.run(ProcessRequest(argv=(sys.executable, "-I", "-c", esc_code), env=env))
+            await runner.run(
+                ProcessRequest(
+                    argv=(sys.executable, "-I", "-c", esc_code),
+                    env=env,
+                    timeout_seconds=0.1,
+                )
+            )
             esc_pid = _read_nonempty_text(esc_file)
             if esc_pid is not None:
                 escaped_pids.append(int(esc_pid))
@@ -1085,9 +1167,12 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(tmp_path: Path) -> No
         "-sTCP:LISTEN",
         "-Fp",
     )
-    assert fake_runner.calls[0].timeout_seconds == pytest.approx(0.35)
-    assert fake_runner.calls[1].timeout_seconds == pytest.approx(PORT_PROBE_TIMEOUT_CAP)
-    assert fake_runner.calls[2].timeout_seconds == pytest.approx(PORT_PROBE_TIMEOUT_CAP)
+    assert fake_runner.calls[0].timeout_seconds is not None
+    assert 0 < fake_runner.calls[0].timeout_seconds <= 0.35  # noqa: PLR2004  Capped under budget.
+    assert fake_runner.calls[1].timeout_seconds is not None
+    assert 0 < fake_runner.calls[1].timeout_seconds <= PORT_PROBE_TIMEOUT_CAP
+    assert fake_runner.calls[2].timeout_seconds is not None
+    assert 0 < fake_runner.calls[2].timeout_seconds <= PORT_PROBE_TIMEOUT_CAP
 
     timeout_runner = FakeAsyncProcessRunner(
         lambda _req: ProcessResult(
@@ -1140,10 +1225,7 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(tmp_path: Path) -> No
     slow_pid_file = tmp_path / "slow-lsof.pid"
     slow_lsof = tmp_path / "fake-lsof-slow"
     slow_lsof.write_text(
-        f"#!{sys.executable}\n"
-        "import os, pathlib, time\n"
-        f"pathlib.Path({str(slow_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
-        "time.sleep(60)\n",
+        f"#!/bin/sh\necho $$ > {str(slow_pid_file)!r}\nexec sleep 60\n",
         encoding="utf-8",
     )
     slow_lsof.chmod(stat.S_IRWXU)
@@ -1152,16 +1234,16 @@ async def test_async_owns_tcp_port_lsof_seam_fake_and_real(tmp_path: Path) -> No
         await owns_tcp_port(
             42,
             8822,
-            timeout_seconds=0.2,
+            timeout_seconds=0.35,
             proc_root=missing_proc,
             lsof_bin=str(slow_lsof),
         )
         is False
     )
-    assert anyio.current_time() - start < 3.0  # noqa: PLR2004  Proves lsof timed out promptly.
+    assert anyio.current_time() - start < 1.0  # Proves lsof timed out within budget.
     slow_pid_text = _read_nonempty_text(slow_pid_file)
-    if slow_pid_text is not None:
-        await _assert_process_gone(int(slow_pid_text))
+    assert slow_pid_text is not None
+    await _assert_process_gone(int(slow_pid_text))
 
 
 @pytest.mark.anyio
@@ -1338,14 +1420,21 @@ async def test_fake_async_process_runner_start_handlers_and_cancellation() -> No
 async def test_async_runner_start_kills_descendant_outliving_leader(tmp_path: Path) -> None:
     """`start()` scope exit kills a SIGTERM-ignoring descendant even after the leader exits 0."""
     pid_file = tmp_path / "start-descendant.pid"
-    desc_code = (
-        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
-    )
-    leader_code = (
-        "import pathlib, subprocess, sys; "
-        f"child = subprocess.Popen([sys.executable, '-I', '-c', {desc_code!r}]); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
-        "print('managed-leader-done')"
+    sigterm_marker = tmp_path / "start-descendant.sigterm"
+    desc_code = _sigterm_ignoring_descendant_code(pid_file, sigterm_marker)
+    leader_code = "\n".join(
+        [
+            "import pathlib, subprocess, sys, time",
+            f"subprocess.Popen([sys.executable, '-I', '-c', {desc_code!r}])",
+            f"ready = pathlib.Path({str(pid_file)!r})",
+            "deadline = time.monotonic() + 10.0",
+            (
+                "while (not ready.is_file() or not ready.read_text(encoding='utf-8').strip()) "
+                "and time.monotonic() < deadline:"
+            ),
+            "    time.sleep(0.01)",
+            "print('managed-leader-done')",
+        ]
     )
     runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
 
@@ -1362,6 +1451,7 @@ async def test_async_runner_start_kills_descendant_outliving_leader(tmp_path: Pa
         stdout="managed-leader-done\n",
         stderr="",
     )
+    assert _read_nonempty_text(sigterm_marker) == "sigterm-ignored"
     pid_text = _read_nonempty_text(pid_file)
     assert pid_text is not None
     await _assert_process_gone(int(pid_text))

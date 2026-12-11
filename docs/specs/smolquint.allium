@@ -2556,10 +2556,12 @@ rule SpawnCapturedScopedChildProcess {
 
     @guidance
         -- Captured child processes run in their own session (`start_new_session`),
-        -- drain stdout and stderr concurrently with a bounded post-exit drain,
-        -- tear down the entire process group via `os.killpg` SIGTERM -> bounded
-        -- grace -> SIGKILL inside a shielded time-bounded scope on exit, error,
-        -- or cancellation (including mid-spawn), and close all file descriptors.
+        -- drain stdout and stderr concurrently waiting for leader exit and pipe
+        -- EOF up to `timeout_seconds` with universal-newline translation, tear
+        -- down the process group once via `os.killpg` SIGTERM -> bounded grace
+        -- -> SIGKILL inside a finite shielded scope (plus bounded post-timeout
+        -- drain on expiry), checkpoint outside the shield so caller cancellation
+        -- is never swallowed, and close all file descriptors cleanly.
 }
 
 rule SpawnInheritedScopedChildProcess {
@@ -2583,7 +2585,8 @@ rule SpawnInheritedScopedChildProcess {
     @guidance
         -- Inherited-stdio child processes pass stdin, stdout, and stderr through
         -- byte for byte while keeping session isolation, shielded time-bounded
-        -- `os.killpg` SIGTERM -> SIGKILL teardown, and clean descriptor closure.
+        -- `os.killpg` SIGTERM -> SIGKILL teardown, post-shield cancel
+        -- checkpoints, and clean descriptor closure.
 }
 
 rule ProbePortOwnershipLinuxProcfs {
@@ -2598,8 +2601,9 @@ rule ProbePortOwnershipLinuxProcfs {
 
     @guidance
         -- On Linux, async `owns_tcp_port` inspects `/proc/net/tcp{,6}` and
-        -- `/proc/<pid>/fd` in a limited worker thread to confirm a process in
-        -- the child's process group owns the TCP LISTEN socket.
+        -- `/proc/<pid>/fd` in a worker thread sharing the runner's lazily
+        -- created `CapacityLimiter` under one monotonic deadline (checked
+        -- between table, PID, and fd steps) and checkpoints on return.
 }
 
 rule ProbePortOwnershipLsofAnyio {
@@ -2614,9 +2618,8 @@ rule ProbePortOwnershipLsofAnyio {
 
     @guidance
         -- Outside Linux (macOS), async `owns_tcp_port` invokes `/usr/sbin/lsof`
-        -- through the async AnyIO process runner with a bounded cancel-scope
-        -- timeout and matches reported listener PIDs against the child's
-        -- process group.
+        -- through AnyIO with a short teardown grace so spawn, wait, and teardown
+        -- all fit inside the caller's bounded timeout cap.
 }
 
 rule RunStructuredWait {
@@ -3155,14 +3158,24 @@ surface CliCommands {
     @guarantee AsyncProcessCoreContract
         -- The async process seam (`AsyncProcessRunner` and `AsyncManagedProcess`)
         -- sits beside the unchanged synchronous `SubprocessRunner` during
-        -- migration: `run` drains captured stdout and stderr concurrently in a
-        -- task group with a bounded post-exit drain and supports inherited stdio,
-        -- `start` enters a scope-owned process group (`start_new_session`) that
-        -- always tears down its entire group (`os.killpg` SIGTERM, bounded grace
-        -- wait, then SIGKILL) inside a shielded time-bounded cancel scope on
-        -- normal exit, error, or cancellation (including mid-spawn) while
-        -- closing all file descriptors, async `owns_tcp_port` inspects `/proc`
-        -- on Linux and runs `/usr/sbin/lsof` through AnyIO with a time limit
+        -- migration: captured `run` waits for both leader exit and EOF on stdout
+        -- and stderr up to `request.timeout_seconds` (matching sync
+        -- `communicate(timeout)` and translating universal newlines `\r\n`/`\r`
+        -- to `\n`), runs a single shielded time-bounded `os.killpg` SIGTERM ->
+        -- SIGKILL escalation pass plus bounded post-timeout drain on expiry (and
+        -- cleans up any lingering group members after EOF), inherited `run`
+        -- passes raw bytes unchanged, single-use `start` enters a scope-owned
+        -- process group (`start_new_session`) that always tears down its group
+        -- inside a finite shielded cancel scope on exit, error, or cancellation
+        -- (including mid-spawn), reads capture files through the runner's
+        -- limited worker thread while always closing both descriptors and
+        -- recording terminal read errors consistently, checkpoints outside the
+        -- shield after cleanup so caller cancellation is never swallowed (while
+        -- preserving propagating body exceptions), calls `proc.aclose()` only
+        -- after reap is confirmed while closing streams boundedly, async
+        -- `owns_tcp_port` enforces a monotonic deadline under the runner's
+        -- lazily created `CapacityLimiter` on Linux `/proc` and fits spawn, wait,
+        -- and short-grace teardown of `/usr/sbin/lsof` inside the caller's cap
         -- elsewhere, and `FakeAsyncProcessRunner` mirrors the same contract
         -- offline (decisions 0024, 0026).
 }

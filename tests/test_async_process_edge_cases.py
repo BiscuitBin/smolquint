@@ -1,0 +1,934 @@
+# Copyright 2026 Steven Cutting
+"""Dual-backend regression tests for PR #26 review findings (parity, cancellation, budgets)."""
+
+import contextlib
+import errno
+import os
+import select
+import signal
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, ParamSpec
+
+import anyio
+import anyio.abc
+import pytest
+
+import smolquint.async_process as async_proc_mod
+from smolquint.async_process import (
+    AsyncManagedProcess,
+    AsyncProcessRunner,
+    owns_tcp_port,
+)
+from smolquint.errors import ToolExecutionError
+from smolquint.fakes import FakeAsyncManagedProcess, FakeAsyncProcessRunner
+from smolquint.process import ProcessRequest, ProcessResult, StdioMode
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+_P = ParamSpec("_P")
+
+
+def _read_nonempty(path: Path) -> str | None:
+    """Return stripped text when `path` is a non-empty regular file, else None."""
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").strip()
+    return text or None
+
+
+async def _wait_for_file(path: Path, *, timeout_seconds: float = 5.0) -> None:
+    """Wait asynchronously until `path` exists with non-empty content."""
+    with anyio.move_on_after(timeout_seconds):
+        while True:
+            if _read_nonempty(path) is not None:
+                return
+            await anyio.sleep(0.02)
+    msg = f"file {path} did not appear within {timeout_seconds}s"
+    raise AssertionError(msg)
+
+
+async def _assert_process_gone(pid: int, *, timeout_seconds: float = 5.0) -> None:
+    """Assert `pid` disappears within `timeout_seconds`."""
+    with anyio.move_on_after(timeout_seconds):
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            await anyio.sleep(0.02)
+    msg = f"process {pid} still exists after {timeout_seconds}s"
+    raise AssertionError(msg)
+
+
+def _wrap_open(
+    open_fn: "Callable[_P, Awaitable[anyio.abc.Process]]",
+    on_open: "Callable[[anyio.abc.Process], Awaitable[None]]",
+) -> "Callable[_P, Awaitable[anyio.abc.Process]]":
+    """Wrap `anyio.open_process` with an async post-spawn hook preserving types."""
+
+    async def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> anyio.abc.Process:
+        proc = await open_fn(*args, **kwargs)
+        await on_open(proc)
+        return proc
+
+    return _wrapped
+
+
+def _wrap_open_on_error(
+    open_fn: "Callable[_P, Awaitable[anyio.abc.Process]]",
+    on_error: "Callable[[], None]",
+) -> "Callable[_P, Awaitable[anyio.abc.Process]]":
+    """Wrap `anyio.open_process` to run `on_error` when spawn raises OSError."""
+
+    async def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> anyio.abc.Process:
+        try:
+            return await open_fn(*args, **kwargs)
+        except OSError:
+            on_error()
+            raise
+
+    return _wrapped
+
+
+class _WrappedTempFile:
+    """File-like wrapper around a real TemporaryFile allowing read error or delay injection."""
+
+    def __init__(
+        self,
+        inner: IO[bytes],
+        *,
+        read_error: OSError | None = None,
+        read_delay_seconds: float = 0.0,
+        on_read_start: "Callable[[], None] | None" = None,
+    ) -> None:
+        self._inner = inner
+        self._read_error = read_error
+        self._read_delay_seconds = read_delay_seconds
+        self._on_read_start = on_read_start
+
+    def fileno(self) -> int:
+        return self._inner.fileno()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._inner.seek(offset, whence)
+
+    def read(self, size: int = -1) -> bytes:
+        if self._on_read_start is not None:
+            self._on_read_start()
+        if self._read_delay_seconds > 0:
+            select.select([], [], [], self._read_delay_seconds)
+        if self._read_error is not None:
+            raise self._read_error
+        return self._inner.read(size)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._inner.closed
+
+
+class _StubReceiveStream(anyio.abc.ByteReceiveStream):
+    """Minimal ByteReceiveStream recording whether `aclose()` was called."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        raise anyio.EndOfStream
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _UnreapedStubProcess(anyio.abc.Process):
+    """Stub Process whose reap notification is held forever so `returncode` stays None."""
+
+    def __init__(self) -> None:
+        self._stdout = _StubReceiveStream()
+        self._stderr = _StubReceiveStream()
+        self.aclose_called = False
+
+    async def aclose(self) -> None:
+        self.aclose_called = True
+        with anyio.move_on_after(5.0, shield=True):
+            await anyio.sleep(5.0)
+
+    async def wait(self) -> int:
+        await anyio.sleep(60)
+        return 0  # pragma: no cover
+
+    def terminate(self) -> None:
+        return
+
+    def kill(self) -> None:
+        return
+
+    def send_signal(self, sig: signal.Signals) -> None:
+        del sig
+
+    @property
+    def pid(self) -> int:
+        return 999_999_999
+
+    @property
+    def returncode(self) -> int | None:
+        return None
+
+    @property
+    def stdin(self) -> anyio.abc.ByteSendStream | None:
+        return None
+
+    @property
+    def stdout(self) -> anyio.abc.ByteReceiveStream | None:
+        return self._stdout
+
+    @property
+    def stderr(self) -> anyio.abc.ByteReceiveStream | None:
+        return self._stderr
+
+
+@pytest.mark.anyio
+async def test_finding_01_cancel_during_shielded_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation arriving during shielded teardown is never swallowed on run() or start()."""
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    real_killpg = os.killpg
+    sleep_argv = (sys.executable, "-I", "-c", "import time; time.sleep(60)")
+    clean_env = {"PATH": "/usr/bin:/bin"}
+
+    def _install_cancel_on_term(scope_box: list[anyio.CancelScope]) -> list[bool]:
+        fired = [False]
+
+        def _hook(pgid: int, sig: int) -> None:
+            if sig == signal.SIGTERM and not fired[0]:
+                fired[0] = True
+                scope_box[0].cancel()
+            real_killpg(pgid, sig)
+
+        monkeypatch.setattr(os, "killpg", _hook)
+        return fired
+
+    # 1a. Captured `run()` cancelled while shielded SIGTERM teardown runs.
+    cap_box: list[anyio.CancelScope] = []
+    fired_cap = _install_cancel_on_term(cap_box)
+    try:
+        with anyio.CancelScope() as scope_cap:
+            cap_box.append(scope_cap)
+            await runner.run(ProcessRequest(argv=sleep_argv, env=clean_env, timeout_seconds=0.05))
+    finally:
+        monkeypatch.setattr(os, "killpg", real_killpg)
+    assert fired_cap[0] is True
+    assert scope_cap.cancelled_caught is True
+
+    # 1b. Inherited `run()` cancelled while shielded SIGTERM teardown runs.
+    inherit_box: list[anyio.CancelScope] = []
+    fired_inherit = _install_cancel_on_term(inherit_box)
+    try:
+        with anyio.CancelScope() as scope_inherit:
+            inherit_box.append(scope_inherit)
+            await runner.run(
+                ProcessRequest(
+                    argv=sleep_argv,
+                    env=clean_env,
+                    timeout_seconds=0.05,
+                    stdio=StdioMode.INHERIT,
+                )
+            )
+    finally:
+        monkeypatch.setattr(os, "killpg", real_killpg)
+    assert fired_inherit[0] is True
+    assert scope_inherit.cancelled_caught is True
+
+    # 1c. `start()` normal context exit cancelled during shielded teardown -> raises Cancelled.
+    start_box: list[anyio.CancelScope] = []
+    fired_start = _install_cancel_on_term(start_box)
+    try:
+        with anyio.CancelScope() as scope_start:
+            start_box.append(scope_start)
+            async with runner.start(ProcessRequest(argv=sleep_argv, env=clean_env)):
+                pass
+    finally:
+        monkeypatch.setattr(os, "killpg", real_killpg)
+    assert fired_start[0] is True
+    assert scope_start.cancelled_caught is True
+
+
+@pytest.mark.anyio
+async def test_finding_01_body_exception_preserved_and_spawn_error_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Propagating body errors stay intact; failed spawn under pending cancel raises Cancelled."""
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    real_killpg = os.killpg
+    real_open = anyio.open_process
+
+    # 1d. `start()` propagating body exception is preserved even if cancel hits during __aexit__.
+    body_scope: list[anyio.CancelScope] = []
+    fired_body = False
+
+    def _cancel_on_killpg_body(pgid: int, sig: int) -> None:
+        nonlocal fired_body
+        if sig == signal.SIGTERM and not fired_body:
+            fired_body = True
+            body_scope[0].cancel()
+        real_killpg(pgid, sig)
+
+    async def _raise_in_start() -> None:
+        async with runner.start(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", "import time; time.sleep(60)"),
+                env={"PATH": "/usr/bin:/bin"},
+            )
+        ):
+            msg = "body-error-preserved"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(os, "killpg", _cancel_on_killpg_body)
+    try:
+        with anyio.CancelScope() as scope_body:
+            body_scope.append(scope_body)
+            with pytest.raises(RuntimeError, match="body-error-preserved"):
+                await _raise_in_start()
+    finally:
+        monkeypatch.setattr(os, "killpg", real_killpg)
+    assert fired_body is True
+    assert scope_body.cancelled_caught is False
+
+    # 1e. Failed spawn OSError while caller cancel is pending raises Cancelled, not ToolError.
+    spawn_scope: list[anyio.CancelScope] = []
+
+    def _cancel_spawn_scope() -> None:
+        spawn_scope[0].cancel()
+
+    monkeypatch.setattr(
+        anyio,
+        "open_process",
+        _wrap_open_on_error(real_open, _cancel_spawn_scope),
+    )
+    with anyio.CancelScope() as scope_spawn:
+        spawn_scope.append(scope_spawn)
+        await runner.run(ProcessRequest(argv=("/nonexistent/smolquint-cancel-exec",)))
+    assert scope_spawn.cancelled_caught is True
+
+
+@pytest.mark.anyio
+async def test_finding_02_captured_run_waits_for_descendant_pipe_eof() -> None:
+    """Captured `run()` waits for pipe EOF after leader exits, matching `communicate(timeout)`."""
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.2)
+    worker_code = "import sys, time; time.sleep(0.2); sys.stdout.write('from-worker\\n')"
+    leader_code = (
+        "import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-I', '-c', {worker_code!r}]); "
+        "sys.exit(0)"
+    )
+
+    result = await runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", leader_code),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=5.0,
+        )
+    )
+
+    assert result.timed_out is False
+    assert result.returncode == 0
+    assert result.stdout == "from-worker\n"
+
+
+@pytest.mark.anyio
+async def test_finding_03_captured_run_translates_universal_newlines() -> None:
+    """Captured `run()` translates CRLF and lone CR to LF like sync `text=True`."""
+    runner = AsyncProcessRunner()
+    script = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'line1\\r\\nline2\\rline3\\n'); "
+        "sys.stderr.buffer.write(b'err1\\r\\nerr2\\r'); "
+        "sys.stdout.buffer.flush(); sys.stderr.buffer.flush()"
+    )
+
+    result = await runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", script),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=5.0,
+        )
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "line1\nline2\nline3\n"
+    assert result.stderr == "err1\nerr2\n"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_start", [False, True])
+async def test_finding_04_real_cancel_during_registration_kills_leader_and_descendant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    use_start: bool,
+) -> None:
+    """Cancellation arriving during registration after OS spawn tears down leader + descendant."""
+    pids_file = tmp_path / f"reg-cancel-{use_start}.pids"
+    sigterm_marker = tmp_path / f"reg-cancel-{use_start}.sigterm"
+    grand_code = "\n".join(
+        [
+            "import os, pathlib, signal, time",
+            "def _on_term(_s, _f):",
+            f"    pathlib.Path({str(sigterm_marker)!r}).write_text('ignored', encoding='utf-8')",
+            "signal.signal(signal.SIGTERM, _on_term)",
+            f"pathlib.Path({str(pids_file)!r}).write_text(",
+            "    f'{os.getppid()}\\n{os.getpid()}\\n', encoding='utf-8'",
+            ")",
+            "while True:",
+            "    time.sleep(60)",
+        ]
+    )
+    leader_code = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-I', '-c', {grand_code!r}]); "
+        "time.sleep(60)"
+    )
+
+    real_open = anyio.open_process
+    active_scope: list[anyio.CancelScope] = []
+
+    async def _cancel_mid_registration(_proc: anyio.abc.Process) -> None:
+        # Wait until BOTH real leader and SIGTERM-trapping descendant are running in the OS,
+        # then cancel caller scope BEFORE `open_process` finishes registration!
+        await _wait_for_file(pids_file)
+        active_scope[0].cancel()
+        await anyio.sleep(0.01)
+
+    monkeypatch.setattr(anyio, "open_process", _wrap_open(real_open, _cancel_mid_registration))
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    req = ProcessRequest(
+        argv=(sys.executable, "-I", "-c", leader_code),
+        env={"PATH": "/usr/bin:/bin"},
+    )
+
+    with anyio.CancelScope() as scope:
+        active_scope.append(scope)
+        if use_start:
+            async with runner.start(req):
+                pass  # pragma: no cover
+        else:
+            await runner.run(req)
+
+    assert scope.cancelled_caught is True
+    assert _read_nonempty(sigterm_marker) == "ignored"
+    raw_pids = _read_nonempty(pids_file)
+    assert raw_pids is not None
+    leader_pid, grand_pid = (int(line) for line in raw_pids.splitlines())
+    await _assert_process_gone(leader_pid)
+    await _assert_process_gone(grand_pid)
+
+
+@pytest.mark.anyio
+async def test_finding_05_single_teardown_pass_when_killpg_returns_eperm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When killpg(0) succeeds and TERM/KILL raise EPERM, captured `run()` escalates only once."""
+    ready_file = tmp_path / "eperm.ready"
+    code = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(ready_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    real_killpg = os.killpg
+    sent_signals: list[int] = []
+    captured_procs: list[anyio.abc.Process] = []
+
+    def _eperm_killpg(pgid: int, sig: int) -> None:
+        if captured_procs and pgid == captured_procs[0].pid:
+            if sig == 0:
+                return
+            sent_signals.append(sig)
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        real_killpg(pgid, sig)
+
+    real_open = anyio.open_process
+
+    async def _record_proc(proc: anyio.abc.Process) -> None:
+        captured_procs.append(proc)
+        await _wait_for_file(ready_file)
+
+    monkeypatch.setattr(anyio, "open_process", _wrap_open(real_open, _record_proc))
+    monkeypatch.setattr(os, "killpg", _eperm_killpg)
+    # Use small floor so test runs fast without weakening the single-pass assertion.
+    monkeypatch.setattr(async_proc_mod, "_KILL_WAIT_FLOOR_SECONDS", 0.05)
+
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.05, drain_timeout_seconds=0.05)
+    try:
+        result = await runner.run(
+            ProcessRequest(
+                argv=(sys.executable, "-I", "-c", code),
+                env={"PATH": "/usr/bin:/bin"},
+                timeout_seconds=0.05,
+            )
+        )
+    finally:
+        monkeypatch.setattr(os, "killpg", real_killpg)
+        if captured_procs:
+            proc = captured_procs[0]
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                real_killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+            await proc.aclose()
+            await _assert_process_gone(proc.pid)
+
+    assert result.timed_out is True
+    assert sent_signals == [signal.SIGTERM, signal.SIGKILL]
+
+
+@pytest.mark.anyio
+async def test_finding_06_finite_teardown_budget_and_skip_unreaped_aclose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overflowing teardown budgets are rejected; un-reaped processes never call `aclose()`."""
+    with pytest.raises(ValueError, match="terminate_grace_seconds"):
+        AsyncProcessRunner(terminate_grace_seconds=1e308)
+
+    monkeypatch.setattr(async_proc_mod, "_KILL_WAIT_FLOOR_SECONDS", 0.05)
+    monkeypatch.setattr(async_proc_mod, "_CLOSE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(async_proc_mod, "_process_group_alive", lambda _pgid: False)
+    monkeypatch.setattr(async_proc_mod, "_signal_process_group", lambda _pgid, _sig: None)
+
+    stub_proc = _UnreapedStubProcess()
+    grace = 0.05
+    start = anyio.current_time()
+    await async_proc_mod._teardown_and_close_process(  # noqa: SLF001  Direct teardown seam test.
+        stub_proc,
+        grace_seconds=grace,
+    )
+    elapsed = anyio.current_time() - start
+
+    assert stub_proc.aclose_called is False
+    assert isinstance(stub_proc.stdout, _StubReceiveStream)
+    assert isinstance(stub_proc.stderr, _StubReceiveStream)
+    assert stub_proc.stdout.closed is True
+    assert stub_proc.stderr.closed is True
+    assert elapsed < 0.5  # noqa: PLR2004  Must stay within teardown budget, not 5s aclose shield.
+
+
+@pytest.mark.anyio
+async def test_finding_07_concurrent_terminate_preserves_owner_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Waiter timing out on `terminate()` lock never closes owner files or loses stdout."""
+    real_temp = tempfile.TemporaryFile
+    first_read_started = False
+    created: list[_WrappedTempFile] = []
+
+    def _delayed_stdout_temp(*, mode: str = "w+b") -> _WrappedTempFile:
+        delay = 0.25 if not created else 0.0
+
+        def _mark() -> None:
+            nonlocal first_read_started
+            first_read_started = True
+
+        wrapper = _WrappedTempFile(
+            real_temp(mode=mode),
+            read_delay_seconds=delay,
+            on_read_start=_mark if not created else None,
+        )
+        created.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", _delayed_stdout_temp)
+    monkeypatch.setattr(async_proc_mod, "_KILL_WAIT_FLOOR_SECONDS", 0.05)
+    monkeypatch.setattr(async_proc_mod, "_CLOSE_TIMEOUT_SECONDS", 0.05)
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.05)
+
+    owner_results: list[ProcessResult] = []
+    waiter_results: list[ProcessResult] = []
+
+    async def _owner(proc: AsyncManagedProcess) -> None:
+        owner_results.append(await proc.terminate())
+
+    async def _waiter(proc: AsyncManagedProcess) -> None:
+        await anyio.sleep(0.03)
+        waiter_results.append(await proc.terminate())
+
+    async with runner.start(
+        ProcessRequest(
+            argv=(sys.executable, "-I", "-c", "print('important-server-log')"),
+            env={"PATH": "/usr/bin:/bin"},
+        )
+    ) as proc:
+        assert await proc.wait() == 0
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_owner, proc)
+            tg.start_soon(_waiter, proc)
+
+    assert first_read_started is True
+    assert waiter_results == [ProcessResult(returncode=-1, stdout="", stderr="", timed_out=True)]
+    assert owner_results == [
+        ProcessResult(returncode=0, stdout="important-server-log\n", stderr="", timed_out=False)
+    ]
+    assert proc.result == owner_results[0]
+    assert all(fh.closed for fh in created)
+
+
+@pytest.mark.anyio
+async def test_finding_08_start_context_is_single_use_for_real_and_fake(tmp_path: Path) -> None:
+    """Entering a `start()` context manager twice (nested or sequential) raises RuntimeError."""
+    pid_file = tmp_path / "single-use.pid"
+    real_runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    real_cm = real_runner.start(
+        ProcessRequest(
+            argv=(
+                sys.executable,
+                "-I",
+                "-c",
+                (
+                    "import os, pathlib, time; "
+                    f"pathlib.Path({str(pid_file)!r}).write_text("
+                    "str(os.getpid()), encoding='utf-8'); "
+                    "time.sleep(60)"
+                ),
+            ),
+            env={"PATH": "/usr/bin:/bin"},
+        )
+    )
+
+    async def _reenter_real() -> None:
+        async with real_cm:
+            pass  # pragma: no cover
+
+    async with real_cm as first_proc:
+        await _wait_for_file(pid_file)
+        with pytest.raises(RuntimeError, match="more than once"):
+            await _reenter_real()
+        first_pid = first_proc.pid
+    await _assert_process_gone(first_pid)
+
+    with pytest.raises(RuntimeError, match="more than once"):
+        await _reenter_real()
+
+    # Same single-use contract on FakeAsyncProcessRunner.
+    fake_runner = FakeAsyncProcessRunner()
+    fake_cm = fake_runner.start(ProcessRequest(argv=("apalache-mc", "server", "--port=41234")))
+
+    async def _reenter_fake() -> None:
+        async with fake_cm:
+            pass  # pragma: no cover
+
+    async with fake_cm as fake_proc:
+        with pytest.raises(RuntimeError, match="more than once"):
+            await _reenter_fake()
+    assert isinstance(fake_proc, FakeAsyncManagedProcess)
+    assert fake_proc.terminated is True
+
+    with pytest.raises(RuntimeError, match="more than once"):
+        await _reenter_fake()
+
+
+def _build_fake_proc_with_many_pids(tmp_path: Path, port: int) -> Path:
+    """Create a synthetic `/proc` tree with 30 non-matching PIDs and matching PID 230."""
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "net").mkdir(parents=True)
+    port_hex = f"{port:04X}"
+    (fake_proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr "
+        "tm->when retrnsmt uid timeout inode\n"
+        f"   0: 0100007F:{port_hex} 00000000:0000 0A 0:0 0:0 0 1000 0 77777 1\n",
+        encoding="utf-8",
+    )
+    for pid_num in range(200, 230):
+        (fake_proc / str(pid_num) / "fd").mkdir(parents=True)
+        (fake_proc / str(pid_num) / "fd" / "3").symlink_to("socket:[11111]")
+    (fake_proc / "230" / "fd").mkdir(parents=True)
+    (fake_proc / "230" / "fd" / "3").symlink_to("socket:[77777]")
+    return fake_proc
+
+
+@pytest.mark.anyio
+async def test_finding_09_proc_probe_shared_limiter_and_deadline(tmp_path: Path) -> None:
+    """`/proc` probe shares runner's lazy CapacityLimiter and enforces a monotonic deadline."""
+    port = 44_321
+    fake_proc = _build_fake_proc_with_many_pids(tmp_path, port)
+
+    # 9a. Shared runner-owned CapacityLimiter caps 6 concurrent probes to 2 workers.
+    limited_runner = AsyncProcessRunner(thread_limiter_tokens=2)
+    active: list[int] = []
+    peaks: list[int] = []
+
+    def _counting_getpgid(pid: int) -> int:
+        if pid == 230:  # noqa: PLR2004  Target matching PID.
+            active.append(1)
+            peaks.append(len(active))
+            try:
+                select.select([], [], [], 0.05)
+            finally:
+                active.pop()
+            return 42
+        return 999
+
+    results: list[bool] = []
+
+    async def _probe_once() -> None:
+        results.append(
+            await owns_tcp_port(
+                42,
+                port,
+                proc_root=fake_proc,
+                runner=limited_runner,
+                getpgid_fn=_counting_getpgid,
+            )
+        )
+
+    async with anyio.create_task_group() as tg:
+        for _ in range(6):
+            tg.start_soon(_probe_once)
+
+    expected_probe_count = 6
+    max_allowed_workers = 2
+    assert results == [True] * expected_probe_count
+    assert max(peaks) <= max_allowed_workers
+
+    # 9b. Monotonic deadline stops a slow scan promptly instead of walking all 30 PIDs.
+    def _slow_getpgid(_pid: int) -> int:
+        select.select([], [], [], 0.02)
+        return 999
+
+    start = anyio.current_time()
+    owned = await owns_tcp_port(
+        42,
+        port,
+        timeout_seconds=0.04,
+        proc_root=fake_proc,
+        runner=limited_runner,
+        getpgid_fn=_slow_getpgid,
+    )
+    elapsed = anyio.current_time() - start
+    assert owned is False
+    assert elapsed < 0.3  # noqa: PLR2004  Proves scan stopped at deadline, not after 0.6s.
+
+
+@pytest.mark.anyio
+async def test_finding_09_proc_probe_cancel_during_scan(tmp_path: Path) -> None:
+    """Cancellation arriving during a `/proc` worker scan raises Cancelled, not True."""
+    port = 44_321
+    fake_proc = _build_fake_proc_with_many_pids(tmp_path, port)
+    limited_runner = AsyncProcessRunner(thread_limiter_tokens=2)
+    scan_started = anyio.Event()
+
+    def _blocking_match_getpgid(pid: int) -> int:
+        if pid == 230:  # noqa: PLR2004  Matching PID after delay.
+            select.select([], [], [], 0.08)
+            return 42
+        return 999
+
+    async def _run_probe() -> None:
+        scan_started.set()
+        await owns_tcp_port(
+            42,
+            port,
+            proc_root=fake_proc,
+            runner=limited_runner,
+            getpgid_fn=_blocking_match_getpgid,
+        )
+
+    with anyio.CancelScope() as cancel_scope:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_probe)
+            await scan_started.wait()
+            await anyio.sleep(0.02)
+            cancel_scope.cancel()
+    assert cancel_scope.cancelled_caught is True
+
+
+@pytest.mark.anyio
+async def test_finding_10_term_ignoring_lsof_fits_within_caller_cap(tmp_path: Path) -> None:
+    """A SIGTERM-ignoring `lsof` fits spawn + wait + teardown inside the caller's budget."""
+    missing_proc = tmp_path / "no-proc"
+    pid_file = tmp_path / "stubborn-lsof.pid"
+    stubborn_lsof = tmp_path / "fake-lsof-term-ign"
+    stubborn_lsof.write_text(
+        f"#!/bin/sh\ntrap '' TERM\necho $$ > {str(pid_file)!r}\nwhile true; do sleep 60; done\n",
+        encoding="utf-8",
+    )
+    stubborn_lsof.chmod(stat.S_IRWXU)
+
+    # Under a 0.6s budget, total time (spawn + wait + SIGTERM grace + SIGKILL) fits under 0.6s.
+    start = anyio.current_time()
+    owned = await owns_tcp_port(
+        42,
+        8822,
+        timeout_seconds=0.6,
+        proc_root=missing_proc,
+        lsof_bin=str(stubborn_lsof),
+    )
+    elapsed = anyio.current_time() - start
+    assert owned is False
+    assert elapsed < 0.75  # noqa: PLR2004  Must stay within budget, not ~2.6s with default grace.
+    pid_text = _read_nonempty(pid_file)
+    assert pid_text is not None
+    await _assert_process_gone(int(pid_text))
+
+    # Under the 2.0s cap (timeout_seconds=50.0), total time stays under 2.0s (not 4.0s).
+    pid_file.unlink()
+    start_cap = anyio.current_time()
+    owned_cap = await owns_tcp_port(
+        42,
+        8822,
+        timeout_seconds=50.0,
+        proc_root=missing_proc,
+        lsof_bin=str(stubborn_lsof),
+    )
+    elapsed_cap = anyio.current_time() - start_cap
+    assert owned_cap is False
+    assert elapsed_cap < 2.2  # noqa: PLR2004  Whole probe fits ~2.0s cap, not 4.0s.
+    pid_text_cap = _read_nonempty(pid_file)
+    assert pid_text_cap is not None
+    await _assert_process_gone(int(pid_text_cap))
+
+
+@pytest.mark.anyio
+async def test_finding_11_capture_read_eio_and_nonblocking_worker_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capture-read EIO closes both fds & retries consistently; large reads do not block loop."""
+    real_temp = tempfile.TemporaryFile
+
+    # 11a. EIO on first capture file closes BOTH stdout and stderr, and retry raises same OSError.
+    eio_handles: list[_WrappedTempFile] = []
+
+    def _eio_first_temp(*, mode: str = "w+b") -> _WrappedTempFile:
+        err = OSError(errno.EIO, "Input/output error") if not eio_handles else None
+        wrapped = _WrappedTempFile(real_temp(mode=mode), read_error=err)
+        eio_handles.append(wrapped)
+        return wrapped
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", _eio_first_temp)
+    runner = AsyncProcessRunner(terminate_grace_seconds=0.15)
+    req = ProcessRequest(
+        argv=(sys.executable, "-I", "-c", "print('hi')"),
+        env={"PATH": "/usr/bin:/bin"},
+    )
+
+    eio_proc_holder: list[AsyncManagedProcess] = []
+
+    async def _run_eio_scope() -> None:
+        async with runner.start(req) as proc:
+            eio_proc_holder.append(proc)
+            assert await proc.wait() == 0
+
+    with pytest.raises(OSError, match="Input/output error"):
+        await _run_eio_scope()
+
+    expected_two = 2
+    assert len(eio_handles) == expected_two
+    assert all(fh.closed for fh in eio_handles)
+
+    # Retried terminate() re-raises the recorded OSError (not ValueError on closed file).
+    with pytest.raises(OSError, match="Input/output error"):
+        await eio_proc_holder[0].terminate()
+
+    # 11b. Slow capture read offloaded via to_thread does not stall a 10ms heartbeat task.
+    slow_handles: list[_WrappedTempFile] = []
+
+    def _slow_read_temp(*, mode: str = "w+b") -> _WrappedTempFile:
+        delay = 0.12 if not slow_handles else 0.0
+        wrapped = _WrappedTempFile(real_temp(mode=mode), read_delay_seconds=delay)
+        slow_handles.append(wrapped)
+        return wrapped
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", _slow_read_temp)
+    ticks = 0
+    done = anyio.Event()
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            await anyio.sleep(0.01)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_heartbeat)
+        try:
+            async with runner.start(req) as proc:
+                assert await proc.wait() == 0
+                result = await proc.terminate()
+                assert result == ProcessResult(returncode=0, stdout="hi\n", stderr="")
+        finally:
+            done.set()
+
+    min_expected_ticks = 3
+    assert ticks >= min_expected_ticks
+
+
+@pytest.mark.anyio
+async def test_finding_12_fake_fidelity_concurrent_wait_empty_argv_inherit_zero_probe() -> None:
+    """FakeAsyncProcessRunner/ManagedProcess match real runner contracts on edge cases."""
+    runner = FakeAsyncProcessRunner(
+        lambda _req: ProcessResult(returncode=0, stdout="noisy-out", stderr="noisy-err")
+    )
+
+    # 12a. Reject empty argv on both `run()` and `start()`.
+    with pytest.raises(ToolExecutionError, match="empty"):
+        await runner.run(ProcessRequest(argv=()))
+
+    async def _start_empty() -> None:
+        async with runner.start(ProcessRequest(argv=())):
+            pass  # pragma: no cover
+
+    with pytest.raises(ToolExecutionError, match="empty"):
+        await _start_empty()
+
+    # 12b. `StdioMode.INHERIT` produces empty stdout/stderr on both `run()` and `start()`.
+    inherit_res = await runner.run(
+        ProcessRequest(argv=("quint", "--help"), stdio=StdioMode.INHERIT)
+    )
+    assert inherit_res == ProcessResult(returncode=0, stdout="", stderr="")
+
+    noisy_fake = FakeAsyncManagedProcess(
+        exit_result=ProcessResult(returncode=0, stdout="noisy", stderr="err")
+    )
+    inherit_start_runner = FakeAsyncProcessRunner(start_handler=lambda _req: noisy_fake)
+    async with inherit_start_runner.start(
+        ProcessRequest(argv=("quint", "--help"), stdio=StdioMode.INHERIT)
+    ) as inherit_proc:
+        assert await inherit_proc.wait() == 0
+    assert inherit_proc.result == ProcessResult(returncode=0, stdout="", stderr="")
+
+    # 12c. Exhausted `timeout_seconds <= 0` port probe returns False even when port is owned.
+    port_proc = FakeAsyncManagedProcess(owned_ports={41_234})
+    assert await port_proc.owns_tcp_port(41_234, timeout_seconds=0.0) is False
+    assert await port_proc.owns_tcp_port(41_234, timeout_seconds=-1.0) is False
+    assert await port_proc.owns_tcp_port(41_234, timeout_seconds=1.0) is True
+
+    # 12d. Two concurrent `wait()` calls run `wait_handler` exactly once and agree on exit code.
+    handler_calls = 0
+
+    async def _single_transition(_proc: FakeAsyncManagedProcess) -> ProcessResult:
+        nonlocal handler_calls
+        handler_calls += 1
+        await anyio.sleep(0.03)
+        return ProcessResult(returncode=handler_calls, stdout="once", stderr="")
+
+    shared_proc = FakeAsyncManagedProcess(wait_handler=_single_transition)
+    wait_runner = FakeAsyncProcessRunner(start_handler=lambda _req: shared_proc)
+    observed: list[int] = []
+
+    async def _do_wait(handle: AsyncManagedProcess) -> None:
+        observed.append(await handle.wait())
+
+    async with wait_runner.start(ProcessRequest(argv=("worker",))) as managed:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_do_wait, managed)
+            tg.start_soon(_do_wait, managed)
+        assert managed.returncode == 1
+
+    assert handler_calls == 1
+    assert observed == [1, 1]
+    assert managed.result == ProcessResult(returncode=1, stdout="once", stderr="")
