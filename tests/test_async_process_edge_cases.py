@@ -1129,24 +1129,63 @@ async def test_round3_b_managed_capture_cancel_publishes_nothing_and_closes_fds(
 
 
 @pytest.mark.anyio
-async def test_round3_c_lsof_probe_gives_full_capped_timeout_like_sync(tmp_path: Path) -> None:
-    """`lsof` gets the full capped caller timeout (e.g. 1.2s wait passes a 0.95s answer)."""
+async def test_round3_c_lsof_probe_gives_full_capped_timeout_like_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`lsof` gets the full capped caller timeout without subtracting teardown reserves."""
     missing_proc = tmp_path / "no-proc"
-    slow_answer_lsof = tmp_path / "fake-lsof-095s"
-    slow_answer_lsof.write_text(
-        f"#!{sys.executable}\nimport os, time\ntime.sleep(0.95)\nprint(f'p{{os.getpid()}}')\n",
-        encoding="utf-8",
-    )
-    slow_answer_lsof.chmod(stat.S_IRWXU)
 
+    # 1. Seam assertion: runner receives the exact capped caller timeout (not reduced by reserves).
+    fake_runner = FakeAsyncProcessRunner(
+        lambda _req: ProcessResult(returncode=0, stdout="p600\n", stderr="")
+    )
     assert (
         await owns_tcp_port(
             42,
             8822,
-            timeout_seconds=1.2,
+            timeout_seconds=1.3,
             proc_root=missing_proc,
-            lsof_bin=str(slow_answer_lsof),
+            runner=fake_runner,
             getpgid_fn=lambda _pid: 42,
         )
         is True
     )
+    assert fake_runner.calls[0].timeout_seconds == pytest.approx(1.3)
+
+    # 2. Real-process assertion: `/bin/sh` signals ready before `sleep 1` so macOS startup overhead
+    # is outside the 1.3s wait window (old reserve-subtracting code gave 0.95s < 1.0s and failed).
+    ready_file = tmp_path / "lsof-1s.ready"
+    ready_tmp = tmp_path / "lsof-1s.ready.tmp"
+    slow_answer_lsof = tmp_path / "fake-lsof-1s"
+    slow_answer_lsof.write_text(
+        "#!/bin/sh\n"
+        "PATH=/usr/bin:/bin:$PATH; export PATH\n"
+        f"printf 'ready\\n' > {shlex.quote(str(ready_tmp.resolve()))} && "
+        f"mv {shlex.quote(str(ready_tmp.resolve()))} {shlex.quote(str(ready_file.resolve()))}\n"
+        "sleep 1\n"
+        "printf 'p%s\\n' \"$$\"\n",
+        encoding="utf-8",
+    )
+    slow_answer_lsof.chmod(stat.S_IRWXU)
+
+    real_open = anyio.open_process
+
+    async def _wait_ready(_proc: anyio.abc.Process) -> None:
+        await _wait_for_file(ready_file)
+
+    monkeypatch.setattr(anyio, "open_process", _wrap_open(real_open, _wait_ready))
+    try:
+        assert (
+            await owns_tcp_port(
+                42,
+                8822,
+                timeout_seconds=1.3,
+                proc_root=missing_proc,
+                lsof_bin=str(slow_answer_lsof),
+                getpgid_fn=lambda _pid: 42,
+            )
+            is True
+        )
+    finally:
+        monkeypatch.setattr(anyio, "open_process", real_open)
