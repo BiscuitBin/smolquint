@@ -123,15 +123,16 @@
 --     in a scope with shielded time-bounded process-group teardown, keeps one
 --     `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` active across execution
 --     and teardown, uses task groups under deadline scopes for waiting, runs
---     blocking disk work (and transitional synchronous cache calls in `check`)
---     in limited `anyio.to_thread.run_sync` workers never abandoned on cancel
---     (with non-blocking cancellable `flock` back-off once the cache migrates),
---     keeps pure logic synchronous, provides an async process core
---     (`AsyncProcessRunner`, `AsyncManagedProcess`, async `owns_tcp_port` via
---     `/proc` or time-bounded AnyIO `lsof`, and `FakeAsyncProcessRunner`)
---     beside the unchanged sync runner during migration, runs `smolquint check`
---     async end to end through `run_command` on the async runner, and preserves
---     sequential checks, exit codes, messages, and receipts.
+--     blocking disk work (and transitional synchronous cache calls in `check`
+--     and `quint`) in limited `anyio.to_thread.run_sync` workers never
+--     abandoned on cancel (with non-blocking cancellable `flock` back-off once
+--     the cache migrates), keeps pure logic synchronous, provides an async
+--     process core (`AsyncProcessRunner`, `AsyncManagedProcess`, async
+--     `owns_tcp_port` via `/proc` or time-bounded AnyIO `lsof`, and
+--     `FakeAsyncProcessRunner`) beside the unchanged sync runner during
+--     migration, runs `smolquint check` and `smolquint quint` async end to end
+--     through `run_command` on the async runner, and preserves sequential
+--     checks, exit codes, messages, and receipts.
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
@@ -287,6 +288,7 @@ enum QuintOutcome {
     | checksum_mismatch
     | archive_error
     | tool_error
+    | interrupted
 }
 
 enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
@@ -1340,13 +1342,28 @@ rule RunQuintPassthroughSucceeds {
     )
 
     @guidance
-        -- Executes the pinned Quint binary through the process seam in
-        -- inherited-stdio mode (passing stdin, stdout, stderr byte for byte
-        -- with no decoding and no wrapper banners), forwarding all arguments
-        -- verbatim (including `--help`, `--version`, and `--`) and forwarding
-        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group inside a
-        -- controlled environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`, plus
-        -- allow-listed terminal/locale variables), and returning exit code 0.
+        -- Runs through the `cli.py` `run_command` AnyIO boundary (preparing the
+        -- pinned Quint binary and managed `QUINT_HOME` via limited
+        -- `anyio.to_thread.run_sync` until cache migration). Enforces one
+        -- atomic spawn decision point: settles pending signals before commit
+        -- (cancelling without spawning Quint if a signal arrived before the
+        -- decision point), then synchronously installs a buffering signal
+        -- forwarder before `AsyncProcessRunner.start` in inherited-stdio mode
+        -- (passing stdin, stdout, stderr byte for byte with no decoding and no
+        -- wrapper banners), forwarding all arguments verbatim (including
+        -- `--help`, `--version`, and `--`) and replaying any post-decision
+        -- signals (including those arriving between spawn and `start()`
+        -- yielding the handle) to `proc.send_signal` rather than turning them
+        -- into a teardown. Once the child group is gone, keeps a post-exit
+        -- forwarder installed until `run_command_async` closes the signal
+        -- receiver, recording the first absorbed post-exit signal (exiting
+        -- `128 + signal` with empty stderr if one arrives after Quint exits,
+        -- while signals forwarded while the child was alive still yield the
+        -- child's own outcome). Runs inside a controlled environment (`PATH`,
+        -- `HOME`, `TMPDIR`, `QUINT_HOME`, plus allow-listed terminal/locale
+        -- variables), spending the shielded teardown budget at most once, and
+        -- returns exit code 0 (even if a lingering descendant outlives the
+        -- teardown budget).
 }
 
 rule RunQuintPassthroughNonZero {
@@ -1366,8 +1383,16 @@ rule RunQuintPassthroughNonZero {
     )
 
     @guidance
-        -- Returns Quint's exact non-zero exit code (or `128 + signal` when
-        -- terminated by a POSIX signal) without modifying stdout or stderr.
+        -- Returns Quint's exact non-zero exit code, or `128 + signal` when
+        -- terminated by a POSIX signal (including after forwarding
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group), when
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` arrives during active descendant
+        -- teardown after the leader exits (matching base `process.py` exit
+        -- status parity while still completing shielded teardown), or when the
+        -- post-exit forwarder absorbs a signal arriving after Quint exits
+        -- before the command boundary closes (with empty stderr; signals
+        -- forwarded while the child was alive still yield the child's own
+        -- outcome).
 }
 
 rule QuintFailsOnCacheInsideProject {
@@ -1438,8 +1463,31 @@ rule QuintFailsOnToolError {
     )
 
     @guidance
-        -- When Quint cannot be launched or times out, writes a clear error to
-        -- stderr and exits 1.
+        -- When Quint cannot be launched or the wait timeout scope itself
+        -- expires (`wait_scope.cancelled_caught`), tears down any started child
+        -- process group at most once, writes a clear error to stderr, and exits
+        -- 1. Teardown-budget expiry on a lingering descendant after the leader
+        -- already exited does not raise a child-timeout error.
+}
+
+rule QuintInterruptedBeforeChildSpawns {
+    when: OperatorInterruptsQuintBeforeChild(operator, project)
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: interrupted,
+        exit_code: failed
+    )
+
+    @guidance
+        -- When `SIGINT`, `SIGTERM`, or `SIGHUP` (not inherited as `SIG_IGN`)
+        -- arrives before the single spawn decision point (during setup,
+        -- toolchain preparation, or pre-spawn signal settlement), the command
+        -- boundary cancels the command scope synchronously, awaits any
+        -- in-flight limited `to_thread` cache worker without abandoning it,
+        -- skips spawning Quint completely, writes
+        -- `Error: Quint interrupted by <SIG>.` to stderr, restores prior host
+        -- signal dispositions, and exits with `128 + signal`.
 }
 
 rule DoctorReportsSupportedHost {
@@ -2620,9 +2668,20 @@ rule StartPassthroughAsyncCommand {
     )
 
     @guidance
-        -- `smolquint quint` enters one `anyio.run(..., backend="asyncio")`
-        -- boundary in `cli.py` with one `open_signal_receiver` task that
-        -- forwards `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group.
+        -- `smolquint quint` enters the single `run_command` boundary
+        -- (`anyio.run(..., backend="asyncio")`) in `cli.py` (tested via
+        -- `run_command_async` on both `asyncio` and `trio`), skipping inherited
+        -- `SIG_IGN` signals, keeping one `open_signal_receiver` active across
+        -- toolchain setup, child execution, shielded process-group teardown,
+        -- and post-body signal draining. Uses one spawn decision point:
+        -- signals before commit cancel without spawning; signals from commit
+        -- onward are buffered until the handle exists and replayed to
+        -- `proc.send_signal` (recording `128 + signal` if a signal arrives
+        -- during active descendant teardown), and keeping a post-exit
+        -- forwarder installed once the group is gone until `run_command_async`
+        -- closes the signal receiver (recording the first absorbed post-exit
+        -- signal so the command exits `128 + signal` with empty stderr) before
+        -- restoring prior host dispositions.
 }
 
 rule SpawnCapturedScopedChildProcess {
@@ -3008,6 +3067,7 @@ surface CliCommands {
         OperatorQuintChecksumFails(operator, project, cache)
         OperatorQuintArchiveFails(operator, project, eval_cache)
         OperatorQuintLaunchFails(operator, project, cache, eval_cache, quint_home)
+        OperatorInterruptsQuintBeforeChild(operator, project)
         OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
         OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
         OperatorRunsVerifyUnsupportedPlatform(operator, project)
@@ -3084,10 +3144,19 @@ surface CliCommands {
         -- evaluator or Apalache at run time.
 
     @guarantee QuintPassthroughUnchanged
-        -- `smolquint quint ...` passes its arguments, stdin/stdout/stderr
-        -- (byte for byte via inherited stdio in the process seam), and exit
-        -- code through unchanged while keeping session and process-group
-        -- lifecycle cleanup.
+        -- `smolquint quint ...` runs through the `cli.py` `run_command` AnyIO
+        -- boundary on `AsyncProcessRunner.start` in inherited-stdio mode,
+        -- passing its arguments, stdin/stdout/stderr (byte for byte), and exit
+        -- code (`0`, non-zero, or `128 + signal`, including signals received
+        -- during active descendant teardown or absorbed post-exit before the
+        -- command boundary closes) through unchanged, using one
+        -- spawn decision point (cancelling without spawning before commit;
+        -- buffering and forwarding `SIGINT`/`SIGTERM`/`SIGHUP` after commit and
+        -- keeping a post-exit forwarder that records the first absorbed signal
+        -- until the receiver closes), spending the
+        -- shielded teardown budget at most once, raising timeout errors only
+        -- when the wait scope itself expires, and restoring prior host signal
+        -- dispositions.
 
     @guarantee CheckReportsEverySpecAndTest
         -- `smolquint check` fails when no specs are configured or any
@@ -3256,8 +3325,8 @@ surface CliCommands {
         -- interrupt primary even if `on_cancel` fails, and forwarding to the
         -- child process group for `quint` passthrough with exit 128+signal),
         -- uses task groups under deadline scopes for waiting and supervision,
-        -- runs blocking disk work (and `check`'s transitional synchronous
-        -- cache access until cache migration) in limited
+        -- runs blocking disk work (and `check`/`quint` transitional
+        -- synchronous cache access until cache migration) in limited
         -- `anyio.to_thread.run_sync` workers taking the `CapacityLimiter` from
         -- the async runner and never abandoned on cancel (with cancellable
         -- non-blocking `flock` back-off for artifact locks once migrated),
