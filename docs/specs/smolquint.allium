@@ -125,8 +125,11 @@
 --     uses task groups under deadline scopes for waiting, runs blocking disk
 --     work in limited `anyio.to_thread.run_sync` workers never abandoned on
 --     cancel (with non-blocking cancellable `flock` back-off for artifact
---     locks), keeps pure logic synchronous, and preserves sequential checks,
---     exit codes, messages, and receipts.
+--     locks), keeps pure logic synchronous, provides an async process core
+--     (`AsyncProcessRunner`, `AsyncManagedProcess`, async `owns_tcp_port` via
+--     `/proc` or time-bounded AnyIO `lsof`, and `FakeAsyncProcessRunner`)
+--     beside the unchanged sync runner during migration, and preserves
+--     sequential checks, exit codes, messages, and receipts.
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
@@ -301,6 +304,10 @@ enum AsyncCommandKind {
     | cmd_verify_part
     | cmd_verify_join
 }
+
+enum ProcessStdioMode { capture | inherit }
+
+enum PortOwnershipStrategy { linux_procfs | lsof_anyio }
 
 ------------------------------------------------------------
 -- Value types
@@ -619,11 +626,24 @@ entity AsyncCommandRun {
 -- A child process group owned by a structured concurrency scope.
 entity ScopedChildProcess {
     command_run: AsyncCommandRun
+    stdio_mode: ProcessStdioMode
     owned_by_scope: Boolean
     own_process_group: Boolean
+    concurrent_stream_drain: Boolean
+    drain_time_bounded: Boolean
     teardown_shielded: Boolean
     teardown_time_bounded: Boolean
+    sigterm_then_sigkill: Boolean
     group_torn_down_on_exit: Boolean
+    fds_closed_on_exit: Boolean
+}
+
+-- An async TCP listener ownership check for a scoped child process group.
+entity AsyncPortOwnershipProbe {
+    process: ScopedChildProcess
+    strategy: PortOwnershipStrategy
+    time_bounded: Boolean
+    matches_process_group: Boolean
 }
 
 -- A structured waiting or supervision block backed by a task group under a
@@ -2516,23 +2536,87 @@ rule StartPassthroughAsyncCommand {
         -- forwards `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group.
 }
 
-rule SpawnScopedChildProcess {
-    when: CommandSpawnsChildProcess(command_run)
+rule SpawnCapturedScopedChildProcess {
+    when: CommandSpawnsChildProcess(command_run, stdio_mode)
     requires: command_run.command_kind != cmd_verify_join
+    requires: stdio_mode = capture
     ensures: ScopedChildProcess.created(
         command_run: command_run,
+        stdio_mode: capture,
         owned_by_scope: true,
         own_process_group: true,
+        concurrent_stream_drain: true,
+        drain_time_bounded: true,
         teardown_shielded: true,
         teardown_time_bounded: true,
-        group_torn_down_on_exit: true
+        sigterm_then_sigkill: true,
+        group_torn_down_on_exit: true,
+        fds_closed_on_exit: true
     )
 
     @guidance
-        -- Only operations that launch external processes (`check`, `quint`,
-        -- `doctor` probes, `verify`, `verify --part`) create a
-        -- `ScopedChildProcess`; every spawned child runs in its own session
-        -- and tears its process group down under a shielded, time-bounded scope.
+        -- Captured child processes run in their own session (`start_new_session`),
+        -- drain stdout and stderr concurrently with a bounded post-exit drain,
+        -- tear down the entire process group via `os.killpg` SIGTERM -> bounded
+        -- grace -> SIGKILL inside a shielded time-bounded scope on exit, error,
+        -- or cancellation (including mid-spawn), and close all file descriptors.
+}
+
+rule SpawnInheritedScopedChildProcess {
+    when: CommandSpawnsChildProcess(command_run, stdio_mode)
+    requires: command_run.command_kind != cmd_verify_join
+    requires: stdio_mode = inherit
+    ensures: ScopedChildProcess.created(
+        command_run: command_run,
+        stdio_mode: inherit,
+        owned_by_scope: true,
+        own_process_group: true,
+        concurrent_stream_drain: false,
+        drain_time_bounded: false,
+        teardown_shielded: true,
+        teardown_time_bounded: true,
+        sigterm_then_sigkill: true,
+        group_torn_down_on_exit: true,
+        fds_closed_on_exit: true
+    )
+
+    @guidance
+        -- Inherited-stdio child processes pass stdin, stdout, and stderr through
+        -- byte for byte while keeping session isolation, shielded time-bounded
+        -- `os.killpg` SIGTERM -> SIGKILL teardown, and clean descriptor closure.
+}
+
+rule ProbePortOwnershipLinuxProcfs {
+    when: CommandProbesChildPortOwnership(child, strategy)
+    requires: strategy = linux_procfs
+    ensures: AsyncPortOwnershipProbe.created(
+        process: child,
+        strategy: linux_procfs,
+        time_bounded: true,
+        matches_process_group: true
+    )
+
+    @guidance
+        -- On Linux, async `owns_tcp_port` inspects `/proc/net/tcp{,6}` and
+        -- `/proc/<pid>/fd` in a limited worker thread to confirm a process in
+        -- the child's process group owns the TCP LISTEN socket.
+}
+
+rule ProbePortOwnershipLsofAnyio {
+    when: CommandProbesChildPortOwnership(child, strategy)
+    requires: strategy = lsof_anyio
+    ensures: AsyncPortOwnershipProbe.created(
+        process: child,
+        strategy: lsof_anyio,
+        time_bounded: true,
+        matches_process_group: true
+    )
+
+    @guidance
+        -- Outside Linux (macOS), async `owns_tcp_port` invokes `/usr/sbin/lsof`
+        -- through the async AnyIO process runner with a bounded cancel-scope
+        -- timeout and matches reported listener PIDs against the child's
+        -- process group.
 }
 
 rule RunStructuredWait {
@@ -2743,6 +2827,23 @@ invariant ChildTeardownShieldedAndTimeBounded {
         p.teardown_shielded and p.teardown_time_bounded
 }
 
+invariant CapturedChildDrainsConcurrentlyAndBounded {
+    for p in ScopedChildProcesses:
+        p.stdio_mode = capture implies (p.concurrent_stream_drain and p.drain_time_bounded)
+}
+
+invariant ChildTeardownEscalatesAndClosesFds {
+    for p in ScopedChildProcesses:
+        p.sigterm_then_sigkill and p.fds_closed_on_exit
+}
+
+invariant AsyncPortProbeTimeBoundedAndGroupScoped {
+    for probe in AsyncPortOwnershipProbes:
+        probe.time_bounded
+        and probe.matches_process_group
+        and (probe.strategy = linux_procfs or probe.strategy = lsof_anyio)
+}
+
 invariant OneSignalReceiverPerCommand {
     for r in AsyncCommandRuns:
         r.signal_receiver_count = 1
@@ -2829,7 +2930,8 @@ surface CliCommands {
         OperatorRunsDoctorUnsupported(operator, host, output_format)
         CheckStudioCapability(host)
         OperatorStartsAsyncCommand(operator, command_kind)
-        CommandSpawnsChildProcess(command_run)
+        CommandSpawnsChildProcess(command_run, stdio_mode)
+        CommandProbesChildPortOwnership(child, strategy)
         CommandRunsStructuredWait(command_run)
         CommandOffloadsDiskWork(command_run)
         CommandAcquiresArtifactLock(command_run)
@@ -3049,6 +3151,20 @@ surface CliCommands {
         -- back-off for artifact locks), keeps pure logic synchronous, and
         -- preserves sequential checks, exit codes, messages, and receipts
         -- (decision 0024).
+
+    @guarantee AsyncProcessCoreContract
+        -- The async process seam (`AsyncProcessRunner` and `AsyncManagedProcess`)
+        -- sits beside the unchanged synchronous `SubprocessRunner` during
+        -- migration: `run` drains captured stdout and stderr concurrently in a
+        -- task group with a bounded post-exit drain and supports inherited stdio,
+        -- `start` enters a scope-owned process group (`start_new_session`) that
+        -- always tears down its entire group (`os.killpg` SIGTERM, bounded grace
+        -- wait, then SIGKILL) inside a shielded time-bounded cancel scope on
+        -- normal exit, error, or cancellation (including mid-spawn) while
+        -- closing all file descriptors, async `owns_tcp_port` inspects `/proc`
+        -- on Linux and runs `/usr/sbin/lsof` through AnyIO with a time limit
+        -- elsewhere, and `FakeAsyncProcessRunner` mirrors the same contract
+        -- offline (decisions 0024, 0026).
 }
 
 surface VersionOutput {
@@ -3345,11 +3461,27 @@ surface ScopedChildProcessView {
 
     exposes:
         child.command_run
+        child.stdio_mode
         child.owned_by_scope
         child.own_process_group
+        child.concurrent_stream_drain
+        child.drain_time_bounded
         child.teardown_shielded
         child.teardown_time_bounded
+        child.sigterm_then_sigkill
         child.group_torn_down_on_exit
+        child.fds_closed_on_exit
+}
+
+surface AsyncPortOwnershipProbeView {
+    facing operator: Operator
+    context probe: AsyncPortOwnershipProbe where process.command_run.operator = operator
+
+    exposes:
+        probe.process
+        probe.strategy
+        probe.time_bounded
+        probe.matches_process_group
 }
 
 surface StructuredWaitScopeView {

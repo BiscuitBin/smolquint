@@ -1,14 +1,22 @@
 # Copyright 2026 Steven Cutting
 """In-memory fakes for Downloader, ProcessRunner, and PortAllocator seams (decision 0015)."""
 
+import inspect
 import signal
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
 
+import anyio
+
+from smolquint.async_process import AsyncManagedProcess
 from smolquint.capabilities import VirtualizationStatus
 from smolquint.errors import DownloadError
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
+
+_FAKE_SCOPE_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -126,6 +134,212 @@ class FakeProcessRunner:
         if self._start_handler is not None:
             return self._start_handler(request)
         return FakeManagedProcess(owned_ports=_extract_port_flag(request.argv))
+
+
+async def _fake_checkpoint() -> None:
+    """Yield a cancellation checkpoint without using forbidden `anyio.lowlevel`."""
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+
+
+class FakeAsyncManagedProcess:
+    """In-memory AsyncManagedProcess fake simulating owned ports, signals, wait, and teardown."""
+
+    def __init__(
+        self,
+        *,
+        owned_ports: set[int] | None = None,
+        exit_result: ProcessResult | None = None,
+        pid: int = 10_000,
+        wait_handler: (
+            Callable[["FakeAsyncManagedProcess"], Awaitable[ProcessResult]] | None
+        ) = None,
+    ) -> None:
+        """Configure owned listener ports, optional exit result/wait hook, and synthetic PID."""
+        self._owned_ports: set[int] = set() if owned_ports is None else set(owned_ports)
+        self._exit_result = exit_result
+        self._pid = pid
+        self._wait_handler = wait_handler
+        self.terminated = False
+        self.signals: list[int] = []
+        self._result: ProcessResult | None = None
+        self._exit_event: anyio.Event | None = None
+
+    @property
+    def pid(self) -> int:
+        """Return the synthetic PID for this fake managed process."""
+        return self._pid
+
+    @property
+    def returncode(self) -> int | None:
+        """Return the exit code once exited or terminated, otherwise None."""
+        if self._result is not None:
+            return self._result.returncode
+        if self._exit_result is not None:
+            return self._exit_result.returncode
+        if self.terminated:  # pragma: no cover  terminate() always sets _result.
+            return -signal.SIGTERM
+        return None
+
+    @property
+    def result(self) -> ProcessResult | None:
+        """Return the cached ProcessResult once terminated, else None."""
+        return self._result
+
+    def finish(self, result: ProcessResult) -> None:
+        """Transition this live fake process to exited with `result` and wake any waiter."""
+        self._exit_result = result
+        if self._exit_event is not None:
+            self._exit_event.set()
+
+    async def wait(self) -> int:
+        """Wait until this fake process finishes or is terminated and return its exit code."""
+        await _fake_checkpoint()
+        existing = self.returncode
+        if existing is not None:
+            return existing
+        if self._wait_handler is not None:
+            res = await self._wait_handler(self)
+            self._exit_result = res
+            return res.returncode
+        if self._exit_event is None:
+            self._exit_event = anyio.Event()
+        await self._exit_event.wait()
+        final_code = self.returncode
+        return final_code if final_code is not None else -signal.SIGTERM
+
+    def send_signal(self, sig: signal.Signals | int) -> None:
+        """Record `sig` if this fake process is still active."""
+        if self.terminated or self._exit_result is not None:
+            return
+        self.signals.append(int(sig))
+
+    async def owns_tcp_port(
+        self,
+        port: int,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> bool:
+        """Return True iff this live fake process owns `port`."""
+        del timeout_seconds
+        await _fake_checkpoint()
+        if self.terminated or self._exit_result is not None:
+            return False
+        return port in self._owned_ports
+
+    async def terminate(self) -> ProcessResult:
+        """Mark the fake process terminated and return its exit result."""
+        await _fake_checkpoint()
+        self.terminated = True
+        if self._result is None:
+            self._result = (
+                self._exit_result
+                if self._exit_result is not None
+                else ProcessResult(returncode=-signal.SIGTERM, stdout="", stderr="")
+            )
+        if self._exit_event is not None:
+            self._exit_event.set()
+        return self._result
+
+
+class _FakeManagedProcessContext(AbstractAsyncContextManager[AsyncManagedProcess]):
+    """Async context manager enforcing scope teardown for `FakeAsyncProcessRunner.start`."""
+
+    def __init__(
+        self,
+        runner: "FakeAsyncProcessRunner",
+        request: ProcessRequest,
+    ) -> None:
+        self._runner = runner
+        self._request = request
+        self._proc: AsyncManagedProcess | None = None
+
+    async def __aenter__(self) -> AsyncManagedProcess:
+        await _fake_checkpoint()
+        self._runner.started_calls.append(self._request)
+        proc: AsyncManagedProcess | None = None
+        with anyio.move_on_after(_FAKE_SCOPE_TIMEOUT_SECONDS, shield=True):
+            proc = await self._runner.create_managed_process(self._request)
+        assert proc is not None  # noqa: S101  In-memory fake creation always completes in budget.
+        self._runner.started_processes.append(proc)
+        try:
+            await _fake_checkpoint()
+        except BaseException:
+            with anyio.move_on_after(_FAKE_SCOPE_TIMEOUT_SECONDS, shield=True):
+                await proc.terminate()
+            raise
+        self._proc = proc
+        return proc
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_val, exc_tb
+        if self._proc is not None:
+            with anyio.move_on_after(_FAKE_SCOPE_TIMEOUT_SECONDS, shield=True):
+                await self._proc.terminate()
+
+
+class FakeAsyncProcessRunner:
+    """In-memory AsyncProcessRunnerProtocol fake recording calls and enforcing scope teardown."""
+
+    def __init__(
+        self,
+        handler: (
+            Callable[[ProcessRequest], ProcessResult | Awaitable[ProcessResult]] | None
+        ) = None,
+        *,
+        start_handler: (
+            Callable[[ProcessRequest], AsyncManagedProcess | Awaitable[AsyncManagedProcess]] | None
+        ) = None,
+    ) -> None:
+        """Configure optional sync/async run and start handlers."""
+        self._handler = handler
+        self._start_handler = start_handler
+        self.calls: list[ProcessRequest] = []
+        self.started_calls: list[ProcessRequest] = []
+        self.started_processes: list[AsyncManagedProcess] = []
+
+    async def create_managed_process(self, request: ProcessRequest) -> AsyncManagedProcess:
+        """Create the fake managed process handle for `request`."""
+        if self._start_handler is not None:
+            created = self._start_handler(request)
+            if inspect.isawaitable(created):
+                return await created
+            return created
+        return FakeAsyncManagedProcess(owned_ports=_extract_port_flag(request.argv))
+
+    async def run(self, request: ProcessRequest) -> ProcessResult:
+        """Record `request` and return the handler's ProcessResult, honouring timeout."""
+        await _fake_checkpoint()
+        self.calls.append(request)
+        if self._handler is None:
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        raw = self._handler(request)
+        if not inspect.isawaitable(raw):
+            return raw
+        if request.timeout_seconds is not None:
+            result: ProcessResult | None = None
+            with anyio.move_on_after(request.timeout_seconds) as scope:
+                result = await raw
+            if scope.cancelled_caught or result is None:
+                return ProcessResult(
+                    returncode=-signal.SIGTERM,
+                    stdout="",
+                    stderr="",
+                    timed_out=True,
+                )
+            return result
+        return await raw
+
+    def start(
+        self,
+        request: ProcessRequest,
+    ) -> AbstractAsyncContextManager[AsyncManagedProcess]:
+        """Return an async context manager yielding a scope-owned fake managed process."""
+        return _FakeManagedProcessContext(self, request)
 
 
 class FakePortAllocator:
