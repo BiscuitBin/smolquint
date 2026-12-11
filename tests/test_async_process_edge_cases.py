@@ -788,7 +788,9 @@ async def test_finding_10_term_ignoring_lsof_uses_short_teardown_grace(
         )
         elapsed = anyio.current_time() - start
         assert owned is False
-        assert elapsed < 0.8  # noqa: PLR2004  Full 0.15s wait + 0.08s grace, not default 2.0s.
+        # The measured time also covers shell startup and the readiness wait, so the bound
+        # only needs to separate the short probe grace from the 2.0s default grace.
+        assert elapsed < 1.5  # noqa: PLR2004  Short probe grace, far below default 2.0s.
         pid_text = _read_nonempty(pid_file)
         assert pid_text is not None
         await _assert_process_gone(int(pid_text))
