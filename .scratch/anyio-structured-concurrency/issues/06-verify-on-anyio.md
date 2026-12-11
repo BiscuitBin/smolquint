@@ -12,6 +12,7 @@
 - [ ] Each attempt's Apalache server is an `async with` owned group; the supervision loops are a task group under the check's deadline scope; port retry still works
 - [ ] Canary, witness and mutant checks run through the same async engine; mutant restore stays synchronous and is covered by a test that cancels mid-check
 - [ ] On cancellation the receipt is removed by the boundary, and exit 3 with the 'interrupted by SIGx during check_id' message is unchanged
+- [ ] A real signal delivered while the last check of a `--part` run is finishing (after the tool exits, before the receipt is written) leaves no receipt and exits 3; the command calls the boundary's `settle_signals()` (ticket 03) before the receipt write and renders inside the boundary
 - [ ] The real-signal verify, canary, mutant and split tests pass on both backends
 - [ ] `just live` passes on Linux in this ticket's environment (the coordinator reruns it on macOS)
 - [ ] The Allium spec was updated before the code and `just spec-gate` passes
