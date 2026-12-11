@@ -6,13 +6,13 @@
 
 **Blocked by:** 01 (Spike: how smolquint gets Quint, Java and Apalache)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `smolquint init` writes `smolquint.toml` and a starter spec that typechecks, and refuses to overwrite an existing config
-- [ ] The shipped pin set names the Quint version and checksum for macOS arm64 and Linux x86_64
-- [ ] Downloads are checksum-verified before use, a mismatch fails without leaving a usable file, and a second run reuses the cache
-- [ ] `smolquint check` typechecks every configured spec and reports each failure against its spec
-- [ ] `smolquint check` fails when no specs are configured or a configured spec is missing
-- [ ] Tests run offline against fake download and process seams
-- [ ] A live recipe and a CI job run a real Quint on a fixture project
-- [ ] Decision records for `smolquint.toml` as the config file, the per-user cache, one shipped pin set per release, and process seams with fakes
+- [x] `smolquint init` writes `smolquint.toml` and a starter spec that typechecks, and refuses to overwrite an existing config
+- [x] The shipped pin set names the Quint version and checksum for macOS arm64 and Linux x86_64
+- [x] Downloads are checksum-verified before use, a mismatch fails without leaving a usable file, and a second run reuses the cache
+- [x] `smolquint check` typechecks every configured spec and reports each failure against its spec
+- [x] `smolquint check` fails when no specs are configured or a configured spec is missing
+- [x] Tests run offline against fake download and process seams
+- [x] A live recipe and a CI job run a real Quint on a fixture project
+- [x] Decision records for `smolquint.toml` as the config file, the per-user cache, one shipped pin set per release, and process seams with fakes

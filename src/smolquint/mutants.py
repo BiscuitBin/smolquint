@@ -1,0 +1,1022 @@
+# Copyright 2026 Steven Cutting
+"""Mutant check runner, patch header parser, and unified-diff patch seam (decision 0022)."""
+
+import contextlib
+import os
+import re
+import shutil
+import tempfile
+from collections import deque
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Protocol
+
+from smolquint.config import (
+    VerifyInstanceConfig,
+    VerifyMutantConfig,
+    is_valid_quint_identifier,
+)
+from smolquint.errors import MutantHeaderError, PatchApplyError
+from smolquint.process import PortAllocator, ProcessRunner, defer_cancellation
+from smolquint.verify import (
+    QuintVerifyStatus,
+    VerifyCheckKind,
+    VerifyCheckResult,
+    VerifyOutcome,
+    VerifyToolchain,
+    instance_check_spec,
+    run_verify_check,
+)
+
+_PROPERTY_HEADER_RE = re.compile(r"^(?:#\s*)?property\s*:\s*(.*)$", re.IGNORECASE)
+_DIFF_BODY_PREFIXES = ("diff ", "--- ", "+++ ", "Index: ", "=== ")
+_FILE_METADATA_PREFIXES = ("diff ", "index ", "old mode ", "new mode ", "Index: ", "=== ")
+_UNSUPPORTED_DIFF_PREFIXES = (
+    "GIT binary patch",
+    "Binary files ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "new file mode ",
+    "deleted file mode ",
+)
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?: .*)?$"
+)
+_MAX_HUNK_NUMBER = 10_000_000
+_MAX_HUNK_DIGITS = 8
+_QUINT_COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/'
+)
+_QUINT_IMPORT_FROM_RE = re.compile(r'\b(?:import|export)\b[^;{}"]*\bfrom\s+"([^"\x00\n]+)"')
+
+
+def mutant_check_id(instance_name: str, mutant_name: str) -> str:
+    """Build the stable deterministic check identifier for a mutant check."""
+    return f"{VerifyCheckKind.MUTANT.value}:{instance_name}:{mutant_name}"
+
+
+def parse_mutant_header(patch_text: str, *, patch_path: Path) -> str:
+    """Parse and validate the single property name from a mutant patch's leading header."""
+    if "\x00" in patch_text:
+        msg = f"Mutant patch {patch_path.as_posix()!r} contains a NUL character."
+        raise MutantHeaderError(msg)
+
+    properties: list[str] = []
+    for line in patch_text.splitlines():
+        if line.startswith(_DIFF_BODY_PREFIXES):
+            break
+        match = _PROPERTY_HEADER_RE.match(line.strip())
+        if match is None:
+            continue
+        raw_prop = match.group(1).strip()
+        if not raw_prop:
+            msg = (
+                f"Mutant patch {patch_path.as_posix()!r} header declares an empty property "
+                "(expected `# property: <name>`)."
+            )
+            raise MutantHeaderError(msg)
+        properties.append(raw_prop)
+
+    if not properties:
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} header must name one property "
+            "(for example `# property: <invariant>` before the diff)."
+        )
+        raise MutantHeaderError(msg)
+    if len(properties) > 1:
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} header must name exactly one property, "
+            f"found multiple ({', '.join(properties)})."
+        )
+        raise MutantHeaderError(msg)
+
+    prop = properties[0]
+    if not is_valid_quint_identifier(prop):
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} header property {prop!r} "
+            "must be a single valid Quint identifier."
+        )
+        raise MutantHeaderError(msg)
+    return prop
+
+
+class PatchApplier(Protocol):
+    """Seam for applying a mutant unified diff patch to a temporary copy of project specs."""
+
+    def apply(
+        self,
+        *,
+        patch_text: str,
+        target_root: Path,
+        patch_path: Path,
+        allowed_targets: frozenset[Path] | None = None,
+    ) -> None:
+        """Apply `patch_text` inside `target_root`, raising `PatchApplyError` on failure."""
+
+
+@dataclass(frozen=True)
+class _ParsedHunk:
+    """One parsed unified-diff hunk."""
+
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    old_lines: tuple[str, ...]
+    new_lines: tuple[str, ...]
+    old_no_newline: bool
+    new_no_newline: bool
+
+
+@dataclass(frozen=True)
+class _ParsedFileDiff:
+    """All hunks targeting one relative file inside the temporary spec copy."""
+
+    rel_path: Path
+    hunks: tuple[_ParsedHunk, ...]
+
+
+def _extract_diff_path(header_line: str, prefix: str) -> str:
+    """Extract the file path token from a `--- ` or `+++ ` unified-diff header line."""
+    return header_line.removeprefix(prefix).split("\t", 1)[0]
+
+
+def _resolve_diff_relpath(old_raw: str, new_raw: str, *, patch_path: Path) -> Path:
+    """Normalize and validate the relative target path from `---`/`+++` diff headers."""
+    if old_raw == "/dev/null" or new_raw == "/dev/null":
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} must modify existing spec files "
+            "(cannot create or delete files via /dev/null)."
+        )
+        raise PatchApplyError(msg)
+
+    if old_raw.startswith("a/") and new_raw.startswith("b/"):
+        old_clean = old_raw.removeprefix("a/")
+        new_clean = new_raw.removeprefix("b/")
+    else:
+        old_clean = old_raw
+        new_clean = new_raw
+
+    if old_clean != new_clean:
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} old/new file paths must match "
+            f"({old_clean!r} vs {new_clean!r})."
+        )
+        raise PatchApplyError(msg)
+
+    if not old_clean or "\x00" in old_clean:
+        msg = f"Mutant patch {patch_path.as_posix()!r} has an invalid target path {old_clean!r}."
+        raise PatchApplyError(msg)
+
+    rel = Path(old_clean)
+    if rel.is_absolute():
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} target path {old_clean!r} "
+            "must be relative to the project root."
+        )
+        raise PatchApplyError(msg)
+    if ".." in rel.parts:
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} target path {old_clean!r} "
+            "escapes the temporary spec directory."
+        )
+        raise PatchApplyError(msg)
+    return rel
+
+
+def _record_no_newline(
+    last_side: str | None,
+    *,
+    old_no_newline: bool,
+    new_no_newline: bool,
+    header: str,
+    patch_path: Path,
+) -> tuple[bool, bool]:
+    r"""Update trailing-newline flags from a `\ No newline at end of file` diff marker."""
+    if last_side is None:
+        msg = f"Unexpected no-newline marker in {patch_path.as_posix()!r} hunk {header!r}."
+        raise PatchApplyError(msg)
+    return (
+        old_no_newline or last_side in {"old", "both"},
+        new_no_newline or last_side in {"new", "both"},
+    )
+
+
+def _parse_hunk_int(raw: str, *, header: str, patch_path: Path) -> int:
+    """Parse a bounded non-negative hunk-header integer without overflowing Python's int limit."""
+    if len(raw) > _MAX_HUNK_DIGITS:
+        msg = f"Hunk header number out of range in {patch_path.as_posix()!r}: {header!r}."
+        raise PatchApplyError(msg)
+    value = int(raw)
+    if value > _MAX_HUNK_NUMBER:
+        msg = f"Hunk header number out of range in {patch_path.as_posix()!r}: {header!r}."
+        raise PatchApplyError(msg)
+    return value
+
+
+def _parse_hunk_header(header: str, *, patch_path: Path) -> tuple[int, int, int, int]:
+    """Parse `@@ -old_start[,old_count] +new_start[,new_count] @@` into four bounded integers."""
+    match = _HUNK_HEADER_RE.match(header)
+    if match is None:
+        msg = f"Malformed hunk header in {patch_path.as_posix()!r}: {header!r}."
+        raise PatchApplyError(msg)
+    old_start = _parse_hunk_int(match.group("old_start"), header=header, patch_path=patch_path)
+    raw_old_count = match.group("old_count")
+    old_count = (
+        1
+        if raw_old_count is None
+        else _parse_hunk_int(raw_old_count, header=header, patch_path=patch_path)
+    )
+    new_start = _parse_hunk_int(match.group("new_start"), header=header, patch_path=patch_path)
+    raw_new_count = match.group("new_count")
+    new_count = (
+        1
+        if raw_new_count is None
+        else _parse_hunk_int(raw_new_count, header=header, patch_path=patch_path)
+    )
+    if (old_count > 0 and old_start == 0) or (new_count > 0 and new_start == 0):
+        msg = f"Malformed hunk header range in {patch_path.as_posix()!r}: {header!r}."
+        raise PatchApplyError(msg)
+    return old_start, old_count, new_start, new_count
+
+
+@dataclass
+class _HunkBuilder:
+    """Mutable state while parsing the body lines of one unified-diff hunk."""
+
+    header: str
+    patch_path: Path
+    old_lines: list[str]
+    new_lines: list[str]
+    old_no_newline: bool = False
+    new_no_newline: bool = False
+    last_side: str | None = None
+
+    def consume_line(self, line: str) -> None:
+        """Validate and append one body line (context, removal, addition, or no-newline marker)."""
+        if line.startswith(" ") or line == "":
+            if self.old_no_newline or self.new_no_newline:
+                msg = (
+                    f"Unexpected line after no-newline marker in {self.patch_path.as_posix()!r} "
+                    f"hunk {self.header!r}."
+                )
+                raise PatchApplyError(msg)
+            text = line[1:] if line else ""
+            self.old_lines.append(text)
+            self.new_lines.append(text)
+            self.last_side = "both"
+            return
+        if line.startswith("-"):
+            if self.old_no_newline:
+                msg = (
+                    f"Unexpected line after no-newline marker in {self.patch_path.as_posix()!r} "
+                    f"hunk {self.header!r}."
+                )
+                raise PatchApplyError(msg)
+            self.old_lines.append(line[1:])
+            self.last_side = "old"
+            return
+        if line.startswith("+"):
+            if self.new_no_newline:
+                msg = (
+                    f"Unexpected line after no-newline marker in {self.patch_path.as_posix()!r} "
+                    f"hunk {self.header!r}."
+                )
+                raise PatchApplyError(msg)
+            self.new_lines.append(line[1:])
+            self.last_side = "new"
+            return
+        if line.startswith("\\ "):
+            self.old_no_newline, self.new_no_newline = _record_no_newline(
+                self.last_side,
+                old_no_newline=self.old_no_newline,
+                new_no_newline=self.new_no_newline,
+                header=self.header,
+                patch_path=self.patch_path,
+            )
+            return
+        msg = f"Unexpected diff line in {self.patch_path.as_posix()!r}: {line!r}."
+        raise PatchApplyError(msg)
+
+
+def _parse_single_hunk(
+    lines: list[str],
+    start_idx: int,
+    *,
+    patch_path: Path,
+) -> tuple[_ParsedHunk, int]:
+    """Parse one `@@ ... @@` hunk starting at `start_idx` and return `(hunk, next_idx)`."""
+    header = lines[start_idx]
+    old_start, old_count, new_start, new_count = _parse_hunk_header(
+        header,
+        patch_path=patch_path,
+    )
+    builder = _HunkBuilder(header=header, patch_path=patch_path, old_lines=[], new_lines=[])
+
+    idx = start_idx + 1
+    while len(builder.old_lines) < old_count or len(builder.new_lines) < new_count:
+        if idx >= len(lines):
+            msg = f"Hunk {header!r} in {patch_path.as_posix()!r} is truncated."
+            raise PatchApplyError(msg)
+        builder.consume_line(lines[idx])
+        idx += 1
+
+    if idx < len(lines) and lines[idx].startswith("\\ "):
+        builder.consume_line(lines[idx])
+        idx += 1
+
+    if len(builder.old_lines) != old_count or len(builder.new_lines) != new_count:
+        msg = f"Hunk {header!r} in {patch_path.as_posix()!r} line count mismatch."
+        raise PatchApplyError(msg)
+
+    return (
+        _ParsedHunk(
+            old_start=old_start,
+            old_count=old_count,
+            new_start=new_start,
+            new_count=new_count,
+            old_lines=tuple(builder.old_lines),
+            new_lines=tuple(builder.new_lines),
+            old_no_newline=builder.old_no_newline,
+            new_no_newline=builder.new_no_newline,
+        ),
+        idx,
+    )
+
+
+def _parse_unified_diff(patch_text: str, *, patch_path: Path) -> tuple[_ParsedFileDiff, ...]:
+    """Parse and strictly validate the full diff body after the leading patch header."""
+    lines = patch_text.splitlines()
+    idx = 0
+    while idx < len(lines) and not lines[idx].startswith(_DIFF_BODY_PREFIXES):
+        idx += 1
+
+    file_diffs: list[_ParsedFileDiff] = []
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith(_UNSUPPORTED_DIFF_PREFIXES):
+            msg = f"Unsupported diff header in {patch_path.as_posix()!r}: {line!r}."
+            raise PatchApplyError(msg)
+        if line.startswith(_FILE_METADATA_PREFIXES):
+            idx += 1
+            continue
+        if not line.startswith("--- "):
+            msg = f"Unexpected or surplus diff line in {patch_path.as_posix()!r}: {line!r}."
+            raise PatchApplyError(msg)
+        if idx + 1 >= len(lines) or not lines[idx + 1].startswith("+++ "):
+            msg = f"Malformed diff in {patch_path.as_posix()!r}: missing '+++' header."
+            raise PatchApplyError(msg)
+
+        old_raw = _extract_diff_path(line, "--- ")
+        new_raw = _extract_diff_path(lines[idx + 1], "+++ ")
+        rel_path = _resolve_diff_relpath(old_raw, new_raw, patch_path=patch_path)
+        idx += 2
+
+        hunks: list[_ParsedHunk] = []
+        while idx < len(lines) and lines[idx].startswith("@@"):
+            hunk, idx = _parse_single_hunk(lines, idx, patch_path=patch_path)
+            hunks.append(hunk)
+
+        if not hunks:
+            msg = (
+                f"File diff for {rel_path.as_posix()!r} in {patch_path.as_posix()!r} "
+                "contains no hunks."
+            )
+            raise PatchApplyError(msg)
+        file_diffs.append(_ParsedFileDiff(rel_path=rel_path, hunks=tuple(hunks)))
+
+    if not file_diffs:
+        msg = f"Mutant patch {patch_path.as_posix()!r} contains no unified diff hunks."
+        raise PatchApplyError(msg)
+    return tuple(file_diffs)
+
+
+def _validate_target_file(
+    target_root: Path,
+    rel_path: Path,
+    *,
+    patch_path: Path,
+    allowed_targets: frozenset[Path] | None,
+) -> Path:
+    """Confirm `target_root / rel_path` is an allowed, contained regular file (never a symlink)."""
+    if allowed_targets is not None and rel_path not in allowed_targets:
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} target {rel_path.as_posix()!r} "
+            "is not an allowed spec target."
+        )
+        raise PatchApplyError(msg)
+
+    root_resolved = target_root.resolve()
+    candidate = target_root / rel_path
+    cur = target_root
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            msg = (
+                f"Mutant patch {patch_path.as_posix()!r} target {rel_path.as_posix()!r} "
+                "must be a regular file, not a symlink."
+            )
+            raise PatchApplyError(msg)
+    if not candidate.exists():
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} target {rel_path.as_posix()!r} "
+            "does not exist in the temporary spec copy."
+        )
+        raise PatchApplyError(msg)
+    if not candidate.is_file():
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} target {rel_path.as_posix()!r} "
+            "must be a regular file."
+        )
+        raise PatchApplyError(msg)
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        msg = (
+            f"Mutant patch {patch_path.as_posix()!r} target {rel_path.as_posix()!r} "
+            "escapes the temporary spec directory."
+        )
+        raise PatchApplyError(msg)
+    return resolved
+
+
+def _validate_eof_newline(
+    hunk: _ParsedHunk,
+    *,
+    is_final_eof: bool,
+    has_trailing_nl: bool,
+    hunk_label: str,
+) -> None:
+    """Validate that EOF no-newline markers match the source file and occur only at EOF."""
+    if (hunk.old_no_newline or hunk.new_no_newline) and not is_final_eof:
+        msg = f"{hunk_label} has a no-newline marker that is not at EOF."
+        raise PatchApplyError(msg)
+    if is_final_eof and hunk.old_count > 0:
+        if hunk.old_no_newline and has_trailing_nl:
+            msg = (
+                f"{hunk_label} expects no trailing newline at EOF, "
+                "but the source file ends with a trailing newline."
+            )
+            raise PatchApplyError(msg)
+        if not hunk.old_no_newline and not has_trailing_nl:
+            msg = (
+                f"{hunk_label} expects a trailing newline at EOF, "
+                "but the source file has no trailing newline."
+            )
+            raise PatchApplyError(msg)
+
+
+def _apply_hunks_to_text(
+    original_text: str,
+    file_diff: _ParsedFileDiff,
+    *,
+    patch_path: Path,
+) -> str:
+    """Apply all hunks in `file_diff` strictly (zero fuzz, both ranges, EOF newline checked)."""
+    has_trailing_nl = original_text.endswith("\n")
+    content_lines = original_text.splitlines()
+    prev_old_end = 0
+    delta = 0
+
+    for hunk_num, hunk in enumerate(file_diff.hunks, start=1):
+        hunk_label = (
+            f"Hunk #{hunk_num} for {file_diff.rel_path.as_posix()!r} in {patch_path.as_posix()!r}"
+        )
+        old_start_idx = hunk.old_start - 1 if hunk.old_count > 0 else hunk.old_start
+        if old_start_idx < prev_old_end:
+            msg = f"{hunk_label} overlaps or is out of order with a previous hunk."
+            raise PatchApplyError(msg)
+
+        patched_start_idx = old_start_idx + delta
+        expected_new_start = patched_start_idx + 1 if hunk.new_count > 0 else patched_start_idx
+        if hunk.new_start != expected_new_start:
+            msg = (
+                f"{hunk_label} has mismatched new-side range +{hunk.new_start},{hunk.new_count} "
+                f"(expected start line {expected_new_start})."
+            )
+            raise PatchApplyError(msg)
+
+        start_idx = patched_start_idx
+        end_idx = start_idx + hunk.old_count
+        if start_idx < 0 or end_idx > len(content_lines):
+            msg = f"{hunk_label} is out of range."
+            raise PatchApplyError(msg)
+
+        actual_slice = tuple(content_lines[start_idx:end_idx])
+        if actual_slice != hunk.old_lines:
+            msg = f"{hunk_label} does not match the spec file."
+            raise PatchApplyError(msg)
+
+        is_final_eof = (hunk_num == len(file_diff.hunks)) and (end_idx == len(content_lines))
+        _validate_eof_newline(
+            hunk,
+            is_final_eof=is_final_eof,
+            has_trailing_nl=has_trailing_nl,
+            hunk_label=hunk_label,
+        )
+
+        content_lines[start_idx:end_idx] = list(hunk.new_lines)
+        prev_old_end = old_start_idx + hunk.old_count
+        delta += len(hunk.new_lines) - hunk.old_count
+
+        if is_final_eof:
+            has_trailing_nl = (
+                not hunk.new_no_newline if hunk.new_count > 0 else len(content_lines) > 0
+            )
+
+    if not content_lines:
+        return ""
+    joined = "\n".join(content_lines)
+    return f"{joined}\n" if has_trailing_nl else joined
+
+
+class UnifiedDiffPatchApplier:
+    """Stdlib-only unified diff applier with strict zero-fuzz matching and containment checks."""
+
+    def apply(
+        self,
+        *,
+        patch_text: str,
+        target_root: Path,
+        patch_path: Path,
+        allowed_targets: frozenset[Path] | None = None,
+    ) -> None:
+        """Validate and apply all hunks in `patch_text` inside `target_root`."""
+        file_diffs = _parse_unified_diff(patch_text, patch_path=patch_path)
+        pending_writes: list[tuple[Path, str]] = []
+        for file_diff in file_diffs:
+            target_file = _validate_target_file(
+                target_root,
+                file_diff.rel_path,
+                patch_path=patch_path,
+                allowed_targets=allowed_targets,
+            )
+            try:
+                original = target_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                msg = (
+                    f"Unable to read target {file_diff.rel_path.as_posix()!r} "
+                    f"for mutant patch {patch_path.as_posix()!r}: {exc}"
+                )
+                raise PatchApplyError(msg) from exc
+            updated = _apply_hunks_to_text(original, file_diff, patch_path=patch_path)
+            pending_writes.append((target_file, updated))
+
+        for target_file, updated in pending_writes:
+            try:
+                target_file.write_text(updated, encoding="utf-8")
+            except OSError as exc:
+                msg = (
+                    f"Unable to write patched file {target_file.name!r} "
+                    f"for mutant patch {patch_path.as_posix()!r}: {exc}"
+                )
+                raise PatchApplyError(msg) from exc
+
+
+def classify_mutant_outcome(
+    raw_status: QuintVerifyStatus,
+    *,
+    has_trace: bool,
+    property_name: str,
+    raw_detail: str | None,
+) -> tuple[VerifyOutcome, str | None]:
+    """Classify a mutant verification run: only verified VIOLATION with trace counts as caught."""
+    if raw_status is QuintVerifyStatus.VIOLATION:
+        if has_trace:
+            return VerifyOutcome.HELD, f"mutant caught by property {property_name!r}"
+        return (
+            VerifyOutcome.TOOL_ERROR,
+            "quint verify reported a counterexample without a non-empty trace",
+        )
+    if raw_status is QuintVerifyStatus.OK:
+        return (
+            VerifyOutcome.VIOLATED,
+            f"mutant survived: property {property_name!r} was not violated",
+        )
+    if raw_status is QuintVerifyStatus.DEADLOCK:
+        return (
+            VerifyOutcome.VIOLATED,
+            f"mutant reached a deadlock instead of violating property {property_name!r}",
+        )
+    if raw_status in {QuintVerifyStatus.OBSERVED, QuintVerifyStatus.NOT_OBSERVED}:
+        return (
+            VerifyOutcome.TOOL_ERROR,
+            f"unexpected verify status {raw_status.value!r} for a mutant check",
+        )
+    return VerifyOutcome.TOOL_ERROR, raw_detail or "mutant verification hit a tool error"
+
+
+class _CopySetupError(Exception):
+    """Internal error for temporary spec-copy creation or project-isolation failures."""
+
+
+class _CopyCleanupError(Exception):
+    """Internal error raised when temporary spec-copy cleanup leaves the directory behind."""
+
+
+@dataclass(frozen=True)
+class _MutantSnapshot:
+    """Isolated temporary spec snapshot with its canonical entry path and target allowlist."""
+
+    copy_root: Path
+    canonical_entry: Path
+    allowed_targets: frozenset[Path]
+
+
+def _strip_quint_comments(source_text: str) -> str:
+    """Strip Quint `//` and `/* ... */` comments only outside double-quoted string literals."""
+    return _QUINT_COMMENT_OR_STRING_RE.sub(
+        lambda match: match.group(0) if match.group(0).startswith('"') else " ",
+        source_text,
+    )
+
+
+def _extract_quint_import_paths(source_text: str) -> tuple[str, ...]:
+    """Extract relative `from "..."` paths from Quint `import`/`export` statements."""
+    stripped = _strip_quint_comments(source_text)
+    return tuple(_QUINT_IMPORT_FROM_RE.findall(stripped))
+
+
+def _resolve_contained_file(
+    candidate: Path,
+    *,
+    resolved_project: Path,
+) -> tuple[Path, Path | None] | None:
+    """Resolve `candidate` inside `resolved_project` to `(canonical_rel, logical_rel)`."""
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not resolved.is_relative_to(resolved_project) or not resolved.is_file():
+        return None
+    canonical_rel = resolved.relative_to(resolved_project)
+    normalized = Path(os.path.normpath(candidate))
+    logical_rel = (
+        normalized.relative_to(resolved_project)
+        if normalized.is_relative_to(resolved_project)
+        else None
+    )
+    return canonical_rel, logical_rel
+
+
+def _resolve_import_candidate(
+    current_file: Path,
+    raw_import: str,
+    *,
+    resolved_project: Path,
+) -> tuple[Path, Path | None] | None:
+    """Resolve one Quint `from "..."` import inside `resolved_project`."""
+    imp_path = Path(raw_import)
+    if imp_path.is_absolute():
+        return None
+    candidates = [current_file.parent / imp_path]
+    if imp_path.suffix != ".qnt":
+        candidates.append(current_file.parent / f"{raw_import}.qnt")
+    for candidate in candidates:
+        resolved = _resolve_contained_file(candidate, resolved_project=resolved_project)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _enqueue_spec_path(
+    resolved_entry: tuple[Path, Path | None],
+    *,
+    visited: set[Path],
+    discovered: set[Path],
+    queue: deque[Path],
+    include_logical_aliases: bool,
+) -> None:
+    """Record a canonical spec path (and optional logical alias) and enqueue unvisited files."""
+    canonical_rel, logical_rel = resolved_entry
+    if canonical_rel not in visited:
+        visited.add(canonical_rel)
+        discovered.add(canonical_rel)
+        queue.append(canonical_rel)
+    if include_logical_aliases and logical_rel is not None:
+        discovered.add(logical_rel)
+
+
+def discover_spec_files(
+    resolved_project: Path,
+    *,
+    seed_specs: Sequence[Path],
+    include_logical_aliases: bool = False,
+) -> frozenset[Path]:
+    """Return project-relative paths of `seed_specs` and all transitive Quint imports."""
+    visited: set[Path] = set()
+    discovered: set[Path] = set()
+    queue: deque[Path] = deque()
+
+    for spec in seed_specs:
+        resolved_seed = _resolve_contained_file(
+            resolved_project / spec,
+            resolved_project=resolved_project,
+        )
+        if resolved_seed is not None:
+            _enqueue_spec_path(
+                resolved_seed,
+                visited=visited,
+                discovered=discovered,
+                queue=queue,
+                include_logical_aliases=include_logical_aliases,
+            )
+
+    while queue:
+        current_rel = queue.popleft()
+        current_file = resolved_project / current_rel
+        try:
+            source_text = current_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for raw_import in _extract_quint_import_paths(source_text):
+            resolved_imp = _resolve_import_candidate(
+                current_file,
+                raw_import,
+                resolved_project=resolved_project,
+            )
+            if resolved_imp is not None:
+                _enqueue_spec_path(
+                    resolved_imp,
+                    visited=visited,
+                    discovered=discovered,
+                    queue=queue,
+                    include_logical_aliases=include_logical_aliases,
+                )
+
+    return frozenset(discovered)
+
+
+def _discover_allowed_specs(
+    resolved_project: Path,
+    *,
+    entry_spec: Path,
+    configured_specs: tuple[Path, ...],
+) -> tuple[Path, frozenset[Path]]:
+    """Compute canonical entry path and allowlist of configured specs + transitive imports."""
+    try:
+        resolved_entry = (resolved_project / entry_spec).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        msg = f"Invalid verify spec path {entry_spec.as_posix()!r}: {exc}"
+        raise _CopySetupError(msg) from exc
+    if not resolved_entry.is_relative_to(resolved_project) or not resolved_entry.is_file():
+        msg = f"Verify spec {entry_spec.as_posix()!r} is not a contained project file."
+        raise _CopySetupError(msg)
+    canonical_entry = resolved_entry.relative_to(resolved_project)
+    allowed = discover_spec_files(
+        resolved_project,
+        seed_specs=(canonical_entry, *configured_specs),
+    )
+    return canonical_entry, allowed
+
+
+def _copy_allowed_specs(
+    resolved_project: Path,
+    resolved_copy: Path,
+    *,
+    allowed_targets: frozenset[Path],
+) -> None:
+    """Copy each allowed spec into `resolved_copy`, checking containment before writing."""
+    for canonical_rel in sorted(allowed_targets):
+        if canonical_rel.is_absolute() or ".." in canonical_rel.parts:
+            msg = f"Canonical spec path {canonical_rel.as_posix()!r} escapes temporary copy root."
+            raise _CopySetupError(msg)
+        dst = resolved_copy / canonical_rel
+        resolved_dst = dst.resolve()
+        if not resolved_dst.is_relative_to(resolved_copy):
+            msg = f"Destination path {dst} escapes temporary copy root {resolved_copy}."
+            raise _CopySetupError(msg)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(resolved_project / canonical_rel, dst)
+
+
+def _ensure_copy_outside_project(resolved_copy: Path, resolved_project: Path) -> None:
+    """Raise `_CopySetupError` if `resolved_copy` resolves inside `resolved_project`."""
+    if resolved_copy.is_relative_to(resolved_project):
+        msg = (
+            f"Temporary mutant directory {resolved_copy} must live outside the project "
+            f"directory {resolved_project}."
+        )
+        raise _CopySetupError(msg)
+
+
+@contextlib.contextmanager
+def _mutant_spec_copy(
+    project_root: Path,
+    *,
+    entry_spec: Path,
+    configured_specs: tuple[Path, ...],
+) -> Iterator[_MutantSnapshot]:
+    """Create a temporary spec copy outside `project_root` with deferred allocation and cleanup."""
+    resolved_project = project_root.resolve()
+    canonical_entry, allowed_targets = _discover_allowed_specs(
+        resolved_project,
+        entry_spec=entry_spec,
+        configured_specs=configured_specs,
+    )
+
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    in_exception = False
+    try:
+        with defer_cancellation():
+            try:
+                temp_dir = tempfile.TemporaryDirectory(prefix="smolquint-mutant-")
+            except OSError as exc:
+                raise _CopySetupError(str(exc)) from exc
+
+        resolved_copy = Path(temp_dir.name).resolve()
+        _ensure_copy_outside_project(resolved_copy, resolved_project)
+        try:
+            _copy_allowed_specs(
+                resolved_project,
+                resolved_copy,
+                allowed_targets=allowed_targets,
+            )
+        except OSError as exc:
+            raise _CopySetupError(str(exc)) from exc
+        yield _MutantSnapshot(
+            copy_root=resolved_copy,
+            canonical_entry=canonical_entry,
+            allowed_targets=allowed_targets,
+        )
+    except BaseException:
+        in_exception = True
+        raise
+    finally:
+        if temp_dir is not None:
+            cleanup_error: OSError | None = None
+            with defer_cancellation():
+                try:
+                    temp_dir.cleanup()
+                except OSError as exc:
+                    if Path(temp_dir.name).exists():
+                        cleanup_error = exc
+            if cleanup_error is not None and not in_exception:
+                msg = (
+                    f"Failed to remove temporary mutant directory {temp_dir.name}: {cleanup_error}"
+                )
+                raise _CopyCleanupError(msg) from cleanup_error
+
+
+def _make_mutant_error(
+    *,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    detail: str,
+    target: str | None = None,
+) -> VerifyCheckResult:
+    """Build a `TOOL_ERROR` `VerifyCheckResult` for a mutant setup, header, or patch failure."""
+    return VerifyCheckResult(
+        check_id=mutant_check_id(instance.name, mutant.name),
+        kind=VerifyCheckKind.MUTANT,
+        instance=instance.name,
+        spec=instance.spec,
+        main=instance.main,
+        outcome=VerifyOutcome.TOOL_ERROR,
+        raw_status=QuintVerifyStatus.TOOL_ERROR,
+        target=target,
+        invariants=() if target is None else (target,),
+        detail=detail,
+    )
+
+
+def _read_and_validate_mutant_patch(
+    *,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+) -> tuple[str, str] | VerifyCheckResult:
+    """Read `mutant.patch`, parse its header, and confirm the property is in `instance`."""
+    patch_file = project_root / mutant.patch
+    try:
+        patch_text = patch_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            detail=f"mutant patch error ({mutant.patch.as_posix()}): {exc}",
+        )
+
+    try:
+        property_name = parse_mutant_header(patch_text, patch_path=mutant.patch)
+    except MutantHeaderError as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            detail=str(exc),
+        )
+
+    if property_name not in instance.invariants:
+        declared = ", ".join(instance.invariants)
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=(
+                f"mutant patch {mutant.patch.as_posix()!r} names property {property_name!r}, "
+                f"which is not in instance {instance.name!r} invariants ({declared})"
+            ),
+        )
+    return patch_text, property_name
+
+
+def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_instance`.
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+    patch_applier: PatchApplier,
+    configured_specs: tuple[Path, ...] = (),
+) -> VerifyCheckResult:
+    """Verify one configured mutant patch on a disposable copy of the project specs."""
+    loaded = _read_and_validate_mutant_patch(
+        project_root=project_root,
+        instance=instance,
+        mutant=mutant,
+    )
+    if isinstance(loaded, VerifyCheckResult):
+        return loaded
+    patch_text, property_name = loaded
+
+    try:
+        with _mutant_spec_copy(
+            project_root,
+            entry_spec=instance.spec,
+            configured_specs=configured_specs,
+        ) as snapshot:
+            try:
+                patch_applier.apply(
+                    patch_text=patch_text,
+                    target_root=snapshot.copy_root,
+                    patch_path=mutant.patch,
+                    allowed_targets=snapshot.allowed_targets,
+                )
+            except PatchApplyError as exc:
+                return _make_mutant_error(
+                    instance=instance,
+                    mutant=mutant,
+                    target=property_name,
+                    detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
+                )
+
+            single_prop_instance = replace(
+                instance,
+                spec=snapshot.canonical_entry,
+                invariants=(property_name,),
+                timeout_seconds=mutant.timeout_seconds,
+            )
+            raw_result = run_verify_check(
+                toolchain=toolchain,
+                project_root=snapshot.copy_root,
+                check=instance_check_spec(
+                    single_prop_instance,
+                    check_id=mutant_check_id(instance.name, mutant.name),
+                ),
+                runner=runner,
+                port_allocator=port_allocator,
+            )
+    except _CopySetupError as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"tool error: temporary spec copy setup failed: {exc}",
+        )
+    except _CopyCleanupError as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"tool error: {exc}",
+        )
+
+    outcome, detail = classify_mutant_outcome(
+        raw_result.raw_status,
+        has_trace=raw_result.has_trace,
+        property_name=property_name,
+        raw_detail=raw_result.detail,
+    )
+    return VerifyCheckResult(
+        check_id=mutant_check_id(instance.name, mutant.name),
+        kind=VerifyCheckKind.MUTANT,
+        instance=instance.name,
+        spec=instance.spec,
+        main=instance.main,
+        outcome=outcome,
+        raw_status=raw_result.raw_status,
+        target=property_name,
+        invariants=(property_name,),
+        detail=detail,
+        returncode=raw_result.returncode,
+        port=raw_result.port,
+        attempts=raw_result.attempts,
+        stdout=raw_result.stdout,
+        stderr=raw_result.stderr,
+        has_trace=raw_result.has_trace,
+    )

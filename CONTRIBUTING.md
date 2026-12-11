@@ -65,6 +65,10 @@ Routine updates arrive through Renovate ([renovate.json](renovate.json)), which 
 
 Run `just audit` to check locked dependencies in `uv.lock` against OSV (`uv audit --locked`). Because it requires network access, `just audit` is intentionally excluded from `just check`. [.github/workflows/audit.yml](.github/workflows/audit.yml) runs `just audit` weekly (Mondays, 06:00 UTC), on pull requests, and on demand (`workflow_dispatch`), and is not a required check. See [decision 0009](docs/decisions/0009-vulnerability-audit-and-renovate.md).
 
+### Live Quint smoke checks
+
+Run `just live` to download the pinned Quint binary, Rust evaluator, Eclipse Temurin 21 JRE, and Apalache archive over HTTPS into a temporary cache and run real `smolquint init`, `smolquint quint`, `smolquint check`, and `smolquint verify` checks (including passing and failing typechecks, spec tests, holding/violated/vacuous-canary/unreachable-witness/tool-error verification instances, caught/surviving mutant checks, and split `--part N/M --receipt` + offline `verify join`) against the committed fixture projects: `fixtures/basic/`, `fixtures/verify/`, `fixtures/non-python/` (through `uvx` using a locally built wheel), and `fixtures/python-dev/` (with `smolquint` installed as a Python dev dependency). Because it requires network access, `just live` is excluded from the offline `just check` gate. [.github/workflows/live.yml](.github/workflows/live.yml) runs `just live` on Linux x86_64 and macOS arm64 as a non-required workflow. See [decision 0015](docs/decisions/0015-process-and-download-seams.md), [decision 0016](docs/decisions/0016-quint-passthrough-evaluator-and-spec-tests.md), [decision 0017](docs/decisions/0017-dual-install-routes-and-fixture-testing.md), [decision 0020](docs/decisions/0020-verify-lifecycle-and-exit-codes.md), [decision 0021](docs/decisions/0021-canary-and-witness-checks.md), [decision 0022](docs/decisions/0022-mutant-checks-and-patch-seam.md), and [decision 0023](docs/decisions/0023-split-verify-and-ci-receipts.md).
+
 ## Secondary worktrees
 
 Work on one ticket per git worktree so branches and environments stay isolated:

@@ -1,0 +1,47 @@
+name: Live
+
+# Separate from CI because `just live` downloads the pinned Quint binary over
+# the network and runs a real Quint typecheck on a fixture project. This
+# workflow is never a required check and must never define a job named `check`.
+
+on:
+  pull_request:
+  schedule:
+    # Mondays, 07:00 UTC.
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  live:
+    name: live
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: '3.14'
+          - os: macos-latest
+            python-version: '3.14'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and just
+        uses: ./.github/actions/setup
+        with:
+          python-version: ${{ matrix.python-version }}
+          initialize: 'false'
+      - name: Sync environment
+        run: just sync
+      - name: Run live Quint check
+        run: just live
