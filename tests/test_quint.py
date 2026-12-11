@@ -7,9 +7,11 @@ import io
 import json
 import os
 import signal
+import sys
 import tarfile
 from pathlib import Path
 
+import anyio
 import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
@@ -21,9 +23,15 @@ from smolquint.errors import (
     ToolExecutionError,
     UnsupportedPlatformError,
 )
-from smolquint.fakes import FakeAsyncProcessRunner, FakeDownloader, FakeProcessRunner
+from smolquint.fakes import (
+    FakeAsyncManagedProcess,
+    FakeAsyncProcessRunner,
+    FakeDownloader,
+    FakeProcessRunner,
+)
 from smolquint.pins import ArtifactPin, PinSet, Platform
 from smolquint.process import ProcessRequest, ProcessResult, StdioMode
+from smolquint.quint import QuintToolchain, run_quint_passthrough
 from smolquint.workflows import Runtime, run_quint
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
@@ -102,14 +110,32 @@ def _test_pin_set() -> PinSet:
     )
 
 
+def _make_passthrough_fake_runner(
+    *,
+    returncode: int = 0,
+    timed_out: bool = False,
+) -> FakeAsyncProcessRunner:
+    """Build a FakeAsyncProcessRunner whose `start()` yields an exited passthrough process."""
+    return FakeAsyncProcessRunner(
+        start_handler=lambda req: FakeAsyncManagedProcess(
+            exit_result=ProcessResult(
+                returncode=returncode,
+                stdout="",
+                stderr="",
+                timed_out=timed_out,
+            ),
+            stdio=req.stdio,
+        )
+    )
+
+
 def _make_runtime(
     tmp_path: Path,
     *,
     download_errors: dict[str, Exception] | None = None,
-    process_runner: FakeProcessRunner | None = None,
     async_process_runner: FakeAsyncProcessRunner | None = None,
     platform: Platform = Platform.LINUX_X86_64,
-) -> tuple[Runtime, FakeDownloader, FakeProcessRunner]:
+) -> tuple[Runtime, FakeDownloader, FakeAsyncProcessRunner]:
     pins = _test_pin_set()
     quint_pin = pins.quint_for(platform)
     eval_pin = pins.evaluator_for(platform)
@@ -117,17 +143,16 @@ def _make_runtime(
         payloads={quint_pin.url: FAKE_QUINT_BYTES, eval_pin.url: FAKE_EVALUATOR_TAR},
         errors=download_errors,
     )
-    runner = process_runner or FakeProcessRunner()
-    async_runner = async_process_runner or FakeAsyncProcessRunner()
+    async_runner = async_process_runner or _make_passthrough_fake_runner()
     runtime = Runtime(
         platform=platform,
         cache_dir=tmp_path / "user-cache",
         downloader=downloader,
-        process_runner=runner,
+        process_runner=FakeProcessRunner(),
         async_process_runner=async_runner,
         pins=pins,
     )
-    return runtime, downloader, runner
+    return runtime, downloader, async_runner
 
 
 def _out_path_from_argv(argv: tuple[str, ...]) -> Path:
@@ -178,7 +203,7 @@ def test_cli_quint_passes_all_arguments_verbatim_with_inherited_stdio_and_clean_
     monkeypatch.setenv("QUINT_HOME", "/leaked/user/quint-home")
     monkeypatch.setenv("AMBIENT_USER_VAR", "must-not-leak")
 
-    runtime, downloader, proc_runner = _make_runtime(tmp_path)
+    runtime, downloader, async_runner = _make_runtime(tmp_path)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(
@@ -191,9 +216,10 @@ def test_cli_quint_passes_all_arguments_verbatim_with_inherited_stdio_and_clean_
     assert result.stdout == ""
     assert result.stderr == ""
     assert len(downloader.calls) == EXPECTED_TWO_DOWNLOADS
-    assert len(proc_runner.calls) == 1
+    assert len(async_runner.started_calls) == 1
+    assert async_runner.calls == []
 
-    call = proc_runner.calls[0]
+    call = async_runner.started_calls[0]
     assert call.stdio is StdioMode.INHERIT
     assert call.timeout_seconds is None
     assert call.cwd == project.resolve()
@@ -289,13 +315,12 @@ def test_passthrough_env_allowlist_and_controlled_overrides(
     for key, value in (*allowed_values.items(), *forbidden_values.items()):
         monkeypatch.setenv(key, value)
 
-    async_runner = FakeAsyncProcessRunner()
-    runtime, _, proc_runner = _make_runtime(tmp_path, async_process_runner=async_runner)
+    runtime, _, async_runner = _make_runtime(tmp_path)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     res_quint = _cli_runner().invoke(cli_module.app, ["quint", "--version"], prog_name="smolquint")
     assert res_quint.exit_code == 0
-    passthrough_env = proc_runner.calls[0].env
+    passthrough_env = async_runner.started_calls[0].env
     assert passthrough_env is not None
     for key, value in allowed_values.items():
         expected = "200" if key == "COLUMNS" else value
@@ -318,16 +343,12 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`smolquint quint` preserves non-zero exit codes, maps signals, and reports timeouts."""
-    from smolquint.quint import QuintToolchain, run_quint_passthrough  # noqa: PLC0415
-
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
 
-    nonzero_runner = FakeProcessRunner(
-        lambda _req: ProcessResult(returncode=EXPECTED_PASSTHROUGH_EXIT, stdout="", stderr="")
-    )
-    runtime, _, _ = _make_runtime(tmp_path, process_runner=nonzero_runner)
+    nonzero_runner = _make_passthrough_fake_runner(returncode=EXPECTED_PASSTHROUGH_EXIT)
+    runtime, _, _ = _make_runtime(tmp_path, async_process_runner=nonzero_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     res_rc = _cli_runner().invoke(cli_module.app, ["quint", "typecheck"], prog_name="smolquint")
@@ -335,10 +356,8 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     assert res_rc.stdout == ""
     assert res_rc.stderr == ""
 
-    sig_runner = FakeProcessRunner(
-        lambda _req: ProcessResult(returncode=-signal.SIGTERM, stdout="", stderr="")
-    )
-    sig_runtime, _, _ = _make_runtime(tmp_path, process_runner=sig_runner)
+    sig_runner = _make_passthrough_fake_runner(returncode=-signal.SIGTERM)
+    sig_runtime, _, _ = _make_runtime(tmp_path, async_process_runner=sig_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: sig_runtime)
 
     res_sig = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
@@ -346,23 +365,26 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     assert res_sig.stdout == ""
     assert res_sig.stderr == ""
 
-    timeout_runner = FakeProcessRunner(
-        lambda _req: ProcessResult(
-            returncode=-signal.SIGTERM,
-            stdout="",
-            stderr="",
-            timed_out=True,
-        )
-    )
-    timeout_runtime, _, _ = _make_runtime(tmp_path, process_runner=timeout_runner)
+    timeout_runner = _make_passthrough_fake_runner(returncode=-signal.SIGTERM, timed_out=True)
+    timeout_runtime, _, _ = _make_runtime(tmp_path, async_process_runner=timeout_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: timeout_runtime)
 
     res_timeout = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
     assert res_timeout.exit_code == 1
     assert "timed out" in res_timeout.stderr
 
+
+@pytest.mark.anyio
+async def test_run_quint_passthrough_direct_timeout_message_on_both_backends(
+    tmp_path: Path,
+) -> None:
+    """Direct `run_quint_passthrough` raises `ToolExecutionError` naming the timeout duration."""
+    project = tmp_path / "project"
+    project.mkdir()
+    timeout_runner = _make_passthrough_fake_runner(returncode=-signal.SIGTERM, timed_out=True)
+
     with pytest.raises(ToolExecutionError, match="timed out after 5s"):
-        run_quint_passthrough(
+        await run_quint_passthrough(
             toolchain=QuintToolchain(binary=tmp_path / "quint", quint_home=tmp_path / "qh"),
             cwd=project,
             args=("run",),
@@ -381,7 +403,7 @@ def test_cli_quint_from_subdirectory_shares_project_quint_home_and_preserves_cwd
     sub.mkdir(parents=True)
     (project / CONFIG_FILENAME).write_text('specs = ["specs/counter.qnt"]\n', encoding="utf-8")
 
-    runtime, _, proc_runner = _make_runtime(tmp_path)
+    runtime, _, async_runner = _make_runtime(tmp_path)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     monkeypatch.chdir(project)
@@ -391,11 +413,14 @@ def test_cli_quint_from_subdirectory_shares_project_quint_home_and_preserves_cwd
     sub_res = _cli_runner().invoke(cli_module.app, ["quint", "typecheck", "counter.qnt"])
     assert sub_res.exit_code == 0
 
-    assert proc_runner.calls[0].cwd == project.resolve()
-    assert proc_runner.calls[1].cwd == sub.resolve()
-    assert proc_runner.calls[0].env is not None
-    assert proc_runner.calls[1].env is not None
-    assert proc_runner.calls[0].env["QUINT_HOME"] == proc_runner.calls[1].env["QUINT_HOME"]
+    assert async_runner.started_calls[0].cwd == project.resolve()
+    assert async_runner.started_calls[1].cwd == sub.resolve()
+    assert async_runner.started_calls[0].env is not None
+    assert async_runner.started_calls[1].env is not None
+    assert (
+        async_runner.started_calls[0].env["QUINT_HOME"]
+        == async_runner.started_calls[1].env["QUINT_HOME"]
+    )
 
 
 def test_cli_quint_outside_project_uses_global_quint_home_even_from_cache_ancestor(
@@ -411,22 +436,23 @@ def test_cli_quint_outside_project_uses_global_quint_home_even_from_cache_ancest
     pins = _test_pin_set()
     quint_pin = pins.quint_for(Platform.LINUX_X86_64)
     eval_pin = pins.evaluator_for(Platform.LINUX_X86_64)
-    proc_runner = FakeProcessRunner()
+    async_runner = _make_passthrough_fake_runner()
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=cache_dir,
         downloader=FakeDownloader(
             {quint_pin.url: FAKE_QUINT_BYTES, eval_pin.url: FAKE_EVALUATOR_TAR}
         ),
-        process_runner=proc_runner,
+        process_runner=FakeProcessRunner(),
+        async_process_runner=async_runner,
         pins=pins,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     res = _cli_runner().invoke(cli_module.app, ["quint", "--version"], prog_name="smolquint")
     assert res.exit_code == 0, res.stderr
-    assert len(proc_runner.calls) == 1
-    env = proc_runner.calls[0].env
+    assert len(async_runner.started_calls) == 1
+    env = async_runner.started_calls[0].env
     assert env is not None
     expected_global_qh = (cache_dir / "global" / "quint-home").resolve()
     assert Path(env["QUINT_HOME"]) == expected_global_qh
@@ -459,6 +485,7 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
         cache_dir=project / ".cache",
         downloader=FakeDownloader(),
         process_runner=FakeProcessRunner(),
+        async_process_runner=_make_passthrough_fake_runner(),
         pins=pins,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: bad_cache_runtime)
@@ -477,11 +504,14 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
     assert "offline" in dl_res.stderr
 
     # Launch failure.
-    def fail_launch(_req: ProcessRequest) -> ProcessResult:
+    def fail_launch(_req: ProcessRequest) -> FakeAsyncManagedProcess:
         msg = "Failed to start quint"
         raise ToolExecutionError(msg)
 
-    launch_runtime, _, _ = _make_runtime(tmp_path, process_runner=FakeProcessRunner(fail_launch))
+    launch_runtime, _, _ = _make_runtime(
+        tmp_path,
+        async_process_runner=FakeAsyncProcessRunner(start_handler=fail_launch),
+    )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: launch_runtime)
     launch_res = _cli_runner().invoke(
         cli_module.app,
@@ -492,68 +522,96 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
     assert "Failed to start quint" in launch_res.stderr
 
 
-def test_run_quint_real_subprocess_passthrough_preserves_env_isolation_and_output(
+@pytest.mark.anyio
+async def test_run_quint_real_async_passthrough_preserves_env_isolation_and_raw_bytes(
     tmp_path: Path,
+    anyio_backend: str,
 ) -> None:
-    """`run_quint` with SubprocessRunner passes raw bytes/exit code with isolated QUINT_HOME."""
-    import subprocess as _subprocess  # noqa: PLC0415  Outer harness for raw byte verification.
-    import sys  # noqa: PLC0415  Local import for interpreter path.
-
+    """`run_quint` on AsyncProcessRunner passes raw bytes/exit code with isolated QUINT_HOME."""
     project = tmp_path / "project"
     project.mkdir()
     cache_dir = tmp_path / "user-cache"
+    raw_stdin = b"\x00\x80\xff\xfein\r\nline\r"
+    raw_stderr = b"\xfe\xederr-out\r\n"
     fake_quint_script = (
-        b"#!/bin/sh\n"
-        b'test -x "$QUINT_HOME/rust-evaluator-v0.8.0/quint_evaluator" || exit 91\n'
-        b'test -z "${AMBIENT_LEAK:-}" || exit 92\n'
-        b'printf "args:%s\\n" "$*"\n'
-        b'printf "err-out\\n" >&2\n'
-        b"exit 7\n"
-    )
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys\n"
+        "eval_bin = pathlib.Path(os.environ['QUINT_HOME']) / 'rust-evaluator-v0.8.0' / "
+        "'quint_evaluator'\n"
+        "if not (eval_bin.is_file() and os.access(eval_bin, os.X_OK)):\n"
+        "    sys.exit(91)\n"
+        "if os.environ.get('AMBIENT_LEAK'):\n"
+        "    sys.exit(92)\n"
+        "data = sys.stdin.buffer.read()\n"
+        "args_line = ('args:' + ' '.join(sys.argv[1:]) + '\\n').encode('utf-8')\n"
+        "sys.stdout.buffer.write(args_line + data)\n"
+        "sys.stdout.buffer.flush()\n"
+        f"sys.stderr.buffer.write({raw_stderr!r})\n"
+        "sys.stderr.buffer.flush()\n"
+        "sys.exit(7)\n"
+    ).encode()
     quint_sha = hashlib.sha256(fake_quint_script).hexdigest()
     eval_tar = _build_fake_evaluator_tar(b"#!/bin/sh\nexit 0\n")
     eval_sha = hashlib.sha256(eval_tar).hexdigest()
 
-    driver = (
-        "import pathlib, sys; "
-        "from smolquint.fakes import FakeDownloader; "
-        "from smolquint.pins import ArtifactPin, PinSet, Platform; "
-        "from smolquint.process import SubprocessRunner; "
-        "from smolquint.workflows import Runtime, run_quint; "
-        f"q_bytes = {fake_quint_script!r}; "
-        f"e_bytes = {eval_tar!r}; "
-        "q_pin = ArtifactPin('quint', '0.35.0', Platform.LINUX_X86_64, "
-        f"'https://ex.invalid/q', {quint_sha!r}, 'quint'); "
-        "e_pin = ArtifactPin('rust-evaluator', 'v0.8.0', Platform.LINUX_X86_64, "
-        f"'https://ex.invalid/e', {eval_sha!r}, 'eval.tar.gz'); "
-        "pins = PinSet.create("
-        "quint_version='0.35.0', quint={Platform.LINUX_X86_64: q_pin}, "
-        "evaluator_version='v0.8.0', evaluator={Platform.LINUX_X86_64: e_pin}); "
-        "rt = Runtime(Platform.LINUX_X86_64, "
-        f"pathlib.Path({str(cache_dir)!r}), "
-        "FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes}), "
-        "SubprocessRunner(), pins); "
-        f"rc = run_quint(pathlib.Path({str(project)!r}), ['--flag', 'arg1'], rt); "
-        "sys.exit(rc)"
+    driver = "\n".join(
+        [
+            "import anyio, pathlib, sys",
+            "import smolquint.cli as cli_module",
+            "from smolquint.async_process import AsyncProcessRunner",
+            "from smolquint.fakes import FakeDownloader, FakeProcessRunner",
+            "from smolquint.pins import ArtifactPin, PinSet, Platform",
+            "from smolquint.workflows import Runtime, run_quint",
+            f"q_bytes = {fake_quint_script!r}",
+            f"e_bytes = {eval_tar!r}",
+            (
+                "q_pin = ArtifactPin('quint', '0.35.0', Platform.LINUX_X86_64, "
+                f"'https://ex.invalid/q', {quint_sha!r}, 'quint')"
+            ),
+            (
+                "e_pin = ArtifactPin('rust-evaluator', 'v0.8.0', Platform.LINUX_X86_64, "
+                f"'https://ex.invalid/e', {eval_sha!r}, 'eval.tar.gz')"
+            ),
+            (
+                "pins = PinSet.create("
+                "quint_version='0.35.0', quint={Platform.LINUX_X86_64: q_pin}, "
+                "evaluator_version='v0.8.0', evaluator={Platform.LINUX_X86_64: e_pin})"
+            ),
+            (
+                "rt = Runtime(Platform.LINUX_X86_64, "
+                f"pathlib.Path({str(cache_dir)!r}), "
+                "FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes}), "
+                "FakeProcessRunner(), pins=pins, async_process_runner=AsyncProcessRunner())"
+            ),
+            "async def _main() -> int:",
+            "    return await cli_module.run_command_async(",
+            (
+                f"        lambda ctx: run_quint(pathlib.Path({str(project)!r}), "
+                "['--flag', 'arg1'], rt, command_context=ctx),"
+            ),
+            "        command_label='Quint',",
+            "    )",
+            f"sys.exit(anyio.run(_main, backend={anyio_backend!r}))",
+        ]
     )
 
     env = os.environ.copy()
     env["AMBIENT_LEAK"] = "should-not-leak"
     env["QUINT_HOME"] = "/should/not/leak"
-    completed = _subprocess.run(
+    completed = await anyio.run_process(
         [sys.executable, "-c", driver],
+        input=raw_stdin,
         env=env,
-        capture_output=True,
         check=False,
     )
 
     expected_rc = 7
     assert completed.returncode == expected_rc, completed.stderr
-    assert completed.stdout == b"args:--flag arg1\n"
-    assert completed.stderr == b"err-out\n"
+    assert completed.stdout == b"args:--flag arg1\n" + raw_stdin
+    assert completed.stderr == raw_stderr
     assert list(project.iterdir()) == []
     rt, _, _ = _make_runtime(tmp_path)
-    assert run_quint(project, ["--version"], rt) == 0
+    assert await run_quint(project, ["--version"], rt) == 0
 
 
 # ----------------------------------------------------------- `check` tests ---

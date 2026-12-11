@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Quint invocation helpers following decision 0011's isolated child-environment contract."""
 
+import contextlib
 import json
 import os
 import signal
@@ -9,10 +10,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import anyio
+
 from smolquint.async_process import AsyncProcessRunnerProtocol
+from smolquint.command import CommandContext
 from smolquint.config import SpecTestTarget
 from smolquint.errors import ToolExecutionError
-from smolquint.process import ProcessRequest, ProcessResult, ProcessRunner, StdioMode
+from smolquint.process import ProcessRequest, ProcessResult, StdioMode
 
 DEFAULT_TYPECHECK_TIMEOUT_SECONDS = 120.0
 DEFAULT_TEST_TIMEOUT_SECONDS = 120.0
@@ -415,44 +419,83 @@ async def run_spec_test(
         return _interpret_test_report(target=target, result=result, out_json=out_json)
 
 
-def run_quint_passthrough(
+def _build_passthrough_request(
     *,
     toolchain: QuintToolchain,
     cwd: Path,
     args: Sequence[str],
-    runner: ProcessRunner,
+    scratch: str,
+    timeout_seconds: float | None,
+) -> ProcessRequest:
+    """Create isolated scratch dirs and build the inherited-stdio passthrough ProcessRequest."""
+    scratch_root = Path(scratch)
+    home_dir = scratch_root / "home"
+    tmp_dir = scratch_root / "tmp"
+    home_dir.mkdir()
+    tmp_dir.mkdir()
+
+    env = build_quint_env(
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        quint_home=toolchain.quint_home,
+        extra_env=collect_passthrough_env(),
+    )
+    return ProcessRequest(
+        argv=(normalize_path(toolchain.binary), *args),
+        cwd=cwd.resolve(),
+        env=env,
+        timeout_seconds=timeout_seconds,
+        stdio=StdioMode.INHERIT,
+    )
+
+
+async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match check helpers.
+    *,
+    toolchain: QuintToolchain,
+    cwd: Path,
+    args: Sequence[str],
+    runner: AsyncProcessRunnerProtocol,
+    command_context: CommandContext | None = None,
     timeout_seconds: float | None = None,
 ) -> int:
     """Run the pinned Quint binary with inherited stdio and isolated environment."""
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        scratch_root = Path(scratch)
-        home_dir = scratch_root / "home"
-        tmp_dir = scratch_root / "tmp"
-        home_dir.mkdir()
-        tmp_dir.mkdir()
-
-        env = build_quint_env(
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
-            quint_home=toolchain.quint_home,
-            extra_env=collect_passthrough_env(),
-        )
-        request = ProcessRequest(
-            argv=(normalize_path(toolchain.binary), *args),
-            cwd=cwd.resolve(),
-            env=env,
+        request = _build_passthrough_request(
+            toolchain=toolchain,
+            cwd=cwd,
+            args=args,
+            scratch=scratch,
             timeout_seconds=timeout_seconds,
-            stdio=StdioMode.INHERIT,
         )
-        result = runner.run(request)
+        if command_context is not None:
+            await command_context.settle_signals()
 
-    if result.timed_out:
+        returncode = -1
+        timed_out = False
+        async with runner.start(request) as proc:
+            forward_ctx = (
+                command_context.forward_signals_to(proc.send_signal)
+                if command_context is not None
+                else contextlib.nullcontext()
+            )
+            with forward_ctx:
+                if timeout_seconds is not None:
+                    with anyio.move_on_after(timeout_seconds) as wait_scope:
+                        returncode = await proc.wait()
+                    timed_out = wait_scope.cancelled_caught
+                else:
+                    returncode = await proc.wait()
+                term_result = await proc.terminate()
+                if command_context is not None:
+                    await command_context.settle_signals()
+
+    if timed_out or term_result.timed_out:
         detail = (
             f"quint timed out after {timeout_seconds:g}s"
             if timeout_seconds is not None
             else "quint timed out"
         )
         raise ToolExecutionError(detail)
-    if result.returncode < 0:
-        return SIGNAL_EXIT_OFFSET + (-result.returncode)
-    return result.returncode
+    if returncode < 0:
+        return SIGNAL_EXIT_OFFSET + (-returncode)
+    return returncode

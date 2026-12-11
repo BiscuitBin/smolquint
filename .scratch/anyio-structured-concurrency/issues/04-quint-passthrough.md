@@ -8,9 +8,9 @@
 
 **Status:** ready-for-agent
 
-- [ ] `smolquint quint` runs through the command boundary on the async runner with inherited stdio, and stdin, stdout and stderr pass through byte for byte
-- [ ] SIGINT, SIGTERM and SIGHUP are forwarded to the child group, and the exit code is 128+signal
-- [ ] The passthrough tests, including the real-signal ones, pass on both backends
-- [ ] The Allium spec was updated before the code and `just spec-gate` passes
+- [x] `smolquint quint` runs through the command boundary on the async runner with inherited stdio, and stdin, stdout and stderr pass through byte for byte
+- [x] SIGINT, SIGTERM and SIGHUP are forwarded to the child group, and the exit code is 128+signal
+- [x] The passthrough tests, including the real-signal ones, pass on both backends
+- [x] The Allium spec was updated before the code and `just spec-gate` passes
 - [ ] `just check` passes on both backends (asyncio and trio) with the 95% coverage floor, and CI's six gate legs are green
-- [ ] The PR body maps every removed or rewritten test to the test that replaces it
+- [x] The PR body maps every removed or rewritten test to the test that replaces it

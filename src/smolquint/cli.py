@@ -435,15 +435,17 @@ def init_command() -> None:
 @app.command("quint", cls=_PassthroughCommand)
 def quint_command(ctx: typer.Context) -> None:
     """Run the pinned Quint binary with isolated QUINT_HOME and arguments passed through."""
-    try:
-        runtime = _build_runtime()
-        exit_code = run_quint(Path.cwd(), ctx.args, runtime)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    cwd = Path.cwd()
+    args = list(ctx.args)
 
-    if exit_code != 0:
-        raise typer.Exit(code=exit_code)
+    async def _run(command_ctx: CommandContext) -> None:
+        runtime = _build_runtime()
+        exit_code = await run_quint(cwd, args, runtime, command_context=command_ctx)
+        await command_ctx.settle_signals()
+        if exit_code != 0:
+            raise typer.Exit(code=exit_code)
+
+    run_command(_run, command_label="Quint")
 
 
 def _echo_spec_result(item: TypecheckSpecResult) -> None:

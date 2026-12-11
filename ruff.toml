@@ -52,9 +52,6 @@ ban-relative-imports = "all"
 "src/smolquint/verify.py" = [
   "TID251", # Legacy time.sleep supervision loops; removed by ticket 06.
 ]
-"tests/test_quint.py" = [
-  "TID251", # Legacy subprocess signal-passthrough test harness; removed by ticket 04.
-]
 "tests/test_doctor.py" = [
   "TID251", # Legacy subprocess doctor test harness; removed by ticket 05.
 ]
