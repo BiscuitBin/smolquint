@@ -99,7 +99,11 @@ def _install_fake_runtime_hook() -> None:
         import smolquint
         import smolquint.cli as cli_module
         from smolquint.cache import resolve_cache_dir
-        from smolquint.fakes import FakeDownloader, FakeProcessRunner
+        from smolquint.fakes import (
+            FakeAsyncProcessRunner,
+            FakeDownloader,
+            FakeProcessRunner,
+        )
         from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
         from smolquint.process import ProcessRequest, ProcessResult
         from smolquint.workflows import Runtime
@@ -164,6 +168,7 @@ def _install_fake_runtime_hook() -> None:
     state: dict[str, object] = {
         "downloader": None,
         "runner": None,
+        "async_runner": None,
     }
 
     def fake_handler(request: ProcessRequest) -> ProcessResult:
@@ -198,13 +203,16 @@ def _install_fake_runtime_hook() -> None:
         eval_pin = pins.evaluator_for(fake_platform)
         downloader = FakeDownloader(payloads={pin.url: payload, eval_pin.url: eval_payload})
         runner = FakeProcessRunner(fake_handler)
+        async_runner = FakeAsyncProcessRunner(fake_handler)
         state["downloader"] = downloader
         state["runner"] = runner
+        state["async_runner"] = async_runner
         return Runtime(
             platform=fake_platform,
             cache_dir=resolve_cache_dir(),
             downloader=downloader,
             process_runner=runner,
+            async_process_runner=async_runner,
             pins=pins,
         )
 
@@ -213,23 +221,25 @@ def _install_fake_runtime_hook() -> None:
     def _record_trace() -> None:
         downloader = state["downloader"]
         runner = state["runner"]
+        async_runner = state["async_runner"]
         download_urls = (
             [call.url for call in downloader.calls]
             if isinstance(downloader, FakeDownloader)
             else []
         )
-        process_calls = (
-            [
-                {
-                    "argv": list(call.argv),
-                    "cwd": str(call.cwd) if call.cwd is not None else None,
-                    "env_keys": sorted(call.env) if call.env is not None else [],
-                }
-                for call in runner.calls
-            ]
-            if isinstance(runner, FakeProcessRunner)
-            else []
-        )
+        recorded_calls: list[ProcessRequest] = []
+        if isinstance(runner, FakeProcessRunner):
+            recorded_calls.extend(runner.calls)
+        if isinstance(async_runner, FakeAsyncProcessRunner):
+            recorded_calls.extend(async_runner.calls)
+        process_calls = [
+            {
+                "argv": list(call.argv),
+                "cwd": str(call.cwd) if call.cwd is not None else None,
+                "env_keys": sorted(call.env) if call.env is not None else [],
+            }
+            for call in recorded_calls
+        ]
         record = {
             "smolquint_file": str(Path(smolquint.__file__).resolve()),
             "sys_prefix": str(Path(sys.prefix).resolve()),

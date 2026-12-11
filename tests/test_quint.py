@@ -21,7 +21,7 @@ from smolquint.errors import (
     ToolExecutionError,
     UnsupportedPlatformError,
 )
-from smolquint.fakes import FakeDownloader, FakeProcessRunner
+from smolquint.fakes import FakeAsyncProcessRunner, FakeDownloader, FakeProcessRunner
 from smolquint.pins import ArtifactPin, PinSet, Platform
 from smolquint.process import ProcessRequest, ProcessResult, StdioMode
 from smolquint.workflows import Runtime, run_quint
@@ -107,6 +107,7 @@ def _make_runtime(
     *,
     download_errors: dict[str, Exception] | None = None,
     process_runner: FakeProcessRunner | None = None,
+    async_process_runner: FakeAsyncProcessRunner | None = None,
     platform: Platform = Platform.LINUX_X86_64,
 ) -> tuple[Runtime, FakeDownloader, FakeProcessRunner]:
     pins = _test_pin_set()
@@ -117,11 +118,13 @@ def _make_runtime(
         errors=download_errors,
     )
     runner = process_runner or FakeProcessRunner()
+    async_runner = async_process_runner or FakeAsyncProcessRunner()
     runtime = Runtime(
         platform=platform,
         cache_dir=tmp_path / "user-cache",
         downloader=downloader,
         process_runner=runner,
+        async_process_runner=async_runner,
         pins=pins,
     )
     return runtime, downloader, runner
@@ -286,7 +289,8 @@ def test_passthrough_env_allowlist_and_controlled_overrides(
     for key, value in (*allowed_values.items(), *forbidden_values.items()):
         monkeypatch.setenv(key, value)
 
-    runtime, _, proc_runner = _make_runtime(tmp_path)
+    async_runner = FakeAsyncProcessRunner()
+    runtime, _, proc_runner = _make_runtime(tmp_path, async_process_runner=async_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     res_quint = _cli_runner().invoke(cli_module.app, ["quint", "--version"], prog_name="smolquint")
@@ -304,7 +308,7 @@ def test_passthrough_env_allowlist_and_controlled_overrides(
     # Captured `smolquint check` must NOT inherit terminal/locale vars.
     res_check = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
     assert res_check.exit_code == 0
-    check_env = proc_runner.calls[1].env
+    check_env = async_runner.calls[0].env
     assert check_env is not None
     assert set(check_env) == {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
 
@@ -585,9 +589,10 @@ def test_cli_check_runs_configured_quint_tests_after_typechecking(
             )
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    runtime, downloader, proc_runner = _make_runtime(
+    async_runner = FakeAsyncProcessRunner(handle)
+    runtime, downloader, _proc_runner = _make_runtime(
         tmp_path,
-        process_runner=FakeProcessRunner(handle),
+        async_process_runner=async_runner,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
@@ -603,8 +608,8 @@ def test_cli_check_runs_configured_quint_tests_after_typechecking(
     assert len(downloader.calls) == EXPECTED_TWO_DOWNLOADS
 
     expected_calls = 2
-    assert len(proc_runner.calls) == expected_calls
-    tc_call, test_call = proc_runner.calls
+    assert len(async_runner.calls) == expected_calls
+    tc_call, test_call = async_runner.calls
     assert tc_call.argv[1] == "typecheck"
     assert test_call.argv[1] == "test"
     assert "--main=counter" in test_call.argv
@@ -671,14 +676,15 @@ def test_cli_check_names_every_failing_spec_test_and_continues_across_targets(
         )
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    runtime, _, proc_runner = _make_runtime(tmp_path, process_runner=FakeProcessRunner(handle))
+    async_runner = FakeAsyncProcessRunner(handle)
+    runtime, _, _ = _make_runtime(tmp_path, async_process_runner=async_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
 
     expected_calls = 3
     assert result.exit_code == 1
-    assert len(proc_runner.calls) == expected_calls
+    assert len(async_runner.calls) == expected_calls
     assert "PASS specs/counter.qnt" in result.stdout
     assert "PASS test passing-suite (1 passed)" in result.stdout
     assert "FAIL test failing-suite" in result.stderr
@@ -700,14 +706,15 @@ def test_cli_check_skips_tests_when_typechecking_fails(
     def handle(_request: ProcessRequest) -> ProcessResult:
         return ProcessResult(returncode=1, stdout="", stderr="Error [QNT000]: type error")
 
-    runtime, _, proc_runner = _make_runtime(tmp_path, process_runner=FakeProcessRunner(handle))
+    async_runner = FakeAsyncProcessRunner(handle)
+    runtime, _, _ = _make_runtime(tmp_path, async_process_runner=async_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
 
     assert result.exit_code == 1
-    assert len(proc_runner.calls) == 1
-    assert proc_runner.calls[0].argv[1] == "typecheck"
+    assert len(async_runner.calls) == 1
+    assert async_runner.calls[0].argv[1] == "typecheck"
 
 
 def test_cli_check_fails_before_downloading_when_test_spec_file_is_missing(
@@ -725,7 +732,8 @@ def test_cli_check_fails_before_downloading_when_test_spec_file_is_missing(
     )
     monkeypatch.chdir(project)
 
-    runtime, downloader, proc_runner = _make_runtime(tmp_path)
+    async_runner = FakeAsyncProcessRunner()
+    runtime, downloader, _ = _make_runtime(tmp_path, async_process_runner=async_runner)
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
@@ -733,7 +741,7 @@ def test_cli_check_fails_before_downloading_when_test_spec_file_is_missing(
     assert result.exit_code == 1
     assert "specs/missing_test.qnt" in result.stderr
     assert downloader.calls == []
-    assert proc_runner.calls == []
+    assert async_runner.calls == []
 
 
 def _contract_error_response(request: ProcessRequest) -> ProcessResult:
@@ -815,16 +823,17 @@ def test_cli_check_reports_test_tool_and_out_json_contract_errors(
     (project / CONFIG_FILENAME).write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
     monkeypatch.chdir(project)
 
-    runtime, _, proc_runner = _make_runtime(
+    async_runner = FakeAsyncProcessRunner(_contract_error_response)
+    runtime, _, _ = _make_runtime(
         tmp_path,
-        process_runner=FakeProcessRunner(_contract_error_response),
+        async_process_runner=async_runner,
     )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
 
     result = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
 
     assert result.exit_code == 1
-    assert len(proc_runner.calls) == 1 + len(cases)
+    assert len(async_runner.calls) == 1 + len(cases)
     for name in cases:
         assert f"FAIL test {name}" in result.stderr
     assert "no tests matched" in result.stderr

@@ -1,0 +1,79 @@
+# Copyright 2026 Steven Cutting
+"""Shared command-scope context and cancellation error for the CLI AnyIO boundary."""
+
+import contextlib
+import signal
+from collections.abc import Callable, Iterator
+
+HANDLED_SIGNALS: tuple[signal.Signals, ...] = (
+    signal.SIGINT,
+    signal.SIGTERM,
+    signal.SIGHUP,
+)
+
+
+class CommandCancelledError(BaseException):
+    """Raised by the command boundary when a handled OS signal cancels the command scope."""
+
+    def __init__(
+        self,
+        sig: signal.Signals,
+        *,
+        command_label: str,
+        check_id: str | None = None,
+    ) -> None:
+        """Record the signal, command label, and optional active check identifier."""
+        self.sig = sig
+        self.signal_name = sig.name
+        self.command_label = command_label
+        self.check_id = check_id
+        if check_id is not None:
+            message = f"{command_label} interrupted by {sig.name} during {check_id}."
+        else:
+            message = f"{command_label} interrupted by {sig.name}."
+        super().__init__(message)
+
+
+class CommandContext:
+    """Per-command state shared between the CLI signal-receiver task and the command body."""
+
+    def __init__(self) -> None:
+        """Initialize an empty command context with no active check or signal forwarder."""
+        self._active_check_id: str | None = None
+        self._signal_forwarder: Callable[[signal.Signals], None] | None = None
+
+    @property
+    def active_check_id(self) -> str | None:
+        """Return the identifier of the check currently executing, if any."""
+        return self._active_check_id
+
+    @contextlib.contextmanager
+    def check_context(self, check_id: str) -> Iterator[None]:
+        """Record `check_id` as active so a cancelling signal names the interrupted check."""
+        previous = self._active_check_id
+        self._active_check_id = check_id
+        try:
+            yield
+        finally:
+            self._active_check_id = previous
+
+    @contextlib.contextmanager
+    def forward_signals_to(
+        self,
+        forwarder: Callable[[signal.Signals], None],
+    ) -> Iterator[None]:
+        """Forward handled OS signals to `forwarder` instead of cancelling the command scope."""
+        previous = self._signal_forwarder
+        self._signal_forwarder = forwarder
+        try:
+            yield
+        finally:
+            self._signal_forwarder = previous
+
+    def forward_signal(self, sig: signal.Signals) -> bool:
+        """Dispatch `sig` to the active forwarder if installed; return True if forwarded."""
+        forwarder = self._signal_forwarder
+        if forwarder is None:
+            return False
+        forwarder(sig)
+        return True

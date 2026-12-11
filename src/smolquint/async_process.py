@@ -453,6 +453,9 @@ class AsyncManagedProcess(Protocol):
 class AsyncProcessRunnerProtocol(Protocol):
     """Async seam for executing one-shot and scope-owned external processes."""
 
+    def thread_limiter(self) -> anyio.CapacityLimiter:
+        """Return this runner's lazily created CapacityLimiter inside the active event loop."""
+
     async def run(self, request: ProcessRequest) -> ProcessResult:
         """Execute `request` and return its exit code and (when captured) output."""
 

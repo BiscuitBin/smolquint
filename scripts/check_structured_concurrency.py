@@ -479,7 +479,7 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
             self._add(
                 node,
                 "SC006",
-                f"{ALLOWED_RUN_PATH} may contain at most one `anyio.run` call (decision 0024)",
+                f"{ALLOWED_RUN_PATH} must contain exactly one `anyio.run` call (decision 0024)",
             )
         if any(kw.arg is None for kw in node.keywords):
             self._add(
@@ -585,6 +585,15 @@ class _ConcurrencyVisitor(ast.NodeVisitor):
             self._check_cancel_scope_call(node, call_name)
 
         self.generic_visit(node)
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self.generic_visit(node)
+        if self._allow_anyio_run and self._cli_run_count == 0:
+            self._add(
+                node,
+                "SC006",
+                f"{ALLOWED_RUN_PATH} must contain exactly one `anyio.run` call (decision 0024)",
+            )
 
 
 def check_file(

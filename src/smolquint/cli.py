@@ -2,13 +2,18 @@
 """Command-line interface for smolquint."""
 
 import contextlib
-from collections.abc import Sequence
+import functools
+import signal
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn, TypeVar
 
+import anyio
+import anyio.abc
 import typer
 
 import smolquint
+from smolquint.command import HANDLED_SIGNALS, CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, STARTER_SPEC_RELPATH, init_project
 from smolquint.doctor import (
     DoctorRuntime,
@@ -20,7 +25,7 @@ from smolquint.doctor import (
 from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, PinSet
 from smolquint.process import CancellationError, cancellation_scope
-from smolquint.quint import SpecTestResult, TypecheckSpecResult
+from smolquint.quint import SIGNAL_EXIT_OFFSET, SpecTestResult, TypecheckSpecResult
 from smolquint.split import (
     VerifyJoinReport,
     VerifyPart,
@@ -36,6 +41,7 @@ from smolquint.verify import (
     VerifyReport,
 )
 from smolquint.workflows import (
+    CheckReport,
     Runtime,
     default_runtime,
     run_check,
@@ -43,6 +49,8 @@ from smolquint.workflows import (
     run_verify,
     run_verify_join,
 )
+
+_T = TypeVar("_T")
 
 app = typer.Typer(name="smolquint", no_args_is_help=True, add_completion=False)
 verify_app = typer.Typer(
@@ -76,6 +84,121 @@ def _build_doctor_runtime() -> DoctorRuntime:
 def _build_pin_set() -> PinSet:
     """Return the active PinSet for offline `smolquint verify join` validation."""
     return SHIPPED_PINS
+
+
+async def run_command_async(
+    body: Callable[[CommandContext], Awaitable[_T]],
+    *,
+    command_label: str,
+) -> _T:
+    """Run an async CLI command body alongside one `open_signal_receiver` task (decision 0024).
+
+    `open_signal_receiver` stays active and the watcher task stays alive across shielded teardown
+    so duplicate signals during teardown are drained (avoiding `SIG_DFL` reversion on asyncio and
+    `_redeliver_remaining()` re-raising on Trio) while preserving the first cancelling signal.
+    """
+    ctx = CommandContext()
+    received_signal: signal.Signals | None = None
+    cancelled_check_id: str | None = None
+    body_result: list[_T] = []
+    body_error: BaseException | None = None
+    command_scope_box: list[anyio.CancelScope] = []
+    scope_ready = anyio.Event()
+
+    with anyio.open_signal_receiver(*HANDLED_SIGNALS) as signals:
+        async with anyio.create_task_group() as tg:
+
+            async def _watch_signals(
+                *,
+                task_status: anyio.abc.TaskStatus[None] = anyio.TASK_STATUS_IGNORED,
+            ) -> None:
+                nonlocal received_signal, cancelled_check_id
+                task_status.started()
+                async for sig in signals:
+                    if received_signal is not None:
+                        continue
+                    if ctx.forward_signal(sig):
+                        continue
+                    received_signal = sig
+                    cancelled_check_id = ctx.active_check_id
+                    await scope_ready.wait()
+                    command_scope_box[0].cancel()
+
+            await tg.start(_watch_signals)
+            try:
+                with anyio.CancelScope() as command_scope:
+                    command_scope_box.append(command_scope)
+                    scope_ready.set()
+                    body_result.append(await body(ctx))
+            except BaseException as exc:
+                if isinstance(exc, anyio.get_cancelled_exc_class()):
+                    raise
+                body_error = exc
+            tg.cancel_scope.cancel()
+
+    if received_signal is not None:
+        cancel_exc = CommandCancelledError(
+            received_signal,
+            command_label=command_label,
+            check_id=cancelled_check_id,
+        )
+        if body_error is not None:
+            raise cancel_exc from body_error
+        raise cancel_exc
+    if body_error is not None:
+        raise body_error
+    return body_result[0]
+
+
+def handle_command_cancelled(
+    exc: CommandCancelledError,
+    *,
+    cancel_exit_code: int | None = None,
+    on_cancel: Callable[[], None] | None = None,
+) -> NoReturn:
+    """Map a signal-driven `CommandCancelledError` to its CLI stderr message and `typer.Exit`."""
+    if on_cancel is not None:
+        on_cancel()
+    typer.echo(f"Error: {exc}", err=True)
+    exit_code = SIGNAL_EXIT_OFFSET + int(exc.sig) if cancel_exit_code is None else cancel_exit_code
+    raise typer.Exit(code=exit_code) from exc
+
+
+def run_command(  # noqa: PLR0913  Explicit command-boundary options avoid config indirection.
+    body: Callable[[CommandContext], Awaitable[_T]],
+    *,
+    command_label: str,
+    error_exit_code: int = 1,
+    cancel_exit_code: int | None = None,
+    on_cancel: Callable[[], None] | None = None,
+    keyboard_interrupt_label: str | None = None,
+) -> _T:
+    """Single CLI AnyIO boundary running `body` on `asyncio` with signal and error mapping."""
+    try:
+        return anyio.run(
+            functools.partial(run_command_async, body, command_label=command_label),
+            backend="asyncio",
+        )
+    except SmolquintError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=error_exit_code) from exc
+    except CommandCancelledError as exc:
+        handle_command_cancelled(
+            exc,
+            cancel_exit_code=cancel_exit_code,
+            on_cancel=on_cancel,
+        )
+    except KeyboardInterrupt as exc:
+        if on_cancel is not None:
+            on_cancel()
+        label = command_label if keyboard_interrupt_label is None else keyboard_interrupt_label
+        typer.echo(f"Error: {label} interrupted.", err=True)
+        exit_code = (
+            SIGNAL_EXIT_OFFSET + int(signal.SIGINT)
+            if cancel_exit_code is None
+            else cancel_exit_code
+        )
+        raise typer.Exit(code=exit_code) from exc
 
 
 def _print_version(*, requested: bool) -> None:
@@ -264,12 +387,13 @@ def _echo_test_result(item: SpecTestResult) -> None:
 @app.command("check")
 def check_command() -> None:
     """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
-    try:
+    cwd = Path.cwd()
+
+    async def _run(_ctx: CommandContext) -> CheckReport:
         runtime = _build_runtime()
-        report = run_check(Path.cwd(), runtime)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        return await run_check(cwd, runtime)
+
+    report = run_command(_run, command_label="Check")
 
     for item in report.specs:
         _echo_spec_result(item)

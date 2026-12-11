@@ -888,6 +888,11 @@ def test_ast_gate_avoids_false_positives_for_unrelated_cancellable_and_anyio_cla
         ),
         (
             "src/smolquint/cli.py",
+            "def entrypoint() -> None:\n    pass\n",
+            "SC006",
+        ),
+        (
+            "src/smolquint/cli.py",
             "import anyio\ndef f() -> object:\n    return anyio.run\n",
             "SC006",
         ),

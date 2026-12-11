@@ -118,17 +118,19 @@
 --     hardware virtualization available, and refuses clearly otherwise so later
 --     Studio commands can reuse it directly.
 --   - Structured concurrency contract (decision 0024): every async CLI command
---     enters one `anyio.run` event loop in `cli.py` (asyncio in production,
---     tested on both asyncio and trio), owns every child process in a scope
---     with shielded time-bounded process-group teardown, handles signals via
---     one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` task per command,
---     uses task groups under deadline scopes for waiting, runs blocking disk
---     work in limited `anyio.to_thread.run_sync` workers never abandoned on
---     cancel (with non-blocking cancellable `flock` back-off for artifact
---     locks), keeps pure logic synchronous, provides an async process core
+--     enters the single `run_command` boundary (`anyio.run(..., backend="asyncio")`)
+--     in `cli.py` (tested on both asyncio and trio), owns every child process
+--     in a scope with shielded time-bounded process-group teardown, keeps one
+--     `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` active across execution
+--     and teardown, uses task groups under deadline scopes for waiting, runs
+--     blocking disk work (and transitional synchronous cache calls in `check`)
+--     in limited `anyio.to_thread.run_sync` workers never abandoned on cancel
+--     (with non-blocking cancellable `flock` back-off once the cache migrates),
+--     keeps pure logic synchronous, provides an async process core
 --     (`AsyncProcessRunner`, `AsyncManagedProcess`, async `owns_tcp_port` via
 --     `/proc` or time-bounded AnyIO `lsof`, and `FakeAsyncProcessRunner`)
---     beside the unchanged sync runner during migration, and preserves
+--     beside the unchanged sync runner during migration, runs `smolquint check`
+--     async end to end through `run_command` on the async runner, and preserves
 --     sequential checks, exit codes, messages, and receipts.
 --
 -- Excludes
@@ -228,6 +230,7 @@ enum CheckOutcome {
     | download_failed
     | checksum_mismatch
     | archive_error
+    | interrupted
 }
 
 enum VerifyCheckKind { instance | canary | witness | mutant }
@@ -1197,11 +1200,15 @@ rule CheckPassesWhenAllSpecsAndTestsPass {
     @guidance
         -- Runs `quint typecheck` for every configured spec, then runs
         -- `quint test --out <fresh.json>` for every configured `[[tests]]`
-        -- target using the same cleared child environment (`PATH`, `HOME`,
-        -- `TMPDIR`, and the project's pre-populated `QUINT_HOME`). Subsequent
-        -- runs with valid cached tools — including across installation routes
-        -- — reuse the per-user cache completely offline without downloading
-        -- again.
+        -- target sequentially through the `cli.py` `run_command` AnyIO
+        -- boundary on `AsyncProcessRunner`, using the same cleared child
+        -- environment (`PATH`, `HOME`, `TMPDIR`, and the project's
+        -- pre-populated `QUINT_HOME`). Until the cache migrates onto AnyIO,
+        -- tool-cache setup runs through `anyio.to_thread.run_sync` with the
+        -- runner's `CapacityLimiter` and is never abandoned on cancel.
+        -- Subsequent runs with valid cached tools — including across
+        -- installation routes — reuse the per-user cache completely offline
+        -- without downloading again.
 }
 
 rule CheckFailsAndReportsEverySpecResult {
@@ -1284,6 +1291,29 @@ rule CheckFailsAndReportsEveryTestResult {
         -- malformed `--out`, non-testing stage, zero matched tests, launch
         -- error, timeout, or signal exit is reported as a tool error against
         -- that target, exiting 1.
+}
+
+rule CheckInterruptedStopsChildGroup {
+    when: OperatorInterruptsCheck(operator, project)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    ensures: CheckInvocation.created(
+        operator: operator,
+        install_route: operator.install_route,
+        project: project,
+        outcome: interrupted,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Runs through the `cli.py` `run_command` AnyIO boundary with one
+        -- `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` kept active across
+        -- both execution and teardown. When a signal arrives, the receiver
+        -- cancels the command scope, allows shielded time-bounded
+        -- process-group teardown (`SIGTERM` -> `SIGKILL`) to finish for any
+        -- active Quint child process group and awaits any in-flight limited
+        -- `to_thread` cache worker without abandoning it, writes
+        -- `Error: Check interrupted by <SIG>.` to stderr, and exits with
+        -- `128 + signal` (`130`/`143`/`129`).
 }
 
 rule RunQuintPassthroughSucceeds {
@@ -2510,9 +2540,11 @@ rule StartCancelScopedAsyncCommand {
 
     @guidance
         -- `check`, `doctor`, `verify`, `verify --part`, and `verify join`
-        -- enter one `anyio.run(..., backend="asyncio")` boundary in `cli.py`
-        -- with one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` task that
-        -- cancels the command scope on signal delivery.
+        -- enter the single `run_command` boundary (`anyio.run(..., backend="asyncio")`)
+        -- in `cli.py` (tested via `run_command_async` on both `asyncio` and
+        -- `trio`), keeping one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)`
+        -- active across both execution and shielded teardown and cancelling
+        -- the command scope on signal delivery.
 }
 
 rule StartPassthroughAsyncCommand {
@@ -2914,6 +2946,7 @@ surface CliCommands {
         OperatorCheckDownloadFails(operator, project, cache)
         OperatorCheckChecksumFails(operator, project, cache)
         OperatorCheckArchiveFails(operator, project, eval_cache)
+        OperatorInterruptsCheck(operator, project)
         OperatorQuintDownloadFails(operator, project, cache)
         OperatorQuintChecksumFails(operator, project, cache)
         OperatorQuintArchiveFails(operator, project, eval_cache)
@@ -3141,20 +3174,25 @@ surface CliCommands {
         -- virtualization.
 
     @guarantee StructuredConcurrencyContract
-        -- Every async CLI command enters `anyio.run` once in `cli.py`
-        -- (`backend="asyncio"` in production, tested on both `asyncio` and
-        -- `trio`), owns every child process group in an `async with` scope
-        -- with shielded time-bounded `os.killpg` SIGTERM-then-SIGKILL
-        -- teardown, handles `SIGINT`/`SIGTERM`/`SIGHUP` via one
-        -- `open_signal_receiver` task per command (cancelling the command
-        -- scope for `verify`/`join` with exit 3 and forwarding to the child
-        -- process group for `quint` passthrough with exit 128+signal), uses
-        -- task groups under deadline scopes for waiting and supervision, runs
-        -- blocking disk work in limited `anyio.to_thread.run_sync` workers
-        -- never abandoned on cancel (with cancellable non-blocking `flock`
-        -- back-off for artifact locks), keeps pure logic synchronous, and
-        -- preserves sequential checks, exit codes, messages, and receipts
-        -- (decision 0024).
+        -- Every async CLI command enters the single `run_command` boundary in
+        -- `cli.py` (enforced by the AST gate to contain exactly one `anyio.run`
+        -- call with literal `backend="asyncio"`, tested via `run_command_async`
+        -- on both `asyncio` and `trio`), owns every child process group in an
+        -- `async with` scope with shielded time-bounded `os.killpg`
+        -- SIGTERM-then-SIGKILL teardown, keeps one `open_signal_receiver`
+        -- active across execution and teardown (`SIGINT`/`SIGTERM`/`SIGHUP`:
+        -- cancelling the command scope for `check` with exit 128+signal and
+        -- `Error: Check interrupted by <SIG>.`, for `verify`/`join` with exit
+        -- 3 and active check id, and forwarding to the child process group for
+        -- `quint` passthrough with exit 128+signal), uses task groups under
+        -- deadline scopes for waiting and supervision, runs blocking disk work
+        -- (and `check`'s transitional synchronous cache access until cache
+        -- migration) in limited `anyio.to_thread.run_sync` workers taking the
+        -- `CapacityLimiter` from the async runner and never abandoned on
+        -- cancel (with cancellable non-blocking `flock` back-off for artifact
+        -- locks once migrated), keeps pure logic synchronous, and preserves
+        -- sequential checks, exit codes, messages, and receipts (decisions
+        -- 0024, 0027).
 
     @guarantee AsyncProcessCoreContract
         -- The async process seam (`AsyncProcessRunner` and `AsyncManagedProcess`)
