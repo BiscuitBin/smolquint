@@ -6,7 +6,7 @@
 
 **Blocked by:** 02 (Async process core)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] `cli.py` has one `run_command` boundary that calls `anyio.run` once with `backend="asyncio"`, runs the signal-receiver task, and maps cancellation to the existing exit codes and messages; nothing else calls `anyio.run`
 - [x] `smolquint check` runs async end to end on the async runner, with output, exit codes and messages unchanged
