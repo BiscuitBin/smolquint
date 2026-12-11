@@ -22,9 +22,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # `gate` runs the full `just check` on Linux (Python 3.11 floor and 3.14
-# default) and Apple Silicon macOS (Python 3.14), delegating all setup to
-# `just initialize` and keeping zero check logic in CI. `check` summarises
-# every needed job so branch protection names `check` alone.
+# default) and Apple Silicon macOS (Python 3.14), split into separate `asyncio`
+# and `trio` jobs (six legs total), delegating all setup to `just initialize`
+# and keeping zero check logic in CI. `check` summarises every needed job so
+# branch protection names `check` alone.
 jobs:
   gate:
     name: gate
@@ -34,10 +35,22 @@ jobs:
         include:
           - os: ubuntu-latest
             python-version: '3.11'
+            backend: asyncio
+          - os: ubuntu-latest
+            python-version: '3.11'
+            backend: trio
           - os: ubuntu-latest
             python-version: '3.14'
+            backend: asyncio
+          - os: ubuntu-latest
+            python-version: '3.14'
+            backend: trio
           - os: macos-latest
             python-version: '3.14'
+            backend: asyncio
+          - os: macos-latest
+            python-version: '3.14'
+            backend: trio
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -49,7 +62,9 @@ jobs:
         uses: ./.github/actions/setup
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run full check
+      - name: Run full check (${{ matrix.backend }})
+        env:
+          SMOLQUINT_ANYIO_BACKEND: ${{ matrix.backend }}
         run: just check
 
   # The single required status check for `main`. `if: always()` ensures it runs

@@ -2,6 +2,7 @@
 """Tests for the per-user tool cache, checksum verification, recovery, and containment."""
 
 import fcntl
+import gzip
 import hashlib
 import io
 import os
@@ -327,7 +328,10 @@ def test_cached_binary_without_exec_bit_reports_corrupt_and_restores_mode(tmp_pa
 def _build_tar_gz(entries: list[tuple[tarfile.TarInfo, bytes | None]]) -> bytes:
     """Create an in-memory gzipped tar archive from explicit TarInfo entries."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for info, data in entries:
             if data is None:
                 tf.addfile(info)
@@ -1125,7 +1129,10 @@ def test_cache_archive_extraction_edge_cases(
 
     # 2. Archive containing `.` root member extracts cleanly (skips `.`).
     dot_buf = io.BytesIO()
-    with tarfile.open(fileobj=dot_buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=dot_buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         dot_info = tarfile.TarInfo(name=".")
         dot_info.type = tarfile.DIRTYPE
         tf.addfile(dot_info)
@@ -1146,7 +1153,10 @@ def test_cache_archive_extraction_edge_cases(
 
     # 3. Archive overwriting an extracted symlink entry with a regular file raises ArchiveError.
     sym_buf = io.BytesIO()
-    with tarfile.open(fileobj=sym_buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=sym_buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         sym_info = tarfile.TarInfo(name="alias")
         sym_info.type = tarfile.SYMTYPE
         sym_info.linkname = "quint_evaluator"

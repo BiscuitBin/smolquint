@@ -57,3 +57,4 @@ Add the new record to the index below.
 | [0021](0021-canary-and-witness-checks.md) | Canary and witness checks in `smolquint verify` |
 | [0022](0022-mutant-checks-and-patch-seam.md) | Mutant checks, patch header contract, and patch-applier seam |
 | [0023](0023-split-verify-and-ci-receipts.md) | Split verify across CI jobs and receipt join |
+| [0024](0024-structured-concurrency-on-anyio.md) | Structured concurrency on AnyIO, both-backend testing, and enforcement gates |

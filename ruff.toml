@@ -16,6 +16,19 @@ convention = "google"
 [lint.flake8-tidy-imports]
 ban-relative-imports = "all"
 
+[lint.flake8-tidy-imports.banned-api]
+"subprocess".msg = "Use the async process seam on anyio instead of subprocess (decision 0024)."
+"threading".msg = "Use anyio tasks or anyio.to_thread.run_sync with a capacity limiter instead of threading (decision 0024)."
+"asyncio".msg = "Use anyio instead of asyncio directly (decision 0024)."
+"concurrent.futures".msg = "Use anyio task groups or anyio.to_thread.run_sync instead of concurrent.futures (decision 0024)."
+"multiprocessing".msg = "Use the async process seam on anyio instead of multiprocessing (decision 0024)."
+"signal.signal".msg = "Use anyio.open_signal_receiver instead of signal.signal (decision 0024)."
+"time.sleep".msg = "Use anyio.sleep or cancel-scope timeouts instead of time.sleep (decision 0024)."
+"os.fork".msg = "Use the async process seam on anyio instead of os.fork (decision 0024)."
+"os.system".msg = "Use the async process seam on anyio instead of os.system (decision 0024)."
+"os.popen".msg = "Use the async process seam on anyio instead of os.popen (decision 0024)."
+"urllib.request".msg = "Use httpx2.AsyncClient behind the downloader seam instead of urllib.request (decision 0024)."
+
 [lint.per-file-ignores]
 "tests/**" = [
   "S101",   # Assertions are how pytest states the contract.
@@ -25,6 +38,73 @@ ban-relative-imports = "all"
 "scripts/**" = [
   "INP001", # Repository scripts are standalone, not an importable package.
   "S603",   # The check runner invokes fixed git and just commands without a shell.
+  "TID251", # Repository scripts under scripts/ are standalone sync tooling outside src/ and tests/.
+]
+
+# Legacy banned-API allowlist (decision 0024). Each entry names the ticket that
+# removes it; ticket 08 empties this section.
+"src/smolquint/download.py" = [
+  "TID251", # Legacy UrllibDownloader; removed by ticket 07.
+]
+"src/smolquint/process.py" = [
+  "TID251", # Legacy sync SubprocessRunner and signal machinery; removed by ticket 08.
+]
+"src/smolquint/verify.py" = [
+  "TID251", # Legacy time.sleep supervision loops; removed by ticket 06.
+]
+"tests/test_quint.py" = [
+  "TID251", # Legacy subprocess signal-passthrough test harness; removed by ticket 04.
+]
+"tests/test_doctor.py" = [
+  "TID251", # Legacy subprocess doctor test harness; removed by ticket 05.
+]
+"tests/test_canary_and_witness.py" = [
+  "TID251", # Legacy threading helper in canary/witness tests; removed by ticket 06.
+]
+"tests/test_split_verify.py" = [
+  "TID251", # Legacy subprocess helper in split-verify tests; removed by ticket 06.
+]
+"tests/test_verify.py" = [
+  "TID251", # Legacy threading/subprocess helpers in verify tests; removed by ticket 06.
+]
+"tests/test_cache.py" = [
+  "TID251", # Legacy threading lock-contention tests; removed by ticket 07.
+]
+"tests/test_seams.py" = [
+  "TID251", # Legacy UrllibDownloader/SubprocessRunner tests; removed by ticket 08 (urllib in ticket 07).
+]
+"tests/git_helpers.py" = [
+  "TID251", # Legacy subprocess git test helper; removed by ticket 08.
+]
+"tests/test_api.py" = [
+  "TID251", # Legacy subprocess import-probe tests; removed by ticket 08.
+]
+"tests/test_check_runner.py" = [
+  "TID251", # Legacy subprocess check-runner tests; removed by ticket 08.
+]
+"tests/test_cli.py" = [
+  "TID251", # Legacy subprocess CLI tests; removed by ticket 08.
+]
+"tests/test_coverage.py" = [
+  "TID251", # Legacy subprocess coverage tests; removed by ticket 08.
+]
+"tests/test_hooks.py" = [
+  "TID251", # Legacy subprocess hook tests; removed by ticket 08.
+]
+"tests/test_install_routes.py" = [
+  "TID251", # Legacy subprocess/urllib.request install-route tests; removed by ticket 08.
+]
+"tests/test_live_contract.py" = [
+  "TID251", # Legacy subprocess live-smoke contract tests; removed by ticket 08.
+]
+"tests/test_release.py" = [
+  "TID251", # Legacy subprocess release-guard tests; removed by ticket 08.
+]
+"tests/test_spec_gate.py" = [
+  "TID251", # Legacy subprocess spec-gate tests; removed by ticket 08.
+]
+"tests/test_wheel_smoke.py" = [
+  "TID251", # Legacy subprocess wheel-smoke tests; removed by ticket 08.
 ]
 
 # ruff 0.17 also formats Python blocks inside Markdown; exclude Markdown so

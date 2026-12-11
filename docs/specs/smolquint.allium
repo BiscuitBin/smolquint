@@ -117,6 +117,16 @@
 --   - Reusable Studio capability check: allows Studio only on macOS arm64 with
 --     hardware virtualization available, and refuses clearly otherwise so later
 --     Studio commands can reuse it directly.
+--   - Structured concurrency contract (decision 0024): every async CLI command
+--     enters one `anyio.run` event loop in `cli.py` (asyncio in production,
+--     tested on both asyncio and trio), owns every child process in a scope
+--     with shielded time-bounded process-group teardown, handles signals via
+--     one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` task per command,
+--     uses task groups under deadline scopes for waiting, runs blocking disk
+--     work in limited `anyio.to_thread.run_sync` workers never abandoned on
+--     cancel (with non-blocking cancellable `flock` back-off for artifact
+--     locks), keeps pure logic synchronous, and preserves sequential checks,
+--     exit codes, messages, and receipts.
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
@@ -171,6 +181,9 @@
 --     held.
 --   virtualization probe: seam reporting whether host hardware virtualization
 --     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
+--   structured concurrency boundary: the single `anyio.run` command entry point
+--     in `cli.py` and its scoped child-process, signal-receiver, wait-group,
+--     and limited worker-thread invariants (decision 0024).
 --
 -- Black box functions (pure): installed_version, format_version_line,
 -- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin,
@@ -275,6 +288,19 @@ enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
 enum OutputFormat { human | json }
 
 enum ToolCacheState { missing | valid | corrupt | error }
+
+enum AsyncBackend { asyncio | trio }
+
+enum SignalPolicy { cancel_command_scope | forward_to_process_group }
+
+enum AsyncCommandKind {
+    cmd_check
+    | cmd_quint
+    | cmd_doctor
+    | cmd_verify
+    | cmd_verify_part
+    | cmd_verify_join
+}
 
 ------------------------------------------------------------
 -- Value types
@@ -574,6 +600,61 @@ entity VerifyJoinInvocation {
     batch: VerifyReceiptBatch
     outcome: VerifyJoinOutcome
     exit_code: ExitCode
+}
+
+-- One CLI command execution running under the structured concurrency boundary
+-- (decision 0024).
+entity AsyncCommandRun {
+    operator: Operator
+    command_kind: AsyncCommandKind
+    event_loop_count: Integer
+    entrypoint_in_cli: Boolean
+    production_backend: AsyncBackend
+    signal_receiver_count: Integer
+    signal_policy: SignalPolicy
+    checks_sequential: Boolean
+    behaviour_preserved: Boolean
+}
+
+-- A child process group owned by a structured concurrency scope.
+entity ScopedChildProcess {
+    command_run: AsyncCommandRun
+    owned_by_scope: Boolean
+    own_process_group: Boolean
+    teardown_shielded: Boolean
+    teardown_time_bounded: Boolean
+    group_torn_down_on_exit: Boolean
+}
+
+-- A structured waiting or supervision block backed by a task group under a
+-- deadline cancel scope.
+entity StructuredWaitScope {
+    command_run: AsyncCommandRun
+    has_deadline_scope: Boolean
+    uses_task_group: Boolean
+    first_finish_cancels_siblings: Boolean
+}
+
+-- A blocking disk operation offloaded via `anyio.to_thread.run_sync`.
+entity WorkerThreadOperation {
+    command_run: AsyncCommandRun
+    via_to_thread: Boolean
+    has_capacity_limiter: Boolean
+    abandon_on_cancel: Boolean
+}
+
+-- A cancellable per-artifact lock wait using non-blocking `flock` back-off.
+entity ArtifactLockWait {
+    command_run: AsyncCommandRun
+    non_blocking_flock: Boolean
+    cancellable_backoff: Boolean
+}
+
+-- Pure domain logic (config, parsing, receipts, patch application) kept
+-- synchronous outside the async I/O layer.
+entity PureLogicBoundary {
+    command_run: AsyncCommandRun
+    synchronous_only: Boolean
 }
 ------------------------------------------------------------
 -- Rules
@@ -2387,6 +2468,134 @@ rule VerifyJoinInterruptedExitsToolError {
         -- `SIGTERM`, and `SIGHUP` exit 3 rather than `128 + signal`.
 }
 
+rule StartCancelScopedAsyncCommand {
+    when: OperatorStartsAsyncCommand(operator, command_kind)
+    requires:
+        command_kind = cmd_check
+        or command_kind = cmd_doctor
+        or command_kind = cmd_verify
+        or command_kind = cmd_verify_part
+        or command_kind = cmd_verify_join
+    ensures: AsyncCommandRun.created(
+        operator: operator,
+        command_kind: command_kind,
+        event_loop_count: 1,
+        entrypoint_in_cli: true,
+        production_backend: asyncio,
+        signal_receiver_count: 1,
+        signal_policy: cancel_command_scope,
+        checks_sequential: true,
+        behaviour_preserved: true
+    )
+
+    @guidance
+        -- `check`, `doctor`, `verify`, `verify --part`, and `verify join`
+        -- enter one `anyio.run(..., backend="asyncio")` boundary in `cli.py`
+        -- with one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` task that
+        -- cancels the command scope on signal delivery.
+}
+
+rule StartPassthroughAsyncCommand {
+    when: OperatorStartsAsyncCommand(operator, command_kind)
+    requires: command_kind = cmd_quint
+    ensures: AsyncCommandRun.created(
+        operator: operator,
+        command_kind: cmd_quint,
+        event_loop_count: 1,
+        entrypoint_in_cli: true,
+        production_backend: asyncio,
+        signal_receiver_count: 1,
+        signal_policy: forward_to_process_group,
+        checks_sequential: true,
+        behaviour_preserved: true
+    )
+
+    @guidance
+        -- `smolquint quint` enters one `anyio.run(..., backend="asyncio")`
+        -- boundary in `cli.py` with one `open_signal_receiver` task that
+        -- forwards `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group.
+}
+
+rule SpawnScopedChildProcess {
+    when: CommandSpawnsChildProcess(command_run)
+    requires: command_run.command_kind != cmd_verify_join
+    ensures: ScopedChildProcess.created(
+        command_run: command_run,
+        owned_by_scope: true,
+        own_process_group: true,
+        teardown_shielded: true,
+        teardown_time_bounded: true,
+        group_torn_down_on_exit: true
+    )
+
+    @guidance
+        -- Only operations that launch external processes (`check`, `quint`,
+        -- `doctor` probes, `verify`, `verify --part`) create a
+        -- `ScopedChildProcess`; every spawned child runs in its own session
+        -- and tears its process group down under a shielded, time-bounded scope.
+}
+
+rule RunStructuredWait {
+    when: CommandRunsStructuredWait(command_run)
+    requires: command_run.command_kind != cmd_verify_join
+    ensures: StructuredWaitScope.created(
+        command_run: command_run,
+        has_deadline_scope: true,
+        uses_task_group: true,
+        first_finish_cancels_siblings: true
+    )
+
+    @guidance
+        -- Operations that supervise processes or wait on readiness/time
+        -- replace polling loops with task groups under a deadline scope.
+}
+
+rule OffloadWorkerThread {
+    when: CommandOffloadsDiskWork(command_run)
+    requires: command_run.command_kind != cmd_verify_join
+    ensures: WorkerThreadOperation.created(
+        command_run: command_run,
+        via_to_thread: true,
+        has_capacity_limiter: true,
+        abandon_on_cancel: false
+    )
+
+    @guidance
+        -- Heavy blocking disk operations (SHA-256 hashing, archive extraction)
+        -- offload through `anyio.to_thread.run_sync` with an explicit non-None
+        -- `CapacityLimiter` and never `abandon_on_cancel=True`.
+}
+
+rule AcquireArtifactLock {
+    when: CommandAcquiresArtifactLock(command_run)
+    requires:
+        command_run.command_kind = cmd_check
+        or command_run.command_kind = cmd_quint
+        or command_run.command_kind = cmd_verify
+        or command_run.command_kind = cmd_verify_part
+    ensures: ArtifactLockWait.created(
+        command_run: command_run,
+        non_blocking_flock: true,
+        cancellable_backoff: true
+    )
+
+    @guidance
+        -- Cache-populating commands acquire per-artifact locks with
+        -- non-blocking `flock` and cancellable `anyio.sleep` back-off.
+}
+
+rule ExecutePureDomainLogic {
+    when: CommandRunsPureLogic(command_run)
+    ensures: PureLogicBoundary.created(
+        command_run: command_run,
+        synchronous_only: true
+    )
+
+    @guidance
+        -- Configuration parsing, Quint output classification, receipt
+        -- validation, and patch application stay synchronous.
+}
+
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
@@ -2516,6 +2725,65 @@ invariant StudioCapabilityMatchesHostPolicy {
         )
 }
 
+invariant OneEventLoopPerCommandInCli {
+    for r in AsyncCommandRuns:
+        r.event_loop_count = 1
+        and r.entrypoint_in_cli
+        and r.production_backend = asyncio
+        and r.production_backend != trio
+}
+
+invariant EveryChildProcessOwnedByScopeWithGroupTeardown {
+    for p in ScopedChildProcesses:
+        p.owned_by_scope and p.own_process_group and p.group_torn_down_on_exit
+}
+
+invariant ChildTeardownShieldedAndTimeBounded {
+    for p in ScopedChildProcesses:
+        p.teardown_shielded and p.teardown_time_bounded
+}
+
+invariant OneSignalReceiverPerCommand {
+    for r in AsyncCommandRuns:
+        r.signal_receiver_count = 1
+        and (r.command_kind = cmd_quint implies r.signal_policy = forward_to_process_group)
+        and (
+            (
+                r.command_kind = cmd_verify
+                or r.command_kind = cmd_verify_part
+                or r.command_kind = cmd_verify_join
+                or r.command_kind = cmd_check
+                or r.command_kind = cmd_doctor
+            )
+            implies r.signal_policy = cancel_command_scope
+        )
+}
+
+invariant StructuredWaitingUnderDeadlineTaskGroup {
+    for w in StructuredWaitScopes:
+        w.has_deadline_scope and w.uses_task_group and w.first_finish_cancels_siblings
+}
+
+invariant WorkerThreadsLimitedAndNeverAbandoned {
+    for t in WorkerThreadOperations:
+        t.via_to_thread and t.has_capacity_limiter and not t.abandon_on_cancel
+}
+
+invariant ArtifactLockCancellableNonBlocking {
+    for l in ArtifactLockWaits:
+        l.non_blocking_flock and l.cancellable_backoff
+}
+
+invariant PureLogicStaysSynchronous {
+    for p in PureLogicBoundaries:
+        p.synchronous_only
+}
+
+invariant CommandChecksSequentialAndBehaviourPreserved {
+    for r in AsyncCommandRuns:
+        r.checks_sequential and r.behaviour_preserved
+}
+
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
@@ -2560,6 +2828,12 @@ surface CliCommands {
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
         CheckStudioCapability(host)
+        OperatorStartsAsyncCommand(operator, command_kind)
+        CommandSpawnsChildProcess(command_run)
+        CommandRunsStructuredWait(command_run)
+        CommandOffloadsDiskWork(command_run)
+        CommandAcquiresArtifactLock(command_run)
+        CommandRunsPureLogic(command_run)
 
     @guarantee EqualInstallRoutes
         -- Invoking `smolquint` as a standalone tool (`uvx` or `pipx`,
@@ -2759,6 +3033,22 @@ surface CliCommands {
         -- platforms, or macOS arm64 without virtualization; `check` and
         -- `verify` still run directly on Linux and macOS arm64 without
         -- virtualization.
+
+    @guarantee StructuredConcurrencyContract
+        -- Every async CLI command enters `anyio.run` once in `cli.py`
+        -- (`backend="asyncio"` in production, tested on both `asyncio` and
+        -- `trio`), owns every child process group in an `async with` scope
+        -- with shielded time-bounded `os.killpg` SIGTERM-then-SIGKILL
+        -- teardown, handles `SIGINT`/`SIGTERM`/`SIGHUP` via one
+        -- `open_signal_receiver` task per command (cancelling the command
+        -- scope for `verify`/`join` with exit 3 and forwarding to the child
+        -- process group for `quint` passthrough with exit 128+signal), uses
+        -- task groups under deadline scopes for waiting and supervision, runs
+        -- blocking disk work in limited `anyio.to_thread.run_sync` workers
+        -- never abandoned on cancel (with cancellable non-blocking `flock`
+        -- back-off for artifact locks), keeps pure logic synchronous, and
+        -- preserves sequential checks, exit codes, messages, and receipts
+        -- (decision 0024).
 }
 
 surface VersionOutput {
@@ -3032,4 +3322,73 @@ surface VerifyJoinOutput {
         invocation.batch
         invocation.outcome
         invocation.exit_code
+}
+
+surface AsyncCommandRunView {
+    facing operator: Operator
+    context run: AsyncCommandRun where operator = operator
+
+    exposes:
+        run.command_kind
+        run.event_loop_count
+        run.entrypoint_in_cli
+        run.production_backend
+        run.signal_receiver_count
+        run.signal_policy
+        run.checks_sequential
+        run.behaviour_preserved
+}
+
+surface ScopedChildProcessView {
+    facing operator: Operator
+    context child: ScopedChildProcess where command_run.operator = operator
+
+    exposes:
+        child.command_run
+        child.owned_by_scope
+        child.own_process_group
+        child.teardown_shielded
+        child.teardown_time_bounded
+        child.group_torn_down_on_exit
+}
+
+surface StructuredWaitScopeView {
+    facing operator: Operator
+    context wait_scope: StructuredWaitScope where command_run.operator = operator
+
+    exposes:
+        wait_scope.command_run
+        wait_scope.has_deadline_scope
+        wait_scope.uses_task_group
+        wait_scope.first_finish_cancels_siblings
+}
+
+surface WorkerThreadOperationView {
+    facing operator: Operator
+    context op: WorkerThreadOperation where command_run.operator = operator
+
+    exposes:
+        op.command_run
+        op.via_to_thread
+        op.has_capacity_limiter
+        op.abandon_on_cancel
+}
+
+surface ArtifactLockWaitView {
+    facing operator: Operator
+    context lock_wait: ArtifactLockWait where command_run.operator = operator
+
+    exposes:
+        lock_wait.command_run
+        lock_wait.non_blocking_flock
+        lock_wait.cancellable_backoff
+}
+
+surface PureLogicBoundaryView {
+    facing operator: Operator
+    context boundary: PureLogicBoundary where command_run.operator = operator
+
+    exposes:
+        boundary.command_run
+        boundary.synchronous_only
 }
