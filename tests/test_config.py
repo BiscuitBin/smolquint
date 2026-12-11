@@ -392,6 +392,27 @@ def _instance_toml(**overrides: str | None) -> str:
 
 
 @pytest.mark.parametrize(
+    "missing_key",
+    ["name", "spec", "main", "init", "step", "max_steps", "invariants", "canary"],
+)
+def test_load_config_names_missing_required_verify_instance_key(
+    tmp_path: Path,
+    missing_key: str,
+) -> None:
+    """A missing required instance key is reported as missing, not as an invalid `None`."""
+    (tmp_path / CONFIG_FILENAME).write_text(
+        'schema_version = 1\nspecs = ["specs/counter.qnt"]\n\n'
+        + _instance_toml(**{missing_key: None}),
+        encoding="utf-8",
+    )
+
+    expected = rf"Missing required key\(s\) in .*: {missing_key}\."
+    with pytest.raises(ConfigError, match=expected) as exc:
+        load_config(tmp_path)
+    assert "None" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
     ("verify_toml", "match"),
     [
         ('verify = "bad"\n', r"`verify`.*table"),

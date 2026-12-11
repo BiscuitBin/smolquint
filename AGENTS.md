@@ -1,6 +1,6 @@
 # Agent instructions
 
-`smolquint` will be a Typer CLI that installs, manages, and configures Quint and Quint Studio inside a project. Today only the package skeleton (`--help`, `--version`, `version`, and `smolquint.__version__`) and developer tooling exist; do not add Quint, Quint Studio, or VM behaviour unless a ticket asks for it.
+`smolquint` is a Typer CLI that installs, manages, and configures Quint and Quint Studio inside a project. Today it provides `init`, `quint`, `check`, `doctor`, `verify` (including split runs and `verify join`), and `version`. Quint Studio and VM features are not built yet; do not add them unless a ticket asks for it.
 
 ## Setup and definition of done
 

@@ -32,6 +32,7 @@ ALLOWED_VERIFY_INSTANCE_KEYS = frozenset(
         "timeout_seconds",
     }
 )
+REQUIRED_VERIFY_INSTANCE_KEYS = ALLOWED_VERIFY_INSTANCE_KEYS - {"witnesses", "timeout_seconds"}
 ALLOWED_VERIFY_MUTANT_KEYS = frozenset({"name", "instance", "patch", "timeout_seconds"})
 
 _INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -583,6 +584,12 @@ def _validate_verify_instance(
     if unknown:
         joined = ", ".join(unknown)
         msg = f"Unknown key(s) in {location}: {joined}."
+        raise ConfigError(msg)
+
+    missing = sorted(REQUIRED_VERIFY_INSTANCE_KEYS - set(raw))
+    if missing:
+        joined = ", ".join(missing)
+        msg = f"Missing required key(s) in {location}: {joined}."
         raise ConfigError(msg)
 
     raw_name = raw.get("name")
