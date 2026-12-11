@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (Command boundary and check)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Capability probes and `smolquint doctor` run async on the async runner through the command boundary
 - [x] Doctor's JSON and human output are unchanged, shown by the existing golden or snapshot tests passing unmodified (or a mapped replacement)
