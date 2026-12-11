@@ -326,8 +326,8 @@ async def typecheck_spec(
             spec=spec_relpath,
             passed=False,
             returncode=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
+            stdout=result.stdout if result.drain_completed else "",
+            stderr=result.stderr if result.drain_completed else "",
             error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
             tool_error=True,
         )
@@ -392,8 +392,8 @@ async def run_spec_test(
                 returncode=result.returncode,
                 passed_tests=(),
                 failed_tests=(),
-                stdout=result.stdout,
-                stderr=result.stderr,
+                stdout=result.stdout if result.drain_completed else "",
+                stderr=result.stderr if result.drain_completed else "",
                 error=f"tool error: quint test timed out after {timeout_seconds:g}s",
                 tool_error=True,
             )

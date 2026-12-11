@@ -131,6 +131,55 @@ async def _assert_process_gone(pid: int, *, timeout_seconds: float = 5.0) -> Non
     raise AssertionError(msg)
 
 
+async def _assert_process_group_gone(pgid: int, *, timeout_seconds: float = 5.0) -> None:
+    with anyio.move_on_after(timeout_seconds):
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            await anyio.sleep(0.02)
+    msg = f"process group {pgid} still exists after {timeout_seconds}s"
+    raise AssertionError(msg)
+
+
+def _read_recorded_pids(ready_file: Path) -> list[int]:
+    if not ready_file.is_file():
+        return []
+    return [int(line) for line in ready_file.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _kill_fixture_group(ready_file: Path) -> None:
+    """Best-effort SIGKILL of a hanging test fixture's process group and recorded PIDs."""
+    pids = _read_recorded_pids(ready_file)
+    if pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pids[0], signal.SIGKILL)
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def _wait_fd_byte(fd: int, *, timeout_seconds: float = 5.0) -> bytes:
+    """Wait up to `timeout_seconds` for one byte on `fd`, failing loudly on timeout."""
+    ready, _, _ = select.select([fd], [], [], timeout_seconds)
+    if not ready:
+        msg = f"Timed out after {timeout_seconds}s waiting for byte on fd {fd}"
+        raise TimeoutError(msg)
+    return os.read(fd, 1)
+
+
+def _close_fds(fds: tuple[int, ...]) -> None:
+    for fd in fds:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _write_byte_quietly(fd: int) -> None:
+    with contextlib.suppress(OSError):
+        os.write(fd, b"1")
+
+
 def _write_project(project: Path, *, with_tests: bool = True) -> None:
     specs = project / "specs"
     specs.mkdir(parents=True, exist_ok=True)
@@ -226,7 +275,10 @@ class _BlockingCacheDownloader:
             self._state.started = True
             self._state.borrowed_tokens = self._runner.thread_limiter().borrowed_tokens
             os.write(self._started_w, b"1")
-            select.select([self._release_r], [], [], 5.0)
+            ready, _, _ = select.select([self._release_r], [], [], 5.0)
+            if not ready:
+                msg = "Timed out waiting for test to release blocking cache downloader"
+                raise DownloadError(msg)
             os.read(self._release_r, 1)
             destination.write_bytes(self._quint_bytes)
             self._state.finished = True
@@ -657,43 +709,49 @@ async def test_check_cache_offload_uses_runner_limiter_and_never_abandons_worker
         finally:
             body_done.set()
 
+    worker_released = False
     try:
         async with anyio.create_task_group() as tg:
             tg.start_soon(_run_heartbeat, stop_heartbeat, heartbeat)
-            # 1. Hold the runner's sole limiter token and prove cache download waits.
-            async with runner.thread_limiter():
-                tg.start_soon(_run_check_task)
+            try:
+                # 1. Hold the runner's sole limiter token and prove cache download waits.
+                async with runner.thread_limiter():
+                    tg.start_soon(_run_check_task)
+                    await anyio.sleep(0.05)
+                    assert not downloader.is_started()
+
+                # 2. Limiter released: wait with a bounded timeout for worker download start.
+                await anyio.to_thread.run_sync(_wait_fd_byte, started_r, limiter=pipe_limiter)
+                assert downloader.is_started()
+                assert downloader.borrowed_tokens() == 1
+                ticks_before = heartbeat[0]
                 await anyio.sleep(0.05)
-                assert downloader.is_started() is False
+                assert heartbeat[0] > ticks_before
 
-            # 2. Limiter released: wait for worker thread to enter blocking download.
-            await anyio.to_thread.run_sync(os.read, started_r, 1, limiter=pipe_limiter)
-            assert downloader.is_started() is True
-            assert downloader.borrowed_tokens() == 1
-            ticks_before = heartbeat[0]
-            await anyio.sleep(0.05)
-            assert heartbeat[0] > ticks_before
+                # 3. Deliver real SIGTERM while worker blocks: thread must NOT be abandoned.
+                os.kill(os.getpid(), signal.SIGTERM)
+                await anyio.sleep(0.08)
+                assert not downloader.is_finished()
+                assert not body_done.is_set()
 
-            # 3. Deliver real SIGTERM while worker blocks: thread must NOT be abandoned.
-            os.kill(os.getpid(), signal.SIGTERM)
-            await anyio.sleep(0.08)
-            assert downloader.is_finished() is False
-            assert body_done.is_set() is False
-
-            # 4. Release the worker thread: only now does `run_command_async` exit cancelled.
-            os.write(release_w, b"1")
-            await body_done.wait()
-            stop_heartbeat.set()
+                # 4. Release the worker thread: only now does `run_command_async` exit cancelled.
+                os.write(release_w, b"1")
+                worker_released = True
+                await body_done.wait()
+            finally:
+                if not worker_released:
+                    _write_byte_quietly(release_w)
+                stop_heartbeat.set()
     finally:
-        for fd in pipes:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        _close_fds(pipes)
 
-    assert downloader.is_finished() is True
+    assert downloader.is_finished()
     assert caught is not None
-    assert caught.sig is signal.SIGTERM
-    assert str(caught) == "Check interrupted by SIGTERM."
-    assert runner.calls == []
+    assert (caught.sig, str(caught), runner.calls) == (
+        signal.SIGTERM,
+        "Check interrupted by SIGTERM.",
+        [],
+    )
 
 
 def test_decision_0027_exists_and_is_indexed() -> None:
@@ -794,35 +852,39 @@ async def test_real_signal_cancels_running_check_and_kills_child_group_on_both_b
         if not body_done.is_set():
             os.kill(os.getpid(), sig)
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(_send_signal_once_ready)
-        try:
-            await cli_module.run_command_async(
-                lambda _ctx: run_check(project, runtime),
-                command_label="Check",
-            )
-        except CommandCancelledError as exc:
-            caught = exc
-        finally:
-            body_done.set()
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_send_signal_once_ready)
+            try:
+                await cli_module.run_command_async(
+                    lambda _ctx: run_check(project, runtime),
+                    command_label="Check",
+                )
+            except CommandCancelledError as exc:
+                caught = exc
+            finally:
+                body_done.set()
 
-    assert caught is not None
-    assert caught.sig is sig
-    assert str(caught) == f"Check interrupted by {sig.name}."
+        # The fake `quint` leader, its SIGTERM-ignoring grandchild, and its group must be gone.
+        pids = _read_recorded_pids(ready_file)
+        assert len(pids) == EXPECTED_TWO_CALLS
+        for pid in pids:
+            await _assert_process_gone(pid)
+        await _assert_process_group_gone(pids[0])
 
-    # Verify CLI cancellation mapping produces the exact exit code and stderr message.
-    with pytest.raises(typer.Exit) as exit_info:
-        cli_module.handle_command_cancelled(caught)
-    assert exit_info.value.exit_code == SIGNAL_EXIT_OFFSET + int(sig)
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == f"Error: Check interrupted by {sig.name}.\n"
+        assert caught is not None
+        assert caught.sig is sig
+        assert str(caught) == f"Check interrupted by {sig.name}."
 
-    # Both the fake `quint` leader and its SIGTERM-ignoring grandchild must be gone.
-    pids = [int(line) for line in ready_file.read_text(encoding="utf-8").splitlines() if line]
-    assert len(pids) == EXPECTED_TWO_CALLS
-    for pid in pids:
-        await _assert_process_gone(pid)
+        # Verify CLI cancellation mapping produces the exact exit code and stderr message.
+        with pytest.raises(typer.Exit) as exit_info:
+            cli_module.handle_command_cancelled(caught)
+        assert exit_info.value.exit_code == SIGNAL_EXIT_OFFSET + int(sig)
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == f"Error: Check interrupted by {sig.name}.\n"
+    finally:
+        _kill_fixture_group(ready_file)
 
 
 @pytest.mark.anyio
@@ -888,27 +950,31 @@ async def test_real_signal_to_cli_check_subprocess_kills_child_group_and_exits_c
         "TERMINAL_WIDTH": "200",
     }
     outer_runner = AsyncProcessRunner(terminate_grace_seconds=0.5)
-    async with outer_runner.start(
-        ProcessRequest(
-            argv=(sys.executable, "-c", driver_script),
-            cwd=project,
-            env=env,
-        )
-    ) as cli_proc:
-        await _wait_for_file(ready_file, timeout_seconds=5.0)
-        # Send the signal only to the `smolquint check` leader PID so `smolquint` itself must
-        # tear down its child `quint` process group (including the SIGTERM-ignoring grandchild).
-        os.kill(cli_proc.pid, sig)
-        with anyio.fail_after(10.0):
-            rc = await cli_proc.wait()
-        result = await cli_proc.terminate()
+    try:
+        async with outer_runner.start(
+            ProcessRequest(
+                argv=(sys.executable, "-c", driver_script),
+                cwd=project,
+                env=env,
+            )
+        ) as cli_proc:
+            await _wait_for_file(ready_file, timeout_seconds=5.0)
+            # Send the signal only to the `smolquint check` leader PID so `smolquint` must
+            # tear down its child `quint` group (including the SIGTERM-ignoring grandchild).
+            os.kill(cli_proc.pid, sig)
+            with anyio.fail_after(10.0):
+                rc = await cli_proc.wait()
+            result = await cli_proc.terminate()
 
-    expected_exit = SIGNAL_EXIT_OFFSET + int(sig)
-    assert rc == expected_exit, f"stdout={result.stdout!r}, stderr={result.stderr!r}"
-    assert result.stdout == ""
-    assert result.stderr == f"Error: Check interrupted by {sig.name}.\n"
+        pids = _read_recorded_pids(ready_file)
+        assert len(pids) == EXPECTED_TWO_CALLS
+        for pid in pids:
+            await _assert_process_gone(pid)
+        await _assert_process_group_gone(pids[0])
 
-    pids = [int(line) for line in ready_file.read_text(encoding="utf-8").splitlines() if line]
-    assert len(pids) == EXPECTED_TWO_CALLS
-    for pid in pids:
-        await _assert_process_gone(pid)
+        expected_exit = SIGNAL_EXIT_OFFSET + int(sig)
+        assert rc == expected_exit, f"stdout={result.stdout!r}, stderr={result.stderr!r}"
+        assert result.stdout == ""
+        assert result.stderr == f"Error: Check interrupted by {sig.name}.\n"
+    finally:
+        _kill_fixture_group(ready_file)

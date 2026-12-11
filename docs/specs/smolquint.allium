@@ -1305,15 +1305,21 @@ rule CheckInterruptedStopsChildGroup {
     )
 
     @guidance
-        -- Runs through the `cli.py` `run_command` AnyIO boundary with one
-        -- `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` kept active across
-        -- both execution and teardown. When a signal arrives, the receiver
-        -- cancels the command scope, allows shielded time-bounded
-        -- process-group teardown (`SIGTERM` -> `SIGKILL`) to finish for any
-        -- active Quint child process group and awaits any in-flight limited
-        -- `to_thread` cache worker without abandoning it, writes
-        -- `Error: Check interrupted by <SIG>.` to stderr, and exits with
-        -- `128 + signal` (`130`/`143`/`129`).
+        -- Runs through the `cli.py` `run_command` AnyIO boundary (including
+        -- report rendering and exit-status selection) with one
+        -- `open_signal_receiver` across non-`SIG_IGN` signals in
+        -- `(SIGINT, SIGTERM, SIGHUP)` kept active across execution, teardown,
+        -- and non-blocking post-body signal draining, restoring prior host
+        -- signal dispositions on exit. Inherited `SIG_IGN` dispositions (such
+        -- as `nohup`) remain ignored. When a handled signal arrives (including
+        -- right as the command finishes), the boundary cancels the command
+        -- scope, allows shielded time-bounded process-group teardown
+        -- (`SIGTERM` -> `SIGKILL`) to finish for any active Quint child
+        -- process group, awaits any in-flight limited `to_thread` cache worker
+        -- without abandoning it, drains all pending deliveries before closing
+        -- the receiver, writes `Error: Check interrupted by <SIG>.` to stderr
+        -- (preserving the interrupt even if `on_cancel` cleanup fails), and
+        -- exits with `128 + signal` (`130`/`143`/`129`).
 }
 
 rule RunQuintPassthroughSucceeds {
@@ -2542,9 +2548,12 @@ rule StartCancelScopedAsyncCommand {
         -- `check`, `doctor`, `verify`, `verify --part`, and `verify join`
         -- enter the single `run_command` boundary (`anyio.run(..., backend="asyncio")`)
         -- in `cli.py` (tested via `run_command_async` on both `asyncio` and
-        -- `trio`), keeping one `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)`
-        -- active across both execution and shielded teardown and cancelling
-        -- the command scope on signal delivery.
+        -- `trio`), skipping inherited `SIG_IGN` signals, keeping one
+        -- `open_signal_receiver` active across execution, shielded teardown,
+        -- and non-blocking end-of-command signal draining so no delivery is
+        -- dropped or re-delivered on close, restoring prior host signal
+        -- dispositions on exit, and cancelling the command scope on signal
+        -- delivery.
 }
 
 rule StartPassthroughAsyncCommand {
@@ -3175,24 +3184,29 @@ surface CliCommands {
 
     @guarantee StructuredConcurrencyContract
         -- Every async CLI command enters the single `run_command` boundary in
-        -- `cli.py` (enforced by the AST gate to contain exactly one `anyio.run`
-        -- call with literal `backend="asyncio"`, tested via `run_command_async`
-        -- on both `asyncio` and `trio`), owns every child process group in an
-        -- `async with` scope with shielded time-bounded `os.killpg`
-        -- SIGTERM-then-SIGKILL teardown, keeps one `open_signal_receiver`
-        -- active across execution and teardown (`SIGINT`/`SIGTERM`/`SIGHUP`:
-        -- cancelling the command scope for `check` with exit 128+signal and
-        -- `Error: Check interrupted by <SIG>.`, for `verify`/`join` with exit
-        -- 3 and active check id, and forwarding to the child process group for
-        -- `quint` passthrough with exit 128+signal), uses task groups under
-        -- deadline scopes for waiting and supervision, runs blocking disk work
-        -- (and `check`'s transitional synchronous cache access until cache
-        -- migration) in limited `anyio.to_thread.run_sync` workers taking the
-        -- `CapacityLimiter` from the async runner and never abandoned on
-        -- cancel (with cancellable non-blocking `flock` back-off for artifact
-        -- locks once migrated), keeps pure logic synchronous, and preserves
-        -- sequential checks, exit codes, messages, and receipts (decisions
-        -- 0024, 0027).
+        -- `cli.py` (enforced by the AST gate to require canonical `cli.py` on
+        -- full scans and contain exactly one live `anyio.run` call with
+        -- literal `backend="asyncio"`, excluding `if TYPE_CHECKING:` and
+        -- `if False:`, tested via `run_command_async` on both `asyncio` and
+        -- `trio`), owns every child process group in an `async with` scope
+        -- with shielded time-bounded `os.killpg` SIGTERM-then-SIGKILL
+        -- teardown, skips inherited `SIG_IGN` signals, keeps one
+        -- `open_signal_receiver` active across execution, report emission,
+        -- teardown, and non-blocking post-body signal draining (leaving zero
+        -- unconsumed signals on close and restoring prior host signal
+        -- dispositions on exit; cancelling the command scope for `check` with
+        -- exit 128+signal and `Error: Check interrupted by <SIG>.`, for
+        -- `verify`/`join` with exit 3 and active check id, keeping the
+        -- interrupt primary even if `on_cancel` fails, and forwarding to the
+        -- child process group for `quint` passthrough with exit 128+signal),
+        -- uses task groups under deadline scopes for waiting and supervision,
+        -- runs blocking disk work (and `check`'s transitional synchronous
+        -- cache access until cache migration) in limited
+        -- `anyio.to_thread.run_sync` workers taking the `CapacityLimiter` from
+        -- the async runner and never abandoned on cancel (with cancellable
+        -- non-blocking `flock` back-off for artifact locks once migrated),
+        -- keeps pure logic synchronous, and preserves sequential checks, exit
+        -- codes, messages, and receipts (decisions 0024, 0027).
 
     @guarantee AsyncProcessCoreContract
         -- The async process seam (`AsyncProcessRunner` and `AsyncManagedProcess`)
@@ -3201,11 +3215,14 @@ surface CliCommands {
         -- and stderr up to `request.timeout_seconds` (matching sync
         -- `communicate(timeout)` and translating universal newlines `\r\n`/`\r`
         -- to `\n`), runs a single shielded time-bounded `os.killpg` SIGTERM ->
-        -- SIGKILL escalation pass plus bounded post-timeout drain on expiry (and
-        -- cleans up any lingering group members after EOF), inherited `run`
-        -- passes raw bytes unchanged, single-use `start` enters a scope-owned
-        -- process group (`start_new_session`) supporting both captured temp files
-        -- and inherited stdio that always tears down its group inside one finite
+        -- SIGKILL escalation pass plus bounded post-timeout drain on expiry
+        -- (recording `drain_completed` on `ProcessResult` while keeping partial
+        -- bytes for runner clients so `check` discards incomplete post-timeout
+        -- output for parity with `SubprocessRunner`, and cleaning up any
+        -- lingering group members after EOF), inherited `run` passes raw bytes
+        -- unchanged, single-use `start` enters a scope-owned process group
+        -- (`start_new_session`) supporting both captured temp files and
+        -- inherited stdio that always tears down its group inside one finite
         -- shielded cancel scope on exit, error, or cancellation (including
         -- mid-spawn), reads capture files unshielded and cancellably afterward
         -- through the runner's limited worker thread (where a cancelled read
@@ -3220,7 +3237,7 @@ surface CliCommands {
         -- `/proc` and gives `/usr/sbin/lsof` the full capped caller timeout with
         -- normal spawn backstop (returning false on spawn timeout) and short
         -- teardown grace elsewhere, and `FakeAsyncProcessRunner` mirrors the
-        -- same contract offline (decisions 0024, 0026).
+        -- same contract offline (decisions 0024, 0026, 0027).
 }
 
 surface VersionOutput {

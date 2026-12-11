@@ -933,6 +933,7 @@ class AsyncProcessRunner:
         stdout_done = anyio.Event()
         stderr_done = anyio.Event()
         timed_out = False
+        drain_completed = True
         teardown_done = False
 
         try:
@@ -959,9 +960,10 @@ class AsyncProcessRunner:
                             proc,
                             grace_seconds=self._terminate_grace_seconds,
                         )
-                    with anyio.move_on_after(self._drain_timeout_seconds):
+                    with anyio.move_on_after(self._drain_timeout_seconds) as drain_scope:
                         await stdout_done.wait()
                         await stderr_done.wait()
+                    drain_completed = not drain_scope.cancelled_caught
                     drain_tg.cancel_scope.cancel()
         finally:
             await _teardown_and_close_process(
@@ -981,6 +983,7 @@ class AsyncProcessRunner:
             stdout=stdout,
             stderr=stderr,
             timed_out=timed_out,
+            drain_completed=drain_completed,
         )
 
     async def _run_inherited(self, request: ProcessRequest) -> ProcessResult:

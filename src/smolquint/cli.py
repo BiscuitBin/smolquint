@@ -4,8 +4,9 @@
 import contextlib
 import functools
 import signal
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
+from types import FrameType
 from typing import Annotated, NoReturn, TypeVar
 
 import anyio
@@ -51,6 +52,10 @@ from smolquint.workflows import (
 )
 
 _T = TypeVar("_T")
+_SignalHandler = Callable[[int, FrameType | None], object] | int | None
+_SIGNAL_DRAIN_IDLE_TURNS = 5
+_MAX_SIGNAL_DRAIN_TURNS = 64
+_SIGNAL_DRAIN_TIMEOUT_SECONDS = 0.2
 
 app = typer.Typer(name="smolquint", no_args_is_help=True, add_completion=False)
 verify_app = typer.Typer(
@@ -86,56 +91,66 @@ def _build_pin_set() -> PinSet:
     return SHIPPED_PINS
 
 
-async def run_command_async(
-    body: Callable[[CommandContext], Awaitable[_T]],
+async def _cancel_checkpoint() -> None:
+    """Yield one cancellation checkpoint without importing forbidden `anyio.lowlevel`."""
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+
+
+async def _drain_pending_signals(get_seen_count: Callable[[], int]) -> None:
+    """Drain already-delivered signals from the watcher task without blocking."""
+    idle_turns = 0
+    last_seen = get_seen_count()
+    with anyio.move_on_after(_SIGNAL_DRAIN_TIMEOUT_SECONDS, shield=True):
+        for _ in range(_MAX_SIGNAL_DRAIN_TURNS):
+            await _cancel_checkpoint()
+            current_seen = get_seen_count()
+            if current_seen != last_seen:
+                last_seen = current_seen
+                idle_turns = 0
+            else:
+                idle_turns += 1
+                if idle_turns >= _SIGNAL_DRAIN_IDLE_TURNS:
+                    break
+
+
+def _active_signal_dispositions() -> dict[signal.Signals, _SignalHandler]:
+    """Return prior handlers for handled signals that are not currently `SIG_IGN`."""
+    active: dict[signal.Signals, _SignalHandler] = {}
+    for sig in HANDLED_SIGNALS:
+        handler = signal.getsignal(sig)
+        if handler != signal.SIG_IGN:
+            active[sig] = handler
+    return active
+
+
+def _restore_signal_dispositions(prior: Mapping[signal.Signals, _SignalHandler]) -> None:
+    """Restore host dispositions after anyio's asyncio receiver; not used for cancellation."""
+    for sig, handler in prior.items():
+        if handler is None:
+            continue
+        signal.signal(sig, handler)  # noqa: TID251  Restore host dispositions; not cancel.
+
+
+def _run_on_cancel(on_cancel: Callable[[], None] | None) -> Exception | None:
+    """Invoke `on_cancel` without letting cleanup errors hide the primary interruption."""
+    if on_cancel is None:
+        return None
+    try:
+        on_cancel()
+    except Exception as exc:  # noqa: BLE001  Cleanup errors must not mask the interrupt.
+        return exc
+    return None
+
+
+def _finalize_command_outcome(
     *,
     command_label: str,
+    received_signal: signal.Signals | None,
+    cancelled_check_id: str | None,
+    body_error: BaseException | None,
+    body_result: list[_T],
 ) -> _T:
-    """Run an async CLI command body alongside one `open_signal_receiver` task (decision 0024).
-
-    `open_signal_receiver` stays active and the watcher task stays alive across shielded teardown
-    so duplicate signals during teardown are drained (avoiding `SIG_DFL` reversion on asyncio and
-    `_redeliver_remaining()` re-raising on Trio) while preserving the first cancelling signal.
-    """
-    ctx = CommandContext()
-    received_signal: signal.Signals | None = None
-    cancelled_check_id: str | None = None
-    body_result: list[_T] = []
-    body_error: BaseException | None = None
-    command_scope_box: list[anyio.CancelScope] = []
-    scope_ready = anyio.Event()
-
-    with anyio.open_signal_receiver(*HANDLED_SIGNALS) as signals:
-        async with anyio.create_task_group() as tg:
-
-            async def _watch_signals(
-                *,
-                task_status: anyio.abc.TaskStatus[None] = anyio.TASK_STATUS_IGNORED,
-            ) -> None:
-                nonlocal received_signal, cancelled_check_id
-                task_status.started()
-                async for sig in signals:
-                    if received_signal is not None:
-                        continue
-                    if ctx.forward_signal(sig):
-                        continue
-                    received_signal = sig
-                    cancelled_check_id = ctx.active_check_id
-                    await scope_ready.wait()
-                    command_scope_box[0].cancel()
-
-            await tg.start(_watch_signals)
-            try:
-                with anyio.CancelScope() as command_scope:
-                    command_scope_box.append(command_scope)
-                    scope_ready.set()
-                    body_result.append(await body(ctx))
-            except BaseException as exc:
-                if isinstance(exc, anyio.get_cancelled_exc_class()):
-                    raise
-                body_error = exc
-            tg.cancel_scope.cancel()
-
+    """Return the body result or raise `CommandCancelledError` / unwrapped `body_error`."""
     if received_signal is not None:
         cancel_exc = CommandCancelledError(
             received_signal,
@@ -150,6 +165,74 @@ async def run_command_async(
     return body_result[0]
 
 
+async def run_command_async(
+    body: Callable[[CommandContext], Awaitable[_T]],
+    *,
+    command_label: str,
+) -> _T:
+    """Run an async CLI command body alongside one `open_signal_receiver` task (decision 0024).
+
+    Inherited `SIG_IGN` dispositions are skipped so background/`nohup` semantics stay intact,
+    pending deliveries are drained non-blockingly before closing the receiver (leaving nothing
+    dropped on asyncio or re-delivered on Trio), and prior host dispositions are restored on exit.
+    """
+    ctx = CommandContext()
+    active_prior = _active_signal_dispositions()
+    if not active_prior:
+        return await body(ctx)
+
+    received_signal: signal.Signals | None = None
+    cancelled_check_id: str | None = None
+    seen_signals = 0
+    body_result: list[_T] = []
+    body_error: BaseException | None = None
+    command_scope_box: list[anyio.CancelScope] = []
+    scope_ready = anyio.Event()
+
+    try:
+        with anyio.open_signal_receiver(*active_prior) as signals:
+            async with anyio.create_task_group() as tg:
+
+                async def _watch_signals(
+                    *,
+                    task_status: anyio.abc.TaskStatus[None] = anyio.TASK_STATUS_IGNORED,
+                ) -> None:
+                    nonlocal received_signal, cancelled_check_id, seen_signals
+                    task_status.started()
+                    async for sig in signals:
+                        seen_signals += 1
+                        if received_signal is not None or ctx.forward_signal(sig):
+                            continue
+                        received_signal = sig
+                        cancelled_check_id = ctx.active_check_id
+                        await scope_ready.wait()
+                        command_scope_box[0].cancel()
+
+                await tg.start(_watch_signals)
+                try:
+                    with anyio.CancelScope() as command_scope:
+                        command_scope_box.append(command_scope)
+                        scope_ready.set()
+                        body_result.append(await body(ctx))
+                except BaseException as exc:
+                    if isinstance(exc, anyio.get_cancelled_exc_class()):
+                        raise
+                    body_error = exc
+                finally:
+                    await _drain_pending_signals(lambda: seen_signals)
+                tg.cancel_scope.cancel()
+    finally:
+        _restore_signal_dispositions(active_prior)
+
+    return _finalize_command_outcome(
+        command_label=command_label,
+        received_signal=received_signal,
+        cancelled_check_id=cancelled_check_id,
+        body_error=body_error,
+        body_result=body_result,
+    )
+
+
 def handle_command_cancelled(
     exc: CommandCancelledError,
     *,
@@ -157,9 +240,10 @@ def handle_command_cancelled(
     on_cancel: Callable[[], None] | None = None,
 ) -> NoReturn:
     """Map a signal-driven `CommandCancelledError` to its CLI stderr message and `typer.Exit`."""
-    if on_cancel is not None:
-        on_cancel()
+    cleanup_error = _run_on_cancel(on_cancel)
     typer.echo(f"Error: {exc}", err=True)
+    if cleanup_error is not None:
+        typer.echo(f"Error: Cleanup after interruption failed: {cleanup_error}", err=True)
     exit_code = SIGNAL_EXIT_OFFSET + int(exc.sig) if cancel_exit_code is None else cancel_exit_code
     raise typer.Exit(code=exit_code) from exc
 
@@ -189,10 +273,11 @@ def run_command(  # noqa: PLR0913  Explicit command-boundary options avoid confi
             on_cancel=on_cancel,
         )
     except KeyboardInterrupt as exc:
-        if on_cancel is not None:
-            on_cancel()
+        cleanup_error = _run_on_cancel(on_cancel)
         label = command_label if keyboard_interrupt_label is None else keyboard_interrupt_label
         typer.echo(f"Error: {label} interrupted.", err=True)
+        if cleanup_error is not None:
+            typer.echo(f"Error: Cleanup after interruption failed: {cleanup_error}", err=True)
         exit_code = (
             SIGNAL_EXIT_OFFSET + int(signal.SIGINT)
             if cancel_exit_code is None
@@ -384,17 +469,8 @@ def _echo_test_result(item: SpecTestResult) -> None:
             typer.echo(f"  {line}", err=True)
 
 
-@app.command("check")
-def check_command() -> None:
-    """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
-    cwd = Path.cwd()
-
-    async def _run(_ctx: CommandContext) -> CheckReport:
-        runtime = _build_runtime()
-        return await run_check(cwd, runtime)
-
-    report = run_command(_run, command_label="Check")
-
+def _emit_check_report(report: CheckReport) -> None:
+    """Emit check spec/test results and summary, raising `typer.Exit(1)` on any failure."""
     for item in report.specs:
         _echo_spec_result(item)
 
@@ -419,6 +495,19 @@ def check_command() -> None:
 
     typer.echo(summary, err=True)
     raise typer.Exit(code=1)
+
+
+@app.command("check")
+def check_command() -> None:
+    """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
+    cwd = Path.cwd()
+
+    async def _run(_ctx: CommandContext) -> None:
+        runtime = _build_runtime()
+        report = await run_check(cwd, runtime)
+        _emit_check_report(report)
+
+    run_command(_run, command_label="Check")
 
 
 def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
