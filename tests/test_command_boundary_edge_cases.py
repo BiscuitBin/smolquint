@@ -431,6 +431,8 @@ def _make_escaped_drain_toolchain(tmp_path: Path) -> tuple[Path, Path, QuintTool
     fake_quint_path.write_text(
         f"#!{sys.executable}\n"
         "import pathlib, subprocess, sys\n"
+        "if sys.argv[1:] == ['--warm']:\n"
+        "    sys.exit(0)\n"
         "child = subprocess.Popen(\n"
         "    [sys.executable, '-I', '-c', 'import time; time.sleep(60)'],\n"
         "    start_new_session=True,\n"
@@ -448,6 +450,25 @@ def _make_escaped_drain_toolchain(tmp_path: Path) -> tuple[Path, Path, QuintTool
     return project, escaped_pid_file, QuintToolchain(binary=fake_quint_path, quint_home=quint_home)
 
 
+# The first exec of a freshly written script can stall ~0.5 s on macOS while
+# the system vets it, so warm the fake once and leave the drain cases headroom.
+_DRAIN_CASE_TIMEOUT_SECONDS = 1.0
+
+
+async def _warm_fake_quint(
+    runner: AnyioProcessRunner, toolchain: QuintToolchain, cwd: Path
+) -> None:
+    warm = await runner.run(
+        ProcessRequest(
+            argv=(str(toolchain.binary), "--warm"),
+            cwd=cwd,
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=30.0,
+        )
+    )
+    assert warm.returncode == 0, warm
+
+
 def _clear_escaped(escaped_pid_file: Path) -> None:
     _kill_pid_quietly(escaped_pid_file)
     escaped_pid_file.unlink(missing_ok=True)
@@ -463,13 +484,14 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
     runner = AnyioProcessRunner(terminate_grace_seconds=0.1, drain_timeout_seconds=0.15)
 
     try:
+        await _warm_fake_quint(runner, toolchain, project)
         # 1. Direct AnyioProcessRunner client still gets partial bytes AND drain_completed=False.
         raw = await runner.run(
             ProcessRequest(
                 argv=(str(toolchain.binary), "typecheck"),
                 cwd=project,
                 env={"PATH": "/usr/bin:/bin"},
-                timeout_seconds=0.35,
+                timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
             )
         )
         assert raw.timed_out is True
@@ -484,7 +506,7 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
             project_root=project,
             spec_relpath=Path("specs/counter.qnt"),
             runner=runner,
-            timeout_seconds=0.35,
+            timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
         )
         assert tc_res.passed is False
         assert tc_res.tool_error is True
@@ -506,7 +528,7 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
             project_root=project,
             target=SpecTestTarget(spec=Path("specs/counter.qnt")),
             runner=runner,
-            timeout_seconds=0.35,
+            timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
         )
         assert test_res.passed is False
         assert test_res.tool_error is True
@@ -530,7 +552,7 @@ async def test_timed_out_check_discards_incomplete_drain_output_while_runner_kee
             project_root=project,
             spec_relpath=Path("specs/counter.qnt"),
             runner=completed_fake,
-            timeout_seconds=0.35,
+            timeout_seconds=_DRAIN_CASE_TIMEOUT_SECONDS,
         )
         assert (completed_tc.stdout, completed_tc.stderr) == ("flushed out\n", "flushed err\n")
     finally:
