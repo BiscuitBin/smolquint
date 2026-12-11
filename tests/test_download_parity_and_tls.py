@@ -126,6 +126,29 @@ async def _run_openssl(runner: AsyncProcessRunner, *args: str) -> str:
     return res.stdout.strip()
 
 
+async def _generate_named_curve_ec_key(runner: AsyncProcessRunner, key_path: Path) -> None:
+    """Generate a P-256 EC private key encoded with the named-curve OID (no explicit params)."""
+    await _run_openssl(
+        runner,
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-param_enc",
+        "named_curve",
+        "-genkey",
+        "-noout",
+        "-out",
+        str(key_path),
+    )
+
+
+async def _assert_named_curve_cert(runner: AsyncProcessRunner, cert_path: Path) -> None:
+    """Confirm `cert_path` uses named curve `prime256v1` with no explicit ECC parameters."""
+    cert_text = await _run_openssl(runner, "x509", "-noout", "-text", "-in", str(cert_path))
+    assert "ASN1 OID: prime256v1" in cert_text, cert_text
+    assert "Field Type:" not in cert_text, cert_text
+
+
 async def _sign_leaf(
     runner: AsyncProcessRunner,
     work_dir: Path,
@@ -135,16 +158,21 @@ async def _sign_leaf(
     leaf_csr = work_dir / f"{spec.prefix}.csr"
     leaf_cert = work_dir / f"{spec.prefix}.pem"
     ext_file = work_dir / f"{spec.prefix}.ext"
-    ext_file.write_text(f"subjectAltName={spec.san}\n", encoding="utf-8")
+    ext_file.write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid,issuer\n"
+        f"subjectAltName={spec.san}\n",
+        encoding="utf-8",
+    )
+    await _generate_named_curve_ec_key(runner, leaf_key)
     await _run_openssl(
         runner,
         "req",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-keyout",
+        "-new",
+        "-key",
         str(leaf_key),
         "-out",
         str(leaf_csr),
@@ -169,6 +197,7 @@ async def _sign_leaf(
         "-extfile",
         str(ext_file),
     )
+    await _assert_named_curve_cert(runner, leaf_cert)
     return leaf_cert, leaf_key
 
 
@@ -178,29 +207,44 @@ async def _generate_ca_and_leaf(
     spec: _CertSpec,
 ) -> tuple[Path, Path, Path, Path]:
     ca_key = work_dir / f"{spec.prefix}-ca.key"
+    ca_csr = work_dir / f"{spec.prefix}-ca.csr"
     ca_cert = work_dir / f"{spec.prefix}-ca.pem"
+    ca_ext = work_dir / f"{spec.prefix}-ca.ext"
+    ca_ext.write_text(
+        "basicConstraints=critical,CA:TRUE\n"
+        "keyUsage=critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid:always,issuer\n",
+        encoding="utf-8",
+    )
+    await _generate_named_curve_ec_key(runner, ca_key)
     await _run_openssl(
         runner,
         "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-keyout",
+        "-new",
+        "-key",
+        str(ca_key),
+        "-out",
+        str(ca_csr),
+        "-subj",
+        f"/CN={spec.ca_cn}",
+    )
+    await _run_openssl(
+        runner,
+        "x509",
+        "-req",
+        "-in",
+        str(ca_csr),
+        "-signkey",
         str(ca_key),
         "-out",
         str(ca_cert),
         "-days",
         "1",
-        "-subj",
-        f"/CN={spec.ca_cn}",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
+        "-extfile",
+        str(ca_ext),
     )
+    await _assert_named_curve_cert(runner, ca_cert)
     leaf_cert, leaf_key = await _sign_leaf(
         runner,
         work_dir,
