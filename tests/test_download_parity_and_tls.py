@@ -121,6 +121,8 @@ def _close_fds(fds: tuple[int, ...]) -> None:
 
 
 async def _run_openssl(runner: AsyncProcessRunner, *args: str) -> str:
+    # macOS ships LibreSSL as /usr/bin/openssl, which signs with SHA-1 unless `-sha256` is
+    # passed; Python 3.13+ strict verification rejects SHA-1 signatures.
     res = await runner.run(ProcessRequest(argv=("openssl", *args), timeout_seconds=15.0))
     assert res.returncode == 0, f"openssl {' '.join(args)} failed: {res.stderr}"
     return res.stdout.strip()
@@ -190,6 +192,7 @@ async def _sign_leaf(
         "-CAkey",
         str(spec.ca_key),
         "-CAcreateserial",
+        "-sha256",
         "-out",
         str(leaf_cert),
         "-days",
@@ -237,6 +240,7 @@ async def _generate_ca_and_leaf(
         str(ca_csr),
         "-signkey",
         str(ca_key),
+        "-sha256",
         "-out",
         str(ca_cert),
         "-days",
