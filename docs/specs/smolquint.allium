@@ -3170,9 +3170,10 @@ surface CliCommands {
         -- and inherited stdio that always tears down its group inside one finite
         -- shielded cancel scope on exit, error, or cancellation (including
         -- mid-spawn), reads capture files unshielded and cancellably afterward
-        -- through the runner's limited worker thread while always closing both
-        -- descriptors, never publishing an incomplete read, and recording
-        -- terminal read errors consistently, checkpoints outside the shield
+        -- through the runner's limited worker thread (where a cancelled read
+        -- publishes nothing and leaves files open for a retry, while only the
+        -- single publishing read, a terminal read error, or context exit closes
+        -- both descriptors), records terminal read errors consistently, checkpoints outside the shield
         -- after cleanup so caller cancellation is never swallowed (while
         -- preserving propagating body exceptions), calls `proc.aclose()` only
         -- after reap is confirmed while closing streams boundedly under the

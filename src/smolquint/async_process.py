@@ -141,18 +141,12 @@ def _read_temp_output(stream: IO[bytes] | None) -> str:
     return stream.read().decode("utf-8", errors="replace")
 
 
-def _read_and_close_capture_pair(
+def _read_capture_pair(
     stdout_file: IO[bytes] | None,
     stderr_file: IO[bytes] | None,
 ) -> tuple[str, str]:
-    """Read both capture files and always close both handles in one finally block."""
-    try:
-        stdout = _read_temp_output(stdout_file)
-        stderr = _read_temp_output(stderr_file)
-        return stdout, stderr
-    finally:
-        _close_quietly(stdout_file)
-        _close_quietly(stderr_file)
+    """Read full UTF-8 text from both optional capture files (seeking to 0) without closing."""
+    return _read_temp_output(stdout_file), _read_temp_output(stderr_file)
 
 
 async def _close_process_streams(proc: anyio.abc.Process, *, deadline: float) -> None:
@@ -597,13 +591,14 @@ class _AnyioManagedProcess:
         self._proc = proc
         self._stdout_file = stdout_file
         self._stderr_file = stderr_file
+        self._has_capture_files = stdout_file is not None or stderr_file is not None
         self._terminate_grace_seconds = terminate_grace_seconds
         self._port_checker = port_checker
         self._thread_limiter_fn = thread_limiter_fn
         self._teardown_lock = anyio.Lock()
         self._capture_lock = anyio.Lock()
         self._process_torn_down = False
-        self._capture_discarded = False
+        self._scope_exited = False
         self._result: ProcessResult | None = None
         self._terminal_error: OSError | None = None
 
@@ -670,14 +665,12 @@ class _AnyioManagedProcess:
             timeout_seconds=timeout_seconds,
         )
 
-    def _discard_unowned_captures(self) -> None:
-        """Close capture files not yet claimed by a capture-lock owner and mark discarded."""
-        if self._stdout_file is not None or self._stderr_file is not None:
-            _close_quietly(self._stdout_file)
-            _close_quietly(self._stderr_file)
-            self._stdout_file = None
-            self._stderr_file = None
-            self._capture_discarded = True
+    def _close_capture_files(self) -> None:
+        """Close and clear both capture handles (called only on publish, EIO, or `__aexit__`)."""
+        _close_quietly(self._stdout_file)
+        _close_quietly(self._stderr_file)
+        self._stdout_file = None
+        self._stderr_file = None
 
     async def _teardown_process_shielded(self) -> bool:
         """Tear down the process group once under one shared shielded finite deadline."""
@@ -696,13 +689,21 @@ class _AnyioManagedProcess:
         return self._process_torn_down
 
     async def _read_captures_locked(self) -> ProcessResult:
-        """Read and publish capture output while holding `self._capture_lock`."""
+        """Read and publish capture output while holding `self._capture_lock`.
+
+        A cancelled read publishes nothing and destroys nothing: capture files stay open
+        (each read seeks to 0) until the single successful publish, a terminal `OSError`,
+        or `__aexit__` closes them.
+        """
         existing = self.result
         if existing is not None:
             return existing
         if self._terminal_error is not None:  # pragma: no cover  Waiter sees error.
             raise self._terminal_error
-        if self._capture_discarded:
+
+        stdout_file = self._stdout_file
+        stderr_file = self._stderr_file
+        if self._has_capture_files and stdout_file is None and stderr_file is None:
             return ProcessResult(
                 returncode=self._proc.returncode if self._proc.returncode is not None else -1,
                 stdout="",
@@ -710,29 +711,25 @@ class _AnyioManagedProcess:
                 timed_out=False,
             )
 
-        stdout_file = self._stdout_file
-        stderr_file = self._stderr_file
-        self._stdout_file = None
-        self._stderr_file = None
         try:
             if stdout_file is not None or stderr_file is not None:
                 stdout, stderr = await anyio.to_thread.run_sync(
-                    functools.partial(_read_and_close_capture_pair, stdout_file, stderr_file),
+                    functools.partial(_read_capture_pair, stdout_file, stderr_file),
                     limiter=self._thread_limiter_fn(),
                 )
                 await _cancel_checkpoint()
             else:
                 stdout, stderr = "", ""
         except OSError as exc:
+            self._close_capture_files()
             self._terminal_error = exc
             raise
         except BaseException:
-            self._capture_discarded = True
+            if self._scope_exited:  # pragma: no cover  Stray task cancelled after __aexit__.
+                self._close_capture_files()
             raise
-        finally:
-            _close_quietly(stdout_file)
-            _close_quietly(stderr_file)
 
+        self._close_capture_files()
         published = ProcessResult(
             returncode=self._proc.returncode if self._proc.returncode is not None else -1,
             stdout=stdout,
@@ -743,40 +740,35 @@ class _AnyioManagedProcess:
         return published
 
     async def _read_captures_unshielded(self) -> ProcessResult:
-        """Read capture files off-loop under `_capture_lock`; never publish an incomplete read."""
-        try:
-            async with self._capture_lock:
-                return await self._read_captures_locked()
-        except BaseException:
-            if self.result is None and self._terminal_error is None:
-                self._discard_unowned_captures()
-            raise
+        """Read capture files off-loop under `_capture_lock`; cancellation destroys nothing."""
+        async with self._capture_lock:
+            return await self._read_captures_locked()
 
     async def terminate_on_scope_exit(self, *, exc_type: type[BaseException] | None) -> None:
-        """Tear down on `async with` exit, preserving propagating body errors and cancellation."""
+        """Tear down on `async with` exit, always closing capture files in `finally`."""
         preserve_exc = exc_type is not None
-        torn_down = await self._teardown_process_shielded()
-        if not torn_down:
-            if not preserve_exc:
-                await _cancel_checkpoint()
-            return
-
-        if preserve_exc:
-            if exc_type is not None and issubclass(exc_type, anyio.get_cancelled_exc_class()):
-                self._discard_unowned_captures()
-                return
-            try:
-                await self._read_captures_unshielded()
-            except (OSError, anyio.get_cancelled_exc_class()):
-                self._discard_unowned_captures()
-            return
-
         try:
+            torn_down = await self._teardown_process_shielded()
+            if not torn_down:
+                if not preserve_exc:
+                    await _cancel_checkpoint()
+                return
+
+            if preserve_exc:
+                if exc_type is not None and issubclass(exc_type, anyio.get_cancelled_exc_class()):
+                    return
+                try:
+                    await self._read_captures_unshielded()
+                except (OSError, anyio.get_cancelled_exc_class()):
+                    return
+                return
+
             await _cancel_checkpoint()
-        except BaseException:
-            self._discard_unowned_captures()
-            raise
-        await self._read_captures_unshielded()
+            await self._read_captures_unshielded()
+        finally:
+            self._scope_exited = True
+            if not self._capture_lock.locked():
+                self._close_capture_files()
 
     async def terminate(self) -> ProcessResult:
         """Tear down this process group (shielded) then read captured stdio (unshielded)."""
@@ -793,11 +785,7 @@ class _AnyioManagedProcess:
             await _cancel_checkpoint()
             return ProcessResult(returncode=-1, stdout="", stderr="", timed_out=True)
 
-        try:
-            await _cancel_checkpoint()
-        except BaseException:
-            self._discard_unowned_captures()
-            raise
+        await _cancel_checkpoint()
         return await self._read_captures_unshielded()
 
 
