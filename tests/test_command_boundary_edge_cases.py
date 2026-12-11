@@ -18,6 +18,7 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
+import smolquint.quint as quint_module
 from smolquint.async_process import AsyncProcessRunner
 from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, SpecTestTarget
@@ -669,3 +670,155 @@ def test_on_cancel_error_keeps_interrupt_as_primary_result(
     kbd_err = capsys.readouterr().err
     assert "Error: Check interrupted." in kbd_err
     assert "receipt directory read-only" in kbd_err
+
+
+# --- Round 2 (8): settle_signals() cancels before irreversible rendering -----
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+async def test_settle_signals_cancels_before_rendering_on_both_backends(
+    sig: signal.Signals,
+) -> None:
+    """A signal sent synchronously before `await ctx.settle_signals()` aborts before rendering."""
+    rendered: list[str] = []
+
+    async def _body(ctx: CommandContext) -> None:
+        os.kill(os.getpid(), sig)
+        await ctx.settle_signals()
+        rendered.append("PASS specs/counter.qnt")
+
+    with pytest.raises(CommandCancelledError) as exc_info:
+        await cli_module.run_command_async(_body, command_label="Check")
+
+    assert rendered == []
+    assert exc_info.value.sig is sig
+    assert exc_info.value.__cause__ is None
+    assert str(exc_info.value) == f"Check interrupted by {sig.name}."
+
+
+@pytest.mark.anyio
+async def test_settle_signals_proceeds_when_no_signal_and_checkpoints_without_drainer() -> None:
+    """`settle_signals()` lets rendering proceed with no signal and checkpoints when standalone."""
+    rendered: list[str] = []
+
+    async def _body(ctx: CommandContext) -> str:
+        await ctx.settle_signals()
+        rendered.append("PASS specs/counter.qnt")
+        return "ok"
+
+    assert await cli_module.run_command_async(_body, command_label="Check") == "ok"
+    assert rendered == ["PASS specs/counter.qnt"]
+
+    # Standalone CommandContext (no signal drainer, matching the all-SIG_IGN path).
+    standalone = CommandContext()
+    await standalone.settle_signals()
+    reached_after_cancel = False
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await standalone.settle_signals()
+        reached_after_cancel = True  # pragma: no cover  Must be cancelled at checkpoint.
+    assert scope.cancelled_caught is True
+    assert reached_after_cancel is False
+
+
+def test_sigint_during_final_test_out_json_read_renders_empty_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGINT during `quint._read_out_json` exits 130 with empty stdout and interrupt stderr."""
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False)
+    project = tmp_path / "settle-check-project"
+    _write_project(project, with_tests=True)
+    monkeypatch.chdir(project)
+
+    def _handle(request: ProcessRequest) -> ProcessResult:
+        if request.argv[1] == "test":
+            for tok in request.argv:
+                if tok.startswith("--out="):
+                    Path(tok.removeprefix("--out=")).write_text(
+                        '{"stage": "testing", "passed": ["incrementTest"], '
+                        '"failed": [], "ignored": []}',
+                        encoding="utf-8",
+                    )
+                    break
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    quint_bytes = b"#!/bin/sh\nexit 0\n"
+    eval_tar = _build_deterministic_evaluator_tar()
+    pins = _make_pins(quint_bytes, eval_tar)
+    q_pin = pins.quint_for(Platform.LINUX_X86_64)
+    e_pin = pins.evaluator_for(Platform.LINUX_X86_64)
+    runtime = Runtime(
+        platform=Platform.LINUX_X86_64,
+        cache_dir=tmp_path / "settle-check-cache",
+        downloader=FakeDownloader({q_pin.url: quint_bytes, e_pin.url: eval_tar}),
+        process_runner=FakeProcessRunner(),
+        async_process_runner=FakeAsyncProcessRunner(_handle),
+        pins=pins,
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    real_read_out = quint_module._read_out_json  # noqa: SLF001  Reproduce final-read SIGINT race.
+
+    def _read_out_and_sigint(out_json: Path) -> dict[str, object] | None:
+        payload = real_read_out(out_json)
+        os.kill(os.getpid(), signal.SIGINT)
+        return payload
+
+    monkeypatch.setattr(quint_module, "_read_out_json", _read_out_and_sigint)
+
+    result = CliRunner(env={"COLUMNS": "200", "TERMINAL_WIDTH": "200"}).invoke(
+        cli_module.app,
+        ["check"],
+        prog_name="smolquint",
+    )
+
+    assert result.exit_code == SIGNAL_EXIT_OFFSET + int(signal.SIGINT)
+    assert result.stdout == ""
+    assert result.stderr == "Error: Check interrupted by SIGINT.\n"
+
+
+# ------ Round 2 (9): Outer cancellation propagates natively on exit ----------
+
+
+@pytest.mark.anyio
+async def test_outer_cancel_not_swallowed_on_return_error_or_local_signal() -> None:
+    """Cancelling an enclosing scope always propagates natively out of `run_command_async`."""
+    # 1. Body cancels outer scope and returns a value (41).
+    returned: list[int] = []
+    with anyio.CancelScope() as outer_return:
+
+        async def _return_after_outer_cancel(_ctx: CommandContext) -> int:
+            outer_return.cancel()
+            return 41
+
+        returned.append(
+            await cli_module.run_command_async(_return_after_outer_cancel, command_label="Check")
+        )
+    assert outer_return.cancelled_caught is True
+    assert returned == []
+
+    # 2. Body cancels outer scope and raises CacheError.
+    with anyio.CancelScope() as outer_error:
+
+        async def _raise_after_outer_cancel(_ctx: CommandContext) -> None:
+            outer_error.cancel()
+            msg = "should not hide outer cancel"
+            raise CacheError(msg)
+
+        await cli_module.run_command_async(_raise_after_outer_cancel, command_label="Check")
+    assert outer_error.cancelled_caught is True
+
+    # 3. Local signal is recorded AND outer scope is cancelled before body returns.
+    with anyio.CancelScope() as outer_and_signal:
+
+        async def _signal_and_outer_cancel(ctx: CommandContext) -> int:
+            with anyio.move_on_after(2.0, shield=True):
+                os.kill(os.getpid(), signal.SIGTERM)
+                await ctx.settle_signals()
+                outer_and_signal.cancel()
+            return 41
+
+        await cli_module.run_command_async(_signal_and_outer_cancel, command_label="Check")
+    assert outer_and_signal.cancelled_caught is True

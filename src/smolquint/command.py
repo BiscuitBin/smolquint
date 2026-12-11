@@ -3,7 +3,9 @@
 
 import contextlib
 import signal
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
+
+import anyio
 
 HANDLED_SIGNALS: tuple[signal.Signals, ...] = (
     signal.SIGINT,
@@ -37,10 +39,15 @@ class CommandCancelledError(BaseException):
 class CommandContext:
     """Per-command state shared between the CLI signal-receiver task and the command body."""
 
-    def __init__(self) -> None:
-        """Initialize an empty command context with no active check or signal forwarder."""
+    def __init__(
+        self,
+        *,
+        signal_drainer: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Initialize an empty command context with an optional signal-draining hook."""
         self._active_check_id: str | None = None
         self._signal_forwarder: Callable[[signal.Signals], None] | None = None
+        self._signal_drainer = signal_drainer
 
     @property
     def active_check_id(self) -> str | None:
@@ -77,3 +84,13 @@ class CommandContext:
             return False
         forwarder(sig)
         return True
+
+    async def settle_signals(self) -> None:
+        """Drain pending signal deliveries, then run one unshielded cancellation checkpoint.
+
+        Call before any irreversible synchronous step (such as report rendering or receipt writes)
+        so a signal delivered during preceding synchronous code cancels the command scope first.
+        """
+        if self._signal_drainer is not None:
+            await self._signal_drainer()
+        await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).

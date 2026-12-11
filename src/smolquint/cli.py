@@ -176,10 +176,9 @@ async def run_command_async(
     pending deliveries are drained non-blockingly before closing the receiver (leaving nothing
     dropped on asyncio or re-delivered on Trio), and prior host dispositions are restored on exit.
     """
-    ctx = CommandContext()
     active_prior = _active_signal_dispositions()
     if not active_prior:
-        return await body(ctx)
+        return await body(CommandContext())
 
     received_signal: signal.Signals | None = None
     cancelled_check_id: str | None = None
@@ -188,6 +187,11 @@ async def run_command_async(
     body_error: BaseException | None = None
     command_scope_box: list[anyio.CancelScope] = []
     scope_ready = anyio.Event()
+
+    async def _drain() -> None:
+        await _drain_pending_signals(lambda: seen_signals)
+
+    ctx = CommandContext(signal_drainer=_drain)
 
     try:
         with anyio.open_signal_receiver(*active_prior) as signals:
@@ -219,11 +223,12 @@ async def run_command_async(
                         raise
                     body_error = exc
                 finally:
-                    await _drain_pending_signals(lambda: seen_signals)
+                    await _drain()
                 tg.cancel_scope.cancel()
     finally:
         _restore_signal_dispositions(active_prior)
 
+    await _cancel_checkpoint()
     return _finalize_command_outcome(
         command_label=command_label,
         received_signal=received_signal,
@@ -502,9 +507,10 @@ def check_command() -> None:
     """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
     cwd = Path.cwd()
 
-    async def _run(_ctx: CommandContext) -> None:
+    async def _run(ctx: CommandContext) -> None:
         runtime = _build_runtime()
         report = await run_check(cwd, runtime)
+        await ctx.settle_signals()
         _emit_check_report(report)
 
     run_command(_run, command_label="Check")
