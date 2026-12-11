@@ -6,8 +6,9 @@ import json
 import sys
 from pathlib import Path
 
-import anyio
 import pytest
+
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 
 # Probe runs in a fresh, isolated interpreter (`python -I`) so imports from the
 # pytest process cannot affect `sys.modules`.
@@ -36,13 +37,11 @@ CLI_ONLY = frozenset({"typer", "rich", "click"})
 @pytest.fixture(scope="module")
 async def imported() -> dict[str, object]:
     """Inspect `import smolquint` inside a fresh isolated Python process."""
-    result = await anyio.run_process(
-        [sys.executable, "-I", "-c", PROBE],
-        check=False,
+    result = await AnyioProcessRunner().run(
+        ProcessRequest(argv=(sys.executable, "-I", "-c", PROBE))
     )
-    stderr = result.stderr.decode("utf-8", errors="replace")
-    assert result.returncode == 0, stderr
-    report: dict[str, object] = json.loads(result.stdout.decode("utf-8"))
+    assert result.returncode == 0, result.stderr
+    report: dict[str, object] = json.loads(result.stdout)
     return report
 
 

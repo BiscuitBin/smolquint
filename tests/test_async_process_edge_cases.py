@@ -3,6 +3,7 @@
 
 import contextlib
 import errno
+import json
 import os
 import select
 import shlex
@@ -11,7 +12,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, ParamSpec
+from typing import IO, TYPE_CHECKING, Literal, ParamSpec
 
 import anyio
 import anyio.abc
@@ -1289,3 +1290,178 @@ async def test_round4_g2_cancelled_teardown_waiter_preserves_owner_capture_outpu
     runner = AnyioProcessRunner(terminate_grace_seconds=0.5)
     for idx in range(3):
         await _run_g2_once(runner, tmp_path, idx)
+
+
+async def _run_grace_period_sigterm_driver(
+    *,
+    mode: Literal["captured", "managed"],
+    tmp_path: Path,
+    anyio_backend: str,
+) -> tuple[dict[str, object], Path]:
+    """Run an isolated driver where a child signals SIGTERM back during TERM teardown grace."""
+    ready_file = tmp_path / f"grace-{mode}-ready.pid"
+    ack_file = tmp_path / f"grace-{mode}-ack.txt"
+
+    if mode == "captured":
+        body_lines = [
+            "    real_open = anyio.open_process",
+            "    async def _open_and_wait(*args, **kwargs):",
+            "        proc = await real_open(*args, **kwargs)",
+            "        with anyio.move_on_after(5.0):",
+            "            while not ready_file.is_file():",
+            "                await anyio.sleep(0.01)",
+            "        return proc",
+            "    anyio.open_process = _open_and_wait",
+            "    try:",
+            "        await runner.run(",
+            "            ProcessRequest(",
+            "                argv=(sys.executable, '-I', '-c', child_code),",
+            "                env={'PATH': '/usr/bin:/bin'},",
+            "                timeout_seconds=0.55,",
+            "            )",
+            "        )",
+            "    finally:",
+            "        anyio.open_process = real_open",
+        ]
+    else:
+        body_lines = [
+            "    async with runner.start(",
+            "        ProcessRequest(",
+            "            argv=(sys.executable, '-I', '-c', child_code),",
+            "            env={'PATH': '/usr/bin:/bin'},",
+            "        )",
+            "    ) as proc:",
+            "        with anyio.move_on_after(5.0):",
+            "            while not ready_file.is_file():",
+            "                await anyio.sleep(0.01)",
+            "        assert ready_file.is_file(), 'child did not write ready file'",
+            "        await proc.terminate()",
+        ]
+
+    driver_lines = [
+        "import errno, json, os, pathlib, signal, sys",
+        "import anyio",
+        "import smolquint.cli as cli_module",
+        "from smolquint.command import CommandCancelledError",
+        "from smolquint.process import AnyioProcessRunner, ProcessRequest",
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL)",
+        f"ready_file = pathlib.Path({str(ready_file)!r})",
+        f"ack_file = pathlib.Path({str(ack_file)!r})",
+        "parent_pid = os.getpid()",
+        "child_code = '\\n'.join([",
+        "    'import os, pathlib, signal, time',",
+        "    f'ack_path = pathlib.Path({str(ack_file)!r})',",
+        "    f'ready_path = pathlib.Path({str(ready_file)!r})',",
+        "    f'parent_pid = {parent_pid}',",
+        "    'def _on_term(_signum, _frame):',",
+        "    '    tmp_ack = ack_path.with_suffix(\".tmp\")',",
+        '    \'    tmp_ack.write_text("TERM", encoding="utf-8")\',',
+        "    '    tmp_ack.replace(ack_path)',",
+        "    '    os.kill(parent_pid, signal.SIGTERM)',",
+        "    'signal.signal(signal.SIGTERM, _on_term)',",
+        "    'tmp_ready = ready_path.with_suffix(\".tmp\")',",
+        "    'tmp_ready.write_text(str(os.getpid()), encoding=\"utf-8\")',",
+        "    'tmp_ready.replace(ready_path)',",
+        "    'while True:',",
+        "    '    time.sleep(1.0)',",
+        "])",
+        "killpg_events = []",
+        "real_killpg = os.killpg",
+        "def _recording_killpg(pgid, sig):",
+        "    if sig != 0:",
+        "        killpg_events.append((pgid, int(sig)))",
+        "    return real_killpg(pgid, sig)",
+        "os.killpg = _recording_killpg",
+        "runner = AnyioProcessRunner(terminate_grace_seconds=0.3)",
+        "async def _body(_ctx):",
+        *body_lines,
+        "async def _main():",
+        "    cancelled = False",
+        "    cancelled_sig = None",
+        "    try:",
+        "        await cli_module.run_command_async(_body, command_label='Check')",
+        "    except CommandCancelledError as exc:",
+        "        cancelled = True",
+        "        cancelled_sig = int(exc.sig)",
+        "    child_pid = int(ready_file.read_text(encoding='utf-8').strip())",
+        "    child_esrch = False",
+        "    try:",
+        "        os.kill(child_pid, 0)",
+        "    except ProcessLookupError as exc:",
+        "        child_esrch = exc.errno == errno.ESRCH",
+        "    child_signals = [sig for pgid, sig in killpg_events if pgid == child_pid]",
+        "    payload = {",
+        "        'cancelled': cancelled,",
+        "        'sig': cancelled_sig,",
+        "        'child_pid': child_pid,",
+        "        'child_killpg_signals': child_signals,",
+        "        'child_esrch': child_esrch,",
+        "    }",
+        "    print(json.dumps(payload))",
+        f"anyio.run(_main, backend={anyio_backend!r})",
+    ]
+    driver_code = "\n".join(driver_lines)
+
+    outer = AnyioProcessRunner(terminate_grace_seconds=0.5)
+    driver_res = await outer.run(
+        ProcessRequest(
+            argv=(sys.executable, "-c", driver_code),
+            timeout_seconds=15.0,
+        )
+    )
+    assert driver_res.timed_out is False, driver_res.stderr
+    assert driver_res.returncode == 0, (
+        f"stdout={driver_res.stdout!r}\nstderr={driver_res.stderr!r}"
+    )
+    payload: dict[str, object] = json.loads(driver_res.stdout.strip().splitlines()[-1])
+    return payload, ack_file
+
+
+@pytest.mark.anyio
+async def test_sigterm_during_captured_run_grace_period_still_escalates_to_sigkill(
+    tmp_path: Path,
+    anyio_backend: str,
+) -> None:
+    """SIGTERM delivered during captured `run()` grace still escalates TERM->KILL and cancels."""
+    payload, ack_file = await _run_grace_period_sigterm_driver(
+        mode="captured",
+        tmp_path=tmp_path,
+        anyio_backend=anyio_backend,
+    )
+
+    assert payload["cancelled"] is True
+    assert payload["sig"] == int(signal.SIGTERM)
+    assert payload["child_killpg_signals"] == [int(signal.SIGTERM), int(signal.SIGKILL)]
+    assert ack_file.read_text(encoding="utf-8") == "TERM"
+    assert payload["child_esrch"] is True
+    child_pid = payload["child_pid"]
+    assert isinstance(child_pid, int)
+    await _assert_process_gone(child_pid)
+    with pytest.raises(ProcessLookupError) as pid_exc:
+        os.kill(child_pid, 0)
+    assert pid_exc.value.errno == errno.ESRCH
+
+
+@pytest.mark.anyio
+async def test_sigterm_during_managed_terminate_grace_period_still_escalates_to_sigkill(
+    tmp_path: Path,
+    anyio_backend: str,
+) -> None:
+    """SIGTERM delivered during `proc.terminate()` grace still escalates TERM->KILL and cancels."""
+    payload, ack_file = await _run_grace_period_sigterm_driver(
+        mode="managed",
+        tmp_path=tmp_path,
+        anyio_backend=anyio_backend,
+    )
+
+    assert payload["cancelled"] is True
+    assert payload["sig"] == int(signal.SIGTERM)
+    assert payload["child_killpg_signals"] == [int(signal.SIGTERM), int(signal.SIGKILL)]
+    assert ack_file.read_text(encoding="utf-8") == "TERM"
+    assert payload["child_esrch"] is True
+    child_pid = payload["child_pid"]
+    assert isinstance(child_pid, int)
+    await _assert_process_gone(child_pid)
+    with pytest.raises(ProcessLookupError) as pid_exc:
+        os.kill(child_pid, 0)
+    assert pid_exc.value.errno == errno.ESRCH

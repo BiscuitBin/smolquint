@@ -166,23 +166,32 @@ def test_only_two_reasoned_inline_tid251_suppressions_exist() -> None:
     import io  # noqa: PLC0415  Local import for comment-token scan.
     import tokenize  # noqa: PLC0415  Local import for comment-token scan.
 
-    noqa_tid251_re = re.compile(r"#\s*noqa\s*:[^\n]*\bTID251\b")
-    found: dict[str, list[int]] = {}
+    noqa_re = re.compile(
+        r"#\s*noqa\s*:\s*(?P<codes>[A-Z0-9]+(?:\s*,\s*[A-Z0-9]+)*)(?P<reason>.*)$"
+    )
+    found: dict[str, list[tuple[int, str]]] = {}
     for root_dir in (REPO_ROOT / "src", REPO_ROOT / "tests"):
         for py_file in sorted(root_dir.rglob("*.py")):
             rel = py_file.relative_to(REPO_ROOT).as_posix()
             source = py_file.read_text(encoding="utf-8")
-            lines = [
-                tok.start[0]
-                for tok in tokenize.generate_tokens(io.StringIO(source).readline)
-                if tok.type == tokenize.COMMENT and noqa_tid251_re.search(tok.string)
-            ]
-            if lines:
-                found[rel] = lines
+            matches: list[tuple[int, str]] = []
+            for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+                if tok.type != tokenize.COMMENT:
+                    continue
+                match = noqa_re.search(tok.string)
+                if match is None:
+                    continue
+                codes = {code.strip() for code in match.group("codes").split(",")}
+                if "TID251" in codes:
+                    matches.append((tok.start[0], match.group("reason").strip()))
+            if matches:
+                found[rel] = matches
 
     assert set(found) == {"src/smolquint/cli.py", "src/smolquint/download.py"}, found
-    assert len(found["src/smolquint/cli.py"]) == 1, found
-    assert len(found["src/smolquint/download.py"]) == 1, found
+    for rel, entries in found.items():
+        assert len(entries) == 1, found
+        lineno, reason = entries[0]
+        assert reason, f"{rel}:{lineno} `# noqa: TID251` is missing a reason after the code"
 
 
 def test_ast_gate_accepts_clean_structured_concurrency_code(tmp_path: Path) -> None:
