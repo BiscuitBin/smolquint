@@ -1,13 +1,17 @@
 # Copyright 2026 Steven Cutting
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
+import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import anyio
+
 from smolquint.cache import ToolCache, ensure_cache_outside_project, resolve_cache_dir
+from smolquint.command import CommandContext
 from smolquint.config import ProjectConfig, find_project_root, load_config
-from smolquint.download import Downloader, UrllibDownloader
+from smolquint.download import Downloader, HttpxDownloader
 from smolquint.errors import (
     ArchiveError,
     ConfigError,
@@ -18,11 +22,10 @@ from smolquint.errors import (
 from smolquint.mutants import PatchApplier, UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import SHIPPED_PINS, PinSet, Platform, detect_platform
 from smolquint.process import (
+    AnyioProcessRunner,
     LoopbackPortAllocator,
     PortAllocator,
     ProcessRunner,
-    SubprocessRunner,
-    cancellation_scope,
 )
 from smolquint.quint import (
     QuintToolchain,
@@ -75,8 +78,8 @@ def default_runtime() -> Runtime:
     return Runtime(
         platform=detect_platform(),
         cache_dir=resolve_cache_dir(),
-        downloader=UrllibDownloader(),
-        process_runner=SubprocessRunner(),
+        downloader=HttpxDownloader(),
+        process_runner=AnyioProcessRunner(),
         pins=SHIPPED_PINS,
         port_allocator=LoopbackPortAllocator(),
         patch_applier=UnifiedDiffPatchApplier(),
@@ -116,23 +119,27 @@ class CheckReport:
         return sum(1 for item in self.tests if not item.passed)
 
 
-def _prepare_quint_toolchain(project_root: Path | None, runtime: Runtime) -> QuintToolchain:
+async def _prepare_quint_toolchain(
+    project_root: Path | None,
+    runtime: Runtime,
+) -> QuintToolchain:
     """Ensure the pinned Quint binary and managed `QUINT_HOME` with Rust evaluator are ready."""
     cache = ToolCache(
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
+        thread_limiter=runtime.process_runner.thread_limiter(),
     )
-    quint_binary = cache.ensure_binary(runtime.pins.quint_for(runtime.platform))
-    quint_home = cache.ensure_project_quint_home(
+    quint_binary = await cache.ensure_binary(runtime.pins.quint_for(runtime.platform))
+    quint_home = await cache.ensure_project_quint_home(
         project_root,
         evaluator_pin=runtime.pins.evaluator_for(runtime.platform),
     )
     return QuintToolchain(binary=quint_binary, quint_home=quint_home)
 
 
-def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
-    """Validate config and specs, install Quint + evaluator, typecheck specs, and run tests."""
+def _preflight_check_config(project_dir: Path) -> ProjectConfig:
+    """Load `smolquint.toml` and confirm all configured check and test specs exist."""
     config = load_config(project_dir)
 
     missing_list: list[Path] = []
@@ -144,43 +151,59 @@ def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
             missing_list.append(spec)
     if missing_list:
         raise MissingSpecsError(tuple(missing_list))
+    return config
 
-    toolchain = _prepare_quint_toolchain(config.root, runtime)
+
+async def run_check(project_dir: Path, runtime: Runtime) -> CheckReport:
+    """Validate config and specs, install Quint + evaluator, typecheck specs, and run tests."""
+    config = _preflight_check_config(project_dir)
+    toolchain = await _prepare_quint_toolchain(config.root, runtime)
 
     spec_results = tuple(
-        typecheck_spec(
-            toolchain=toolchain,
-            project_root=config.root,
-            spec_relpath=spec,
-            runner=runtime.process_runner,
-        )
-        for spec in config.specs
+        [
+            await typecheck_spec(
+                toolchain=toolchain,
+                project_root=config.root,
+                spec_relpath=spec,
+                runner=runtime.process_runner,
+            )
+            for spec in config.specs
+        ]
     )
 
     if not all(item.passed for item in spec_results):
         return CheckReport(specs=spec_results)
 
     test_results = tuple(
-        run_spec_test(
-            toolchain=toolchain,
-            project_root=config.root,
-            target=target,
-            runner=runtime.process_runner,
-        )
-        for target in config.tests
+        [
+            await run_spec_test(
+                toolchain=toolchain,
+                project_root=config.root,
+                target=target,
+                runner=runtime.process_runner,
+            )
+            for target in config.tests
+        ]
     )
     return CheckReport(specs=spec_results, tests=test_results)
 
 
-def run_quint(cwd: Path, args: Sequence[str], runtime: Runtime) -> int:
+async def run_quint(
+    cwd: Path,
+    args: Sequence[str],
+    runtime: Runtime,
+    *,
+    command_context: CommandContext | None = None,
+) -> int:
     """Prepare the pinned Quint toolchain and pass `args` through with inherited stdio."""
     project_root = find_project_root(cwd)
-    toolchain = _prepare_quint_toolchain(project_root, runtime)
-    return run_quint_passthrough(
+    toolchain = await _prepare_quint_toolchain(project_root, runtime)
+    return await run_quint_passthrough(
         toolchain=toolchain,
         cwd=cwd,
         args=args,
         runner=runtime.process_runner,
+        command_context=command_context,
     )
 
 
@@ -214,12 +237,13 @@ def _preflight_verify_config(project_dir: Path) -> ProjectConfig:
     return config
 
 
-def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToolchain:
+async def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToolchain:
     """Install/verify Quint, Rust evaluator, Temurin JRE, and Apalache into the per-user cache."""
     cache = ToolCache(
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
+        thread_limiter=runtime.process_runner.thread_limiter(),
     )
     quint_pin = runtime.pins.quint_for(runtime.platform)
     evaluator_pin = runtime.pins.evaluator_for(runtime.platform)
@@ -236,10 +260,13 @@ def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToo
         )
         raise ArchiveError(msg)
 
-    quint_binary = cache.ensure_binary(quint_pin)
-    cache.ensure_project_quint_home(project_root, evaluator_pin=evaluator_pin)
-    jre_dir = cache.ensure_archive(jre_pin, required_executables=jre_pin.required_executables)
-    apalache_dir = cache.ensure_archive(
+    quint_binary = await cache.ensure_binary(quint_pin)
+    await cache.ensure_project_quint_home(project_root, evaluator_pin=evaluator_pin)
+    jre_dir = await cache.ensure_archive(
+        jre_pin,
+        required_executables=jre_pin.required_executables,
+    )
+    apalache_dir = await cache.ensure_archive(
         apalache_pin,
         required_executables=apalache_pin.required_executables,
     )
@@ -260,41 +287,45 @@ def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> VerifyToo
     )
 
 
-def _run_planned_verify_check(
+async def _run_planned_verify_check(
     check: PlannedVerifyCheck,
     *,
     toolchain: VerifyToolchain,
     config: ProjectConfig,
     runtime: Runtime,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
     """Execute one planned instance, canary, witness, or mutant check."""
     if check.kind is VerifyCheckKind.INSTANCE:
-        return verify_instance(
+        return await verify_instance(
             toolchain=toolchain,
             project_root=config.root,
             instance=check.instance,
             runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
+            command_ctx=command_ctx,
         )
     if check.kind is VerifyCheckKind.CANARY:
-        return verify_canary(
+        return await verify_canary(
             toolchain=toolchain,
             project_root=config.root,
             instance=check.instance,
             runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
+            command_ctx=command_ctx,
         )
     if check.kind is VerifyCheckKind.WITNESS:
         assert check.target is not None  # noqa: S101  Witness checks always carry a target name.
-        return verify_witness(
+        return await verify_witness(
             toolchain=toolchain,
             project_root=config.root,
             target=WitnessTarget(instance=check.instance, witness=check.target),
             runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
+            command_ctx=command_ctx,
         )
     assert check.mutant is not None  # noqa: S101  Mutant checks always carry a mutant config.
-    return verify_mutant(
+    return await verify_mutant(
         toolchain=toolchain,
         project_root=config.root,
         instance=check.instance,
@@ -303,68 +334,107 @@ def _run_planned_verify_check(
         port_allocator=runtime.port_allocator,
         patch_applier=runtime.patch_applier,
         configured_specs=config.specs,
+        command_ctx=command_ctx,
     )
 
 
-def run_verify(
+async def _emit_verify_receipt_if_requested(
+    *,
+    receipt_target: tuple[Path, ReceiptIdentity] | None,
+    platform: Platform,
+    effective_part: VerifyPart,
+    report: VerifyReport,
+    command_ctx: CommandContext | None,
+) -> None:
+    """Settle signals before writing the receipt and remove it if cancelled during write."""
+    if receipt_target is None:
+        return
+    target_path, identity = receipt_target
+    receipt = build_verify_receipt(
+        identity=identity,
+        platform=platform,
+        part=effective_part,
+        report=report,
+    )
+    if command_ctx is not None:
+        await command_ctx.settle_signals()
+    write_verify_receipt(target_path, receipt)
+    if command_ctx is not None:
+        try:
+            await command_ctx.settle_signals()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                target_path.unlink(missing_ok=True)
+            raise
+
+
+async def run_verify(
     project_dir: Path,
     runtime: Runtime,
     *,
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
+    command_ctx: CommandContext | None = None,
 ) -> VerifyReport:
     """Validate verify config, cache tools, run all (or one part's) checks, and emit a receipt."""
     if part is not None and receipt_path is None:
         msg = "`--part` requires a receipt output path (`--receipt PATH`)."
         raise ReceiptError(msg)
 
-    with cancellation_scope():
-        if receipt_path is not None:
-            prepare_receipt_output_path(receipt_path)
+    if receipt_path is not None:
+        prepare_receipt_output_path(receipt_path)
 
-        config = _preflight_verify_config(project_dir)
-        receipt_target: tuple[Path, ReceiptIdentity] | None = None
-        if receipt_path is not None:
-            receipt_target = (
-                receipt_path,
-                ReceiptIdentity.capture(config, pins=runtime.pins),
-            )
+    config = _preflight_verify_config(project_dir)
+    receipt_target: tuple[Path, ReceiptIdentity] | None = None
+    if receipt_path is not None:
+        receipt_target = (
+            receipt_path,
+            ReceiptIdentity.capture(config, pins=runtime.pins),
+        )
 
-        if part is not None:
-            planned = plan_verify_checks(config)
-            selected = select_verify_part(planned, part)
-            if not selected:
-                ensure_cache_outside_project(runtime.cache_dir, config.root)
-                report = VerifyReport(checks=())
-            else:
-                toolchain = _prepare_verify_toolchain(config.root, runtime)
-                results = tuple(
-                    _run_planned_verify_check(
+    if command_ctx is not None:
+        await command_ctx.settle_signals()
+
+    if part is not None:
+        planned = plan_verify_checks(config)
+        selected = select_verify_part(planned, part)
+        if not selected:
+            ensure_cache_outside_project(runtime.cache_dir, config.root)
+            report = VerifyReport(checks=())
+        else:
+            toolchain = await _prepare_verify_toolchain(config.root, runtime)
+            results = tuple(
+                [
+                    await _run_planned_verify_check(
                         check,
                         toolchain=toolchain,
                         config=config,
                         runtime=runtime,
+                        command_ctx=command_ctx,
                     )
                     for check in selected
-                )
-                report = VerifyReport(checks=results)
-            effective_part = part
-        else:
-            toolchain = _prepare_verify_toolchain(config.root, runtime)
-            instances_by_name = {inst.name: inst for inst in config.verify.instances}
-            instance_results = tuple(
-                result
-                for inst in config.verify.instances
-                for result in verify_instance_checks(
+                ]
+            )
+            report = VerifyReport(checks=results)
+        effective_part = part
+    else:
+        toolchain = await _prepare_verify_toolchain(config.root, runtime)
+        instances_by_name = {inst.name: inst for inst in config.verify.instances}
+        instance_results: list[VerifyCheckResult] = []
+        for inst in config.verify.instances:
+            instance_results.extend(
+                await verify_instance_checks(
                     toolchain=toolchain,
                     project_root=config.root,
                     instance=inst,
                     runner=runtime.process_runner,
                     port_allocator=runtime.port_allocator,
+                    command_ctx=command_ctx,
                 )
             )
-            mutant_results = tuple(
-                verify_mutant(
+        mutant_results = tuple(
+            [
+                await verify_mutant(
                     toolchain=toolchain,
                     project_root=config.root,
                     instance=instances_by_name[mutant.instance],
@@ -373,31 +443,30 @@ def run_verify(
                     port_allocator=runtime.port_allocator,
                     patch_applier=runtime.patch_applier,
                     configured_specs=config.specs,
+                    command_ctx=command_ctx,
                 )
                 for mutant in config.verify.mutants
-            )
-            report = VerifyReport(checks=(*instance_results, *mutant_results))
-            effective_part = VerifyPart(index=1, total=1)
+            ]
+        )
+        report = VerifyReport(checks=(*instance_results, *mutant_results))
+        effective_part = VerifyPart(index=1, total=1)
 
-        if receipt_target is not None:
-            target_path, identity = receipt_target
-            receipt = build_verify_receipt(
-                identity=identity,
-                platform=runtime.platform,
-                part=effective_part,
-                report=report,
-            )
-            write_verify_receipt(target_path, receipt)
-
-        return report
+    await _emit_verify_receipt_if_requested(
+        receipt_target=receipt_target,
+        platform=runtime.platform,
+        effective_part=effective_part,
+        report=report,
+        command_ctx=command_ctx,
+    )
+    return report
 
 
-def run_verify_join(
+async def run_verify_join(
     project_dir: Path,
     receipt_paths: Sequence[Path],
     *,
     pins: PinSet = SHIPPED_PINS,
 ) -> VerifyJoinReport:
     """Validate and join verification receipts against the current config and pin set offline."""
-    with cancellation_scope():
-        return join_verify_receipts(project_dir, receipt_paths, pins=pins)
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+    return join_verify_receipts(project_dir, receipt_paths, pins=pins)

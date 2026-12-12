@@ -5,13 +5,23 @@ import json
 import os
 import signal
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
+import anyio
+
+from smolquint.command import CommandContext
 from smolquint.config import SpecTestTarget
 from smolquint.errors import ToolExecutionError
-from smolquint.process import ProcessRequest, ProcessResult, ProcessRunner, StdioMode
+from smolquint.process import (
+    ManagedProcess,
+    ProcessRequest,
+    ProcessResult,
+    ProcessRunner,
+    StdioMode,
+)
 
 DEFAULT_TYPECHECK_TIMEOUT_SECONDS = 120.0
 DEFAULT_TEST_TIMEOUT_SECONDS = 120.0
@@ -215,7 +225,82 @@ class QuintToolchain:
     quint_home: Path
 
 
-def typecheck_spec(
+def _build_typecheck_request(
+    *,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    spec_relpath: Path,
+    scratch: str,
+    timeout_seconds: float,
+) -> ProcessRequest:
+    """Create isolated scratch dirs and build the `quint typecheck` ProcessRequest."""
+    scratch_root = Path(scratch)
+    home_dir = scratch_root / "home"
+    tmp_dir = scratch_root / "tmp"
+    home_dir.mkdir()
+    tmp_dir.mkdir()
+
+    env = build_quint_env(
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        quint_home=toolchain.quint_home,
+    )
+    return ProcessRequest(
+        argv=(
+            normalize_path(toolchain.binary),
+            "typecheck",
+            normalize_path(project_root / spec_relpath),
+        ),
+        cwd=project_root.resolve(),
+        env=env,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _build_spec_test_request(
+    *,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    target: SpecTestTarget,
+    scratch: str,
+    timeout_seconds: float,
+) -> tuple[ProcessRequest, Path]:
+    """Create isolated scratch dirs and build the `quint test` ProcessRequest and `--out` path."""
+    scratch_root = Path(scratch)
+    home_dir = scratch_root / "home"
+    tmp_dir = scratch_root / "tmp"
+    home_dir.mkdir()
+    tmp_dir.mkdir()
+    out_json = scratch_root / "test-out.json"
+
+    argv: list[str] = [
+        normalize_path(toolchain.binary),
+        "test",
+        f"--out={normalize_path(out_json)}",
+    ]
+    if target.main is not None:
+        argv.append(f"--main={target.main}")
+    if target.match is not None:
+        argv.append(f"--match={target.match}")
+    if target.max_samples is not None:
+        argv.append(f"--max-samples={target.max_samples}")
+    argv.append(normalize_path(project_root / target.spec))
+
+    env = build_quint_env(
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        quint_home=toolchain.quint_home,
+    )
+    request = ProcessRequest(
+        argv=tuple(argv),
+        cwd=project_root.resolve(),
+        env=env,
+        timeout_seconds=timeout_seconds,
+    )
+    return request, out_json
+
+
+async def typecheck_spec(
     *,
     toolchain: QuintToolchain,
     project_root: Path,
@@ -224,27 +309,16 @@ def typecheck_spec(
     timeout_seconds: float = DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
 ) -> TypecheckSpecResult:
     """Run `quint typecheck` on one spec inside an isolated temporary child environment."""
-    spec_abs = normalize_path(project_root / spec_relpath)
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        scratch_root = Path(scratch)
-        home_dir = scratch_root / "home"
-        tmp_dir = scratch_root / "tmp"
-        home_dir.mkdir()
-        tmp_dir.mkdir()
-
-        env = build_quint_env(
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
-            quint_home=toolchain.quint_home,
-        )
-        request = ProcessRequest(
-            argv=(normalize_path(toolchain.binary), "typecheck", spec_abs),
-            cwd=project_root.resolve(),
-            env=env,
+        request = _build_typecheck_request(
+            toolchain=toolchain,
+            project_root=project_root,
+            spec_relpath=spec_relpath,
+            scratch=scratch,
             timeout_seconds=timeout_seconds,
         )
         try:
-            result = runner.run(request)
+            result = await runner.run(request)
         except ToolExecutionError as exc:
             return TypecheckSpecResult(
                 spec=spec_relpath,
@@ -261,8 +335,8 @@ def typecheck_spec(
             spec=spec_relpath,
             passed=False,
             returncode=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
+            stdout=result.stdout if result.drain_completed else "",
+            stderr=result.stderr if result.drain_completed else "",
             error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
             tool_error=True,
         )
@@ -288,7 +362,7 @@ def typecheck_spec(
     )
 
 
-def run_spec_test(
+async def run_spec_test(
     *,
     toolchain: QuintToolchain,
     project_root: Path,
@@ -297,41 +371,16 @@ def run_spec_test(
     timeout_seconds: float = DEFAULT_TEST_TIMEOUT_SECONDS,
 ) -> SpecTestResult:
     """Run `quint test` for one configured `[[tests]]` target using `--out <file.json>`."""
-    spec_abs = normalize_path(project_root / target.spec)
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        scratch_root = Path(scratch)
-        home_dir = scratch_root / "home"
-        tmp_dir = scratch_root / "tmp"
-        home_dir.mkdir()
-        tmp_dir.mkdir()
-        out_json = scratch_root / "test-out.json"
-
-        argv: list[str] = [
-            normalize_path(toolchain.binary),
-            "test",
-            f"--out={normalize_path(out_json)}",
-        ]
-        if target.main is not None:
-            argv.append(f"--main={target.main}")
-        if target.match is not None:
-            argv.append(f"--match={target.match}")
-        if target.max_samples is not None:
-            argv.append(f"--max-samples={target.max_samples}")
-        argv.append(spec_abs)
-
-        env = build_quint_env(
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
-            quint_home=toolchain.quint_home,
-        )
-        request = ProcessRequest(
-            argv=tuple(argv),
-            cwd=project_root.resolve(),
-            env=env,
+        request, out_json = _build_spec_test_request(
+            toolchain=toolchain,
+            project_root=project_root,
+            target=target,
+            scratch=scratch,
             timeout_seconds=timeout_seconds,
         )
         try:
-            result = runner.run(request)
+            result = await runner.run(request)
         except ToolExecutionError as exc:
             return SpecTestResult(
                 target=target,
@@ -352,8 +401,8 @@ def run_spec_test(
                 returncode=result.returncode,
                 passed_tests=(),
                 failed_tests=(),
-                stdout=result.stdout,
-                stderr=result.stderr,
+                stdout=result.stdout if result.drain_completed else "",
+                stderr=result.stderr if result.drain_completed else "",
                 error=f"tool error: quint test timed out after {timeout_seconds:g}s",
                 tool_error=True,
             )
@@ -375,44 +424,206 @@ def run_spec_test(
         return _interpret_test_report(target=target, result=result, out_json=out_json)
 
 
-def run_quint_passthrough(
+def _build_passthrough_request(
+    *,
+    toolchain: QuintToolchain,
+    cwd: Path,
+    args: Sequence[str],
+    scratch: str,
+    timeout_seconds: float | None,
+) -> ProcessRequest:
+    """Create isolated scratch dirs and build the inherited-stdio passthrough ProcessRequest."""
+    scratch_root = Path(scratch)
+    home_dir = scratch_root / "home"
+    tmp_dir = scratch_root / "tmp"
+    home_dir.mkdir()
+    tmp_dir.mkdir()
+
+    env = build_quint_env(
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        quint_home=toolchain.quint_home,
+        extra_env=collect_passthrough_env(),
+    )
+    return ProcessRequest(
+        argv=(normalize_path(toolchain.binary), *args),
+        cwd=cwd.resolve(),
+        env=env,
+        timeout_seconds=timeout_seconds,
+        stdio=StdioMode.INHERIT,
+    )
+
+
+class _ForwarderState(StrEnum):
+    """Lifecycle state of the passthrough signal forwarder."""
+
+    BUFFERING = "buffering"
+    FORWARDING = "forwarding"
+    TEARDOWN = "teardown"
+    FINISHED = "finished"
+
+
+class _PassthroughSignalForwarder:
+    """State machine forwarding post-decision signals to a passthrough child group.
+
+    States:
+    - `BUFFERING`: installed synchronously at the spawn decision point before `runner.start()`,
+        buffering signals until `start()` yields the handle.
+    - `FORWARDING`: replays buffered signals to `proc.send_signal()` and forwards live signals.
+    - `TEARDOWN`: entered when a live process group requires teardown after `proc.wait()` returns;
+        records the first signal received during active teardown for `128 + signal` exit-code
+        parity while forwarding to the group.
+    - `FINISHED`: post-exit state once the child group is gone; remains installed on
+        `CommandContext` until `run_command_async` closes its signal receiver, absorbing signals
+        without cancelling or emitting wrapper stderr and recording the first absorbed signal so
+        the command exits `128 + signal`.
+    """
+
+    def __init__(self, command_context: CommandContext | None = None) -> None:
+        self._command_context = command_context
+        self._state = _ForwarderState.BUFFERING
+        self._buffered: list[signal.Signals] = []
+        self._proc: ManagedProcess | None = None
+        self.interrupt_signal: signal.Signals | None = None
+
+    def _record_interrupt(self, sig: signal.Signals) -> None:
+        if self.interrupt_signal is None:
+            self.interrupt_signal = sig
+        if self._command_context is not None:
+            self._command_context.record_post_exit_signal(sig)
+
+    def __call__(self, sig: signal.Signals) -> None:
+        if self._state is _ForwarderState.BUFFERING:
+            self._buffered.append(sig)
+            return
+        if self._state is _ForwarderState.FORWARDING:
+            if self._proc is not None:
+                self._proc.send_signal(sig)
+            return
+        if self._state is _ForwarderState.TEARDOWN:
+            self._record_interrupt(sig)
+            if self._proc is not None:
+                self._proc.send_signal(sig)
+            return
+        self._record_interrupt(sig)
+
+    def attach_process(self, proc: ManagedProcess) -> None:
+        """Bind `proc`, switch to live forwarding, and replay any buffered signals in order."""
+        self._proc = proc
+        self._state = _ForwarderState.FORWARDING
+        buffered = self._buffered
+        self._buffered = []
+        for sig in buffered:
+            proc.send_signal(sig)
+
+    def enter_teardown(self) -> None:
+        """Record signals arriving during active descendant teardown for `128+sig` exit."""
+        self._state = _ForwarderState.TEARDOWN
+
+    def mark_finished(self) -> None:
+        """Switch to post-exit recording mode once the child process group is gone."""
+        self._state = _ForwarderState.FINISHED
+        self._proc = None
+        self._buffered.clear()
+
+
+async def _wait_for_passthrough_process(
+    proc: ManagedProcess,
+    *,
+    timeout_seconds: float | None,
+) -> tuple[int, bool]:
+    """Wait for `proc` to exit up to `timeout_seconds`, returning `(returncode, timed_out)`."""
+    if timeout_seconds is None:
+        return await proc.wait(), False
+    returncode = -1
+    with anyio.move_on_after(timeout_seconds) as wait_scope:
+        returncode = await proc.wait()
+    return returncode, wait_scope.cancelled_caught
+
+
+def _resolve_passthrough_exit_code(
+    *,
+    returncode: int,
+    timed_out: bool,
+    timeout_seconds: float | None,
+    interrupt_signal: signal.Signals | None,
+) -> int:
+    """Map passthrough child exit, wait timeout, or teardown/post-exit signal to the exit code."""
+    if interrupt_signal is not None:
+        return SIGNAL_EXIT_OFFSET + int(interrupt_signal)
+    if timed_out:
+        assert timeout_seconds is not None  # noqa: S101  `timed_out` is only set with a timeout.
+        msg = f"quint timed out after {timeout_seconds:g}s"
+        raise ToolExecutionError(msg)
+    if returncode < 0:
+        return SIGNAL_EXIT_OFFSET + (-returncode)
+    return returncode
+
+
+async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match check helpers.
     *,
     toolchain: QuintToolchain,
     cwd: Path,
     args: Sequence[str],
     runner: ProcessRunner,
+    command_context: CommandContext | None = None,
     timeout_seconds: float | None = None,
 ) -> int:
     """Run the pinned Quint binary with inherited stdio and isolated environment."""
+    forwarder = _PassthroughSignalForwarder(command_context)
+    previous_forwarder: Callable[[signal.Signals], None] | None = None
+    returncode = -1
+    timed_out = False
+    launched = False
+    needs_teardown = False
+
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        scratch_root = Path(scratch)
-        home_dir = scratch_root / "home"
-        tmp_dir = scratch_root / "tmp"
-        home_dir.mkdir()
-        tmp_dir.mkdir()
-
-        env = build_quint_env(
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
-            quint_home=toolchain.quint_home,
-            extra_env=collect_passthrough_env(),
-        )
-        request = ProcessRequest(
-            argv=(normalize_path(toolchain.binary), *args),
-            cwd=cwd.resolve(),
-            env=env,
+        request = _build_passthrough_request(
+            toolchain=toolchain,
+            cwd=cwd,
+            args=args,
+            scratch=scratch,
             timeout_seconds=timeout_seconds,
-            stdio=StdioMode.INHERIT,
         )
-        result = runner.run(request)
+        # Spawn decision point: settle any signal delivered before this point (cancelling without
+        # spawning Quint), then synchronously install the buffering forwarder before entering
+        # `runner.start()` so post-decision signals are forwarded, never turned into a teardown.
+        if command_context is not None:
+            await command_context.settle_signals()
+            previous_forwarder = command_context.set_signal_forwarder(forwarder)
 
-    if result.timed_out:
-        detail = (
-            f"quint timed out after {timeout_seconds:g}s"
-            if timeout_seconds is not None
-            else "quint timed out"
-        )
-        raise ToolExecutionError(detail)
-    if result.returncode < 0:
-        return SIGNAL_EXIT_OFFSET + (-result.returncode)
-    return result.returncode
+        try:
+            async with runner.start(request) as proc:
+                launched = True
+                forwarder.attach_process(proc)
+                returncode, timed_out = await _wait_for_passthrough_process(
+                    proc,
+                    timeout_seconds=timeout_seconds,
+                )
+                needs_teardown = timed_out or proc.process_group_alive()
+                if needs_teardown:
+                    forwarder.enter_teardown()
+                else:
+                    if command_context is not None:
+                        await command_context.settle_signals()
+                    forwarder.mark_finished()
+
+            if needs_teardown and command_context is not None:
+                await command_context.settle_signals()
+        except BaseException:
+            if not launched and command_context is not None:
+                command_context.set_signal_forwarder(previous_forwarder)
+            raise
+        finally:
+            if launched:
+                forwarder.mark_finished()
+
+    if command_context is not None:
+        await command_context.settle_signals()
+
+    return _resolve_passthrough_exit_code(
+        returncode=returncode,
+        timed_out=timed_out,
+        timeout_seconds=timeout_seconds,
+        interrupt_signal=forwarder.interrupt_signal,
+    )

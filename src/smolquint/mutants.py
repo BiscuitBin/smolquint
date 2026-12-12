@@ -12,13 +12,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
+from smolquint.command import CommandContext
 from smolquint.config import (
     VerifyInstanceConfig,
     VerifyMutantConfig,
     is_valid_quint_identifier,
 )
 from smolquint.errors import MutantHeaderError, PatchApplyError
-from smolquint.process import PortAllocator, ProcessRunner, defer_cancellation
+from smolquint.process import PortAllocator, ProcessRunner
 from smolquint.verify import (
     QuintVerifyStatus,
     VerifyCheckKind,
@@ -810,7 +811,7 @@ def _mutant_spec_copy(
     entry_spec: Path,
     configured_specs: tuple[Path, ...],
 ) -> Iterator[_MutantSnapshot]:
-    """Create a temporary spec copy outside `project_root` with deferred allocation and cleanup."""
+    """Create a temporary spec copy outside `project_root` and clean it up synchronously."""
     resolved_project = project_root.resolve()
     canonical_entry, allowed_targets = _discover_allowed_specs(
         resolved_project,
@@ -821,11 +822,10 @@ def _mutant_spec_copy(
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     in_exception = False
     try:
-        with defer_cancellation():
-            try:
-                temp_dir = tempfile.TemporaryDirectory(prefix="smolquint-mutant-")
-            except OSError as exc:
-                raise _CopySetupError(str(exc)) from exc
+        try:
+            temp_dir = tempfile.TemporaryDirectory(prefix="smolquint-mutant-")
+        except OSError as exc:
+            raise _CopySetupError(str(exc)) from exc
 
         resolved_copy = Path(temp_dir.name).resolve()
         _ensure_copy_outside_project(resolved_copy, resolved_project)
@@ -848,12 +848,11 @@ def _mutant_spec_copy(
     finally:
         if temp_dir is not None:
             cleanup_error: OSError | None = None
-            with defer_cancellation():
-                try:
-                    temp_dir.cleanup()
-                except OSError as exc:
-                    if Path(temp_dir.name).exists():
-                        cleanup_error = exc
+            try:
+                temp_dir.cleanup()
+            except OSError as exc:
+                if Path(temp_dir.name).exists():
+                    cleanup_error = exc
             if cleanup_error is not None and not in_exception:
                 msg = (
                     f"Failed to remove temporary mutant directory {temp_dir.name}: {cleanup_error}"
@@ -923,8 +922,9 @@ def _read_and_validate_mutant_patch(
     return patch_text, property_name
 
 
-def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_instance`.
+async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `verify_mutant`.
     *,
+    check_id: str,
     toolchain: VerifyToolchain,
     project_root: Path,
     instance: VerifyInstanceConfig,
@@ -932,9 +932,10 @@ def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_insta
     runner: ProcessRunner,
     port_allocator: PortAllocator,
     patch_applier: PatchApplier,
-    configured_specs: tuple[Path, ...] = (),
+    configured_specs: tuple[Path, ...],
+    command_ctx: CommandContext | None,
 ) -> VerifyCheckResult:
-    """Verify one configured mutant patch on a disposable copy of the project specs."""
+    """Execute mutant patch loading, temp snapshot, verification, and outcome classification."""
     loaded = _read_and_validate_mutant_patch(
         project_root=project_root,
         instance=instance,
@@ -965,21 +966,22 @@ def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_insta
                     detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
                 )
 
+            if command_ctx is not None:
+                await command_ctx.settle_signals()
+
             single_prop_instance = replace(
                 instance,
                 spec=snapshot.canonical_entry,
                 invariants=(property_name,),
                 timeout_seconds=mutant.timeout_seconds,
             )
-            raw_result = run_verify_check(
+            raw_result = await run_verify_check(
                 toolchain=toolchain,
                 project_root=snapshot.copy_root,
-                check=instance_check_spec(
-                    single_prop_instance,
-                    check_id=mutant_check_id(instance.name, mutant.name),
-                ),
+                check=instance_check_spec(single_prop_instance, check_id=check_id),
                 runner=runner,
                 port_allocator=port_allocator,
+                command_ctx=command_ctx,
             )
     except _CopySetupError as exc:
         return _make_mutant_error(
@@ -1003,7 +1005,7 @@ def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_insta
         raw_detail=raw_result.detail,
     )
     return VerifyCheckResult(
-        check_id=mutant_check_id(instance.name, mutant.name),
+        check_id=check_id,
         kind=VerifyCheckKind.MUTANT,
         instance=instance.name,
         spec=instance.spec,
@@ -1020,3 +1022,40 @@ def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_insta
         stderr=raw_result.stderr,
         has_trace=raw_result.has_trace,
     )
+
+
+async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_instance`.
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    runner: ProcessRunner,
+    port_allocator: PortAllocator,
+    patch_applier: PatchApplier,
+    configured_specs: tuple[Path, ...] = (),
+    command_ctx: CommandContext | None = None,
+) -> VerifyCheckResult:
+    """Verify one configured mutant patch on a disposable copy of the project specs."""
+    check_id = mutant_check_id(instance.name, mutant.name)
+    ctx_cm = (
+        command_ctx.check_context(check_id)
+        if command_ctx is not None
+        else contextlib.nullcontext()
+    )
+    with ctx_cm:
+        result = await _verify_mutant_body(
+            check_id=check_id,
+            toolchain=toolchain,
+            project_root=project_root,
+            instance=instance,
+            mutant=mutant,
+            runner=runner,
+            port_allocator=port_allocator,
+            patch_applier=patch_applier,
+            configured_specs=configured_specs,
+            command_ctx=command_ctx,
+        )
+        if command_ctx is not None:
+            await command_ctx.settle_signals()
+        return result

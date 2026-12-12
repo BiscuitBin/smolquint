@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted — amended by [decision 0024](0024-structured-concurrency-on-anyio.md) and [decision 0025](0025-httpx2-downloader-and-async-cache.md) (async `ProcessRunner` / `AnyioProcessRunner` on AnyIO and `HttpxDownloader` on `httpx2` replace `SubprocessRunner` and `UrllibDownloader`; see also [decision 0026](0026-async-process-core.md))
 
 ## Context
 

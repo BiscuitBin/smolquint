@@ -1,40 +1,45 @@
 # Copyright 2026 Steven Cutting
-"""Process-runner seam with session isolation and process-group teardown (decisions 0011, 0015)."""
+"""Process-runner seam with scope-owned process groups on AnyIO (decisions 0015, 0024, 0026)."""
 
 import contextlib
+import functools
+import math
 import os
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
-import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from types import FrameType
-from typing import IO, Protocol
+from types import TracebackType
+from typing import IO, Any, Protocol
+
+import anyio
+import anyio.abc
 
 from smolquint.errors import ToolExecutionError
 
 DEFAULT_TERMINATE_GRACE_SECONDS = 2.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 2.0
+DEFAULT_SPAWN_TIMEOUT_SECONDS = 10.0
+DEFAULT_THREAD_LIMITER_TOKENS = 4
 _POLL_INTERVAL_SECONDS = 0.02
 _KILL_WAIT_FLOOR_SECONDS = 1.0
+_CLOSE_TIMEOUT_SECONDS = 1.0
 _LSOF_BIN = "/usr/sbin/lsof"
 _LSOF_TIMEOUT_SECONDS = 2.0
+_LSOF_TERMINATE_GRACE_SECONDS = 0.2
+_LSOF_DRAIN_TIMEOUT_SECONDS = 0.2
 _PROC_ROOT = Path("/proc")
 _PROC_NET_FILES = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
 _PROC_NET_LISTEN_STATE = "0A"
 _PROC_NET_MIN_FIELDS = 10
-_FORWARDED_SIGNALS: tuple[signal.Signals, ...] = (
-    signal.SIGINT,
-    signal.SIGTERM,
-    signal.SIGHUP,
-)
-_SignalHandler = Callable[[int, FrameType | None], object] | int | None
+
+_PortChecker = Callable[..., Coroutine[Any, Any, bool]]
 
 
 class StdioMode(StrEnum):
@@ -42,118 +47,6 @@ class StdioMode(StrEnum):
 
     CAPTURE = "capture"
     INHERIT = "inherit"
-
-
-class CancellationError(BaseException):
-    """Signal-triggered cancellation allowing deferred registration and teardown to finish."""
-
-    def __init__(self, signal_name: str, *, check_id: str | None = None) -> None:
-        """Record the cancelling signal name and optional active check identifier."""
-        self.signal_name = signal_name
-        self.check_id = check_id
-        if check_id is not None:
-            message = f"Verification interrupted by {signal_name} during {check_id}."
-        else:
-            message = f"Verification interrupted by {signal_name}."
-        super().__init__(message)
-
-
-@dataclass
-class _CancellationState:
-    """Main-thread state coordinating nested cancellation scopes and deferred teardown."""
-
-    scope_depth: int = 0
-    defer_depth: int = 0
-    pending_signal: str | None = None
-    active_check_id: str | None = None
-    pending_check_id: str | None = None
-
-
-_CANCELLATION = _CancellationState()
-
-
-@contextlib.contextmanager
-def cancellation_scope() -> Iterator[None]:
-    """Install deferred SIGINT/SIGTERM/SIGHUP cancellation handling on the main thread."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    if _CANCELLATION.scope_depth > 0:
-        _CANCELLATION.scope_depth += 1
-        try:
-            yield
-        finally:
-            _CANCELLATION.scope_depth -= 1
-        return
-
-    def _on_signal(signum: int, _frame: FrameType | None) -> None:
-        sig_name = signal.Signals(signum).name
-        if _CANCELLATION.defer_depth > 0:
-            if _CANCELLATION.pending_signal is None:
-                _CANCELLATION.pending_signal = sig_name
-                _CANCELLATION.pending_check_id = _CANCELLATION.active_check_id
-            return
-        raise CancellationError(sig_name, check_id=_CANCELLATION.active_check_id)
-
-    previous: list[tuple[signal.Signals, _SignalHandler]] = []
-    _CANCELLATION.scope_depth = 1
-    _CANCELLATION.pending_signal = None
-    _CANCELLATION.active_check_id = None
-    _CANCELLATION.pending_check_id = None
-    try:
-        previous.extend((sig, signal.signal(sig, _on_signal)) for sig in _FORWARDED_SIGNALS)
-        yield
-    finally:
-        for sig, handler in reversed(previous):
-            signal.signal(sig, handler)
-        _CANCELLATION.scope_depth = 0
-        _CANCELLATION.pending_signal = None
-        _CANCELLATION.active_check_id = None
-        _CANCELLATION.pending_check_id = None
-
-
-@contextlib.contextmanager
-def cancellation_check_context(check_id: str) -> Iterator[None]:
-    """Attach `check_id` to any signal-triggered CancellationError while this check runs."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    previous = _CANCELLATION.active_check_id
-    _CANCELLATION.active_check_id = check_id
-    try:
-        yield
-    finally:
-        _CANCELLATION.active_check_id = previous
-
-
-@contextlib.contextmanager
-def defer_cancellation() -> Iterator[None]:
-    """Defer signal-triggered CancellationError until registration or teardown completes."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    _CANCELLATION.defer_depth += 1
-    try:
-        yield
-    finally:
-        _CANCELLATION.defer_depth -= 1
-        if _CANCELLATION.defer_depth == 0 and _CANCELLATION.pending_signal is not None:
-            sig_name = _CANCELLATION.pending_signal
-            check_id = _CANCELLATION.pending_check_id
-            _CANCELLATION.pending_signal = None
-            _CANCELLATION.pending_check_id = None
-            raise CancellationError(sig_name, check_id=check_id)
-
-
-def is_cancellation_pending() -> bool:
-    """Return True if a deferred cancellation signal is waiting on the main thread."""
-    return (
-        threading.current_thread() is threading.main_thread()
-        and _CANCELLATION.pending_signal is not None
-    )
 
 
 @dataclass(frozen=True)
@@ -175,33 +68,7 @@ class ProcessResult:
     stdout: str
     stderr: str
     timed_out: bool = False
-
-
-class ManagedProcess(Protocol):
-    """Handle for a managed long-running child process group (for example Apalache server)."""
-
-    @property
-    def pid(self) -> int:
-        """Return the child leader process and process-group identifier."""
-
-    def poll(self) -> int | None:
-        """Return the process exit code if exited, or None while still running."""
-
-    def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
-        """Return True iff this process group owns a TCP LISTEN socket on `port`."""
-
-    def terminate(self) -> ProcessResult:
-        """Tear down this process group (SIGTERM -> SIGKILL) and return captured stdio."""
-
-
-class ProcessRunner(Protocol):
-    """Seam for executing external tool processes."""
-
-    def run(self, request: ProcessRequest) -> ProcessResult:
-        """Execute `request` and return its exit code and (when captured) output."""
-
-    def start(self, request: ProcessRequest) -> ManagedProcess:
-        """Start a managed long-running child process group and return its handle."""
+    drain_completed: bool = True
 
 
 class PortAllocator(Protocol):
@@ -222,6 +89,31 @@ class LoopbackPortAllocator:
             return port
 
 
+class _SpawnTimeoutError(ToolExecutionError):
+    """Internal subclass distinguishing registration-shield timeout from OS launch failure."""
+
+
+def _validate_positive_finite(name: str, value: float) -> float:
+    """Validate that a timeout configuration value is finite and strictly positive."""
+    if not math.isfinite(value) or value <= 0:
+        msg = f"{name} must be a positive finite number, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _validate_limiter_tokens(tokens: int) -> int:
+    """Validate that the worker-thread capacity limiter token count is a positive integer."""
+    if isinstance(tokens, bool) or tokens < 1:
+        msg = f"thread_limiter_tokens must be a positive integer, got {tokens!r}"
+        raise ValueError(msg)
+    return tokens
+
+
+async def _cancel_checkpoint() -> None:
+    """Yield a cancellation checkpoint without touching forbidden `anyio.lowlevel`."""
+    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+
+
 def _signal_process_group(pgid: int, sig: int) -> None:
     """Send `sig` to process group `pgid`, ignoring processes that have already exited.
 
@@ -240,63 +132,244 @@ def _process_group_alive(pgid: int) -> bool:
     return True
 
 
-def _terminate_process_group(
-    proc: subprocess.Popen[str] | subprocess.Popen[bytes],
+def _teardown_budget(grace_seconds: float) -> float:
+    """Return the finite shield budget covering SIGTERM grace, SIGKILL wait, and closure."""
+    kill_wait = max(grace_seconds, _KILL_WAIT_FLOOR_SECONDS)
+    budget = grace_seconds + kill_wait + _CLOSE_TIMEOUT_SECONDS
+    if not math.isfinite(budget):
+        msg = f"terminate_grace_seconds produces a non-finite teardown budget: {grace_seconds!r}"
+        raise ValueError(msg)
+    return budget
+
+
+def _remaining_budget(deadline: float) -> float:
+    """Return remaining non-negative seconds until `deadline` on AnyIO's monotonic clock."""
+    return max(0.0, deadline - anyio.current_time())
+
+
+def _decode_captured_text(data: bytes | bytearray) -> str:
+    """Decode UTF-8 bytes with universal-newline translation matching `Popen(..., text=True)`."""
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _open_devnull() -> IO[bytes]:
+    """Open `os.devnull` for read-only child stdin without importing banned `subprocess`."""
+    return Path(os.devnull).open("rb")
+
+
+def _open_capture_files() -> tuple[IO[bytes], IO[bytes]]:
+    """Open binary temp capture files for stdout and stderr, closing the first on OSError."""
+    stdout_file: IO[bytes] | None = None
+    try:
+        stdout_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by process handle.
+        stderr_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by process handle.
+    except OSError:
+        if stdout_file is not None:
+            with contextlib.suppress(OSError):
+                stdout_file.close()
+        raise
+    return stdout_file, stderr_file
+
+
+def _close_quietly(stream: IO[bytes] | None) -> None:
+    """Close an open binary file handle if present, suppressing close errors."""
+    if stream is not None:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def _read_temp_output(stream: IO[bytes] | None) -> str:
+    """Read UTF-8 text from an optional temporary capture file without closing it."""
+    if stream is None:
+        return ""
+    stream.seek(0)
+    return stream.read().decode("utf-8", errors="replace")
+
+
+def _read_capture_pair(
+    stdout_file: IO[bytes] | None,
+    stderr_file: IO[bytes] | None,
+) -> tuple[str, str]:
+    """Read full UTF-8 text from both optional capture files (seeking to 0) without closing."""
+    return _read_temp_output(stdout_file), _read_temp_output(stderr_file)
+
+
+async def _close_process_streams(proc: anyio.abc.Process, *, deadline: float) -> None:
+    """Close any piped stdin/stdout/stderr streams on `proc` within remaining `deadline`."""
+    with anyio.move_on_after(min(_CLOSE_TIMEOUT_SECONDS, _remaining_budget(deadline))):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(
+                    OSError,
+                    anyio.ClosedResourceError,
+                    anyio.BrokenResourceError,
+                ):
+                    await stream.aclose()
+
+
+async def _close_process_bounded(proc: anyio.abc.Process, *, deadline: float) -> None:
+    """Close streams boundedly and call `proc.aclose()` only after leader reap is confirmed.
+
+    Both AnyIO backends await `self.wait()` inside an un-timed internal shield when `aclose()` is
+    cancelled on an un-reaped child, so calling `aclose()` only once `returncode is not None`
+    prevents exceeding the teardown budget when a reap notification is delayed.
+    """
+    await _close_process_streams(proc, deadline=deadline)
+    if proc.returncode is not None:
+        with anyio.move_on_after(min(_CLOSE_TIMEOUT_SECONDS, _remaining_budget(deadline))):
+            await proc.aclose()
+
+
+async def _terminate_process_group_async(
+    proc: anyio.abc.Process,
+    *,
     grace_seconds: float,
+    deadline: float | None = None,
 ) -> None:
-    """Stop an entire process group with SIGTERM and escalate to SIGKILL after `grace_seconds`."""
+    """Stop `proc`'s entire process group (SIGTERM -> grace -> SIGKILL) under a bounded shield.
+
+    AnyIO's own `Process.terminate`, `kill`, and `aclose` signal only the leader PID, so
+    teardown signals the process group directly via `os.killpg`.
+    """
     pgid = proc.pid
-    _signal_process_group(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + grace_seconds
-    while True:
-        proc.poll()
+    kill_wait = max(grace_seconds, _KILL_WAIT_FLOOR_SECONDS)
+    effective_deadline = (
+        anyio.current_time() + _teardown_budget(grace_seconds) if deadline is None else deadline
+    )
+    with anyio.move_on_after(_remaining_budget(effective_deadline), shield=True):
+        _signal_process_group(pgid, signal.SIGTERM)
+        with anyio.move_on_after(min(grace_seconds, _remaining_budget(effective_deadline))):
+            await proc.wait()
+            while _process_group_alive(pgid):  # noqa: ASYNC110  POSIX killpg has no event wait.
+                await anyio.sleep(_POLL_INTERVAL_SECONDS)
+
         if proc.returncode is not None and not _process_group_alive(pgid):
             return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
 
-    _signal_process_group(pgid, signal.SIGKILL)
-    kill_wait = max(grace_seconds, _KILL_WAIT_FLOOR_SECONDS)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=kill_wait)
-    kill_deadline = time.monotonic() + kill_wait
-    while _process_group_alive(pgid) and time.monotonic() < kill_deadline:
-        time.sleep(_POLL_INTERVAL_SECONDS)
+        _signal_process_group(pgid, signal.SIGKILL)
+        with anyio.move_on_after(min(kill_wait, _remaining_budget(effective_deadline))):
+            await proc.wait()
+            while _process_group_alive(pgid):  # noqa: ASYNC110  POSIX killpg has no event wait.
+                await anyio.sleep(_POLL_INTERVAL_SECONDS)
 
 
-def _drain_pipes_bounded(proc: subprocess.Popen[str], drain_timeout: float) -> tuple[str, str]:
-    """Drain remaining pipe output within `drain_timeout`, closing pipes if still held open."""
+async def _teardown_and_close_process(
+    proc: anyio.abc.Process,
+    *,
+    grace_seconds: float,
+    already_torn_down: bool = False,
+    deadline: float | None = None,
+) -> None:
+    """Tear down `proc`'s process group at most once and close streams under one shared budget."""
+    effective_deadline = (
+        anyio.current_time() + _teardown_budget(grace_seconds) if deadline is None else deadline
+    )
+    with anyio.move_on_after(_remaining_budget(effective_deadline), shield=True):
+        if not already_torn_down and (proc.returncode is None or _process_group_alive(proc.pid)):
+            await _terminate_process_group_async(
+                proc,
+                grace_seconds=grace_seconds,
+                deadline=effective_deadline,
+            )
+        await _close_process_bounded(proc, deadline=effective_deadline)
+
+
+async def _drain_stream(
+    stream: anyio.abc.ByteReceiveStream | None,
+    buffer: bytearray,
+    done: anyio.Event,
+) -> None:
+    """Drain all bytes from `stream` until EOF or closure, then mark `done`."""
     try:
-        return proc.communicate(timeout=drain_timeout)
-    except subprocess.TimeoutExpired:
-        _signal_process_group(proc.pid, signal.SIGKILL)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
-        return "", ""
-
-
-def _read_and_close_temp_output(stream: IO[bytes]) -> str:
-    """Read UTF-8 text from a temporary output capture file and close it."""
-    try:
-        stream.seek(0)
-        return stream.read().decode("utf-8", errors="replace")
+        if stream is None:
+            return
+        try:
+            async for chunk in stream:
+                buffer.extend(chunk)
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+            return
     finally:
-        stream.close()
+        done.set()
+
+
+async def _spawn_in_session(  # noqa: PLR0913  Explicit spawn options avoid kwargs indirection.
+    request: ProcessRequest,
+    *,
+    stdin_devnull: bool,
+    stdout_target: IO[bytes] | None,
+    stderr_target: IO[bytes] | None,
+    pipe_stdio: bool,
+    spawn_timeout_seconds: float,
+) -> anyio.abc.Process:
+    """Spawn `request` in a new session under a bounded registration shield."""
+    await _cancel_checkpoint()
+    env = None if request.env is None else dict(request.env)
+    devnull: IO[bytes] | None = None
+    proc: anyio.abc.Process | None = None
+    spawn_error: OSError | None = None
+    try:
+        if stdin_devnull:
+            try:
+                devnull = _open_devnull()
+            except OSError as exc:
+                msg = f"Failed to start {request.argv[0]}: {exc}"
+                raise ToolExecutionError(msg) from exc
+
+        # Shield spawn registration with a finite bound so mid-spawn cancellation returns
+        # `proc` for full `os.killpg` group teardown instead of leader-only transport close.
+        with anyio.move_on_after(spawn_timeout_seconds, shield=True):
+            try:
+                if pipe_stdio:
+                    proc = await anyio.open_process(
+                        list(request.argv),
+                        stdin=devnull,
+                        cwd=request.cwd,
+                        env=env,
+                        start_new_session=True,
+                    )
+                else:
+                    proc = await anyio.open_process(
+                        list(request.argv),
+                        stdin=devnull,
+                        stdout=stdout_target,
+                        stderr=stderr_target,
+                        cwd=request.cwd,
+                        env=env,
+                        start_new_session=True,
+                    )
+            except OSError as exc:
+                spawn_error = exc
+    finally:
+        _close_quietly(devnull)
+
+    if proc is None:
+        # Never mask pending caller cancellation with a spawn error or timeout.
+        await _cancel_checkpoint()
+        if spawn_error is not None:
+            msg = f"Failed to start {request.argv[0]}: {spawn_error}"
+            raise ToolExecutionError(msg) from spawn_error
+        msg = f"Timed out starting {request.argv[0]}"
+        raise _SpawnTimeoutError(msg)
+    return proc
+
+
+def _deadline_expired(deadline: float | None) -> bool:
+    """Return True when a monotonic deadline is set and has elapsed."""
+    return deadline is not None and time.monotonic() >= deadline
 
 
 def _linux_listening_socket_inodes(
     port: int,
     *,
-    proc_net_files: tuple[Path, ...] = _PROC_NET_FILES,
+    proc_net_files: tuple[Path, ...],
+    deadline: float | None = None,
 ) -> set[str]:
     """Collect socket inodes listening on TCP `port` from `/proc/net/tcp` and `tcp6`."""
     port_hex = f"{port:04X}"
     inodes: set[str] = set()
     for table_path in proc_net_files:
+        if _deadline_expired(deadline):
+            return set()
         try:
             lines = table_path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -318,17 +391,22 @@ def _proc_entry_owns_socket(
     pgid: int,
     target_sockets: set[str],
     *,
-    getpgid_fn: Callable[[int], int] = os.getpgid,
+    getpgid_fn: Callable[[int], int],
+    deadline: float | None = None,
 ) -> bool:
     """Return True iff `/proc/<pid>` belongs to `pgid` and holds one of `target_sockets`."""
+    if _deadline_expired(deadline):
+        return False
     try:
         pid = int(proc_entry.name)
-        if getpgid_fn(pid) != pgid:
+        if getpgid_fn(pid) != pgid or _deadline_expired(deadline):
             return False
         fd_entries = list((proc_entry / "fd").iterdir())
     except OSError:
         return False
     for fd_path in fd_entries:
+        if _deadline_expired(deadline):
+            break
         try:
             if str(fd_path.readlink()) in target_sockets:
                 return True
@@ -337,15 +415,16 @@ def _proc_entry_owns_socket(
     return False
 
 
-def _linux_pgid_owns_tcp_port(
+def _try_linux_pgid_owns_tcp_port(  # noqa: PLR0913  Explicit injectable seams and deadline.
     pgid: int,
     port: int,
     *,
-    proc_root: Path = _PROC_ROOT,
-    proc_net_files: tuple[Path, ...] | None = None,
-    getpgid_fn: Callable[[int], int] = os.getpgid,
-) -> bool:
-    """Check Linux `/proc` to verify that a process in `pgid` owns a TCP listener on `port`."""
+    proc_root: Path,
+    proc_net_files: tuple[Path, ...] | None,
+    getpgid_fn: Callable[[int], int],
+    deadline: float | None = None,
+) -> bool | None:
+    """Inspect Linux `/proc` for a TCP listener owned by `pgid`, or return None if absent."""
     net_files = (
         proc_net_files
         if proc_net_files is not None
@@ -355,57 +434,133 @@ def _linux_pgid_owns_tcp_port(
             else (proc_root / "net" / "tcp", proc_root / "net" / "tcp6")
         )
     )
-    inodes = _linux_listening_socket_inodes(port, proc_net_files=net_files)
-    if not inodes:
+    if not net_files[0].is_file():
+        return None
+    inodes = (
+        set()
+        if _deadline_expired(deadline)
+        else _linux_listening_socket_inodes(port, proc_net_files=net_files, deadline=deadline)
+    )
+    if not inodes or _deadline_expired(deadline):
         return False
     target_sockets = {f"socket:[{inode}]" for inode in inodes}
     try:
         entries = list(proc_root.iterdir())
     except OSError:
         return False
-    return any(
-        entry.name.isdigit()
-        and _proc_entry_owns_socket(entry, pgid, target_sockets, getpgid_fn=getpgid_fn)
-        for entry in entries
-    )
+    for entry in entries:
+        if _deadline_expired(deadline):
+            break
+        if entry.name.isdigit() and _proc_entry_owns_socket(
+            entry,
+            pgid,
+            target_sockets,
+            getpgid_fn=getpgid_fn,
+            deadline=deadline,
+        ):
+            return True
+    return False
 
 
-def _lsof_pgid_owns_tcp_port(
+class ManagedProcess(Protocol):
+    """Handle for a scope-owned long-running child process group."""
+
+    @property
+    def pid(self) -> int:
+        """Return the child leader process and process-group identifier."""
+
+    @property
+    def returncode(self) -> int | None:
+        """Return the exit code if exited or terminated, or None while still running."""
+
+    @property
+    def result(self) -> ProcessResult | None:
+        """Return the captured ProcessResult once torn down and read, or None otherwise."""
+
+    async def wait(self) -> int:
+        """Wait until the child leader exits and return its exit code."""
+
+    def send_signal(self, sig: signal.Signals | int) -> None:
+        """Deliver `sig` to the child's process group if still active."""
+
+    def process_group_alive(self) -> bool:
+        """Return True iff the child leader or any process in its group is still active."""
+
+    async def owns_tcp_port(
+        self,
+        port: int,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> bool:
+        """Return True iff this live process group owns a TCP LISTEN socket on `port`."""
+
+    async def terminate(self) -> ProcessResult:
+        """Tear down this process group (SIGTERM -> SIGKILL) and return captured stdio."""
+
+
+class ProcessRunner(Protocol):
+    """Seam for executing one-shot and scope-owned external processes."""
+
+    def thread_limiter(self) -> anyio.CapacityLimiter:
+        """Return this runner's lazily created CapacityLimiter inside the active event loop."""
+
+    async def run(self, request: ProcessRequest) -> ProcessResult:
+        """Execute `request` and return its exit code and (when captured) output."""
+
+    def start(
+        self,
+        request: ProcessRequest,
+    ) -> AbstractAsyncContextManager[ManagedProcess]:
+        """Return an async context manager yielding a scope-owned ManagedProcess."""
+
+
+async def _lsof_pgid_owns_tcp_port(  # noqa: PLR0913  Injectable seams for offline tests.
     pgid: int,
     port: int,
     *,
     timeout_seconds: float | None = None,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    runner: ProcessRunner | None = None,
+    lsof_bin: str = _LSOF_BIN,
     getpgid_fn: Callable[[int], int] = os.getpgid,
 ) -> bool:
-    """Check `/usr/sbin/lsof` (used on macOS) to verify a process in `pgid` listens on `port`."""
-    if timeout_seconds is not None:
-        if timeout_seconds <= 0:
-            return False
-        probe_timeout = min(_LSOF_TIMEOUT_SECONDS, timeout_seconds)
-    else:
-        probe_timeout = _LSOF_TIMEOUT_SECONDS
+    """Run `/usr/sbin/lsof` via AnyIO with full capped wait timeout and short teardown grace."""
+    probe_timeout = (
+        _LSOF_TIMEOUT_SECONDS
+        if timeout_seconds is None
+        else min(_LSOF_TIMEOUT_SECONDS, timeout_seconds)
+    )
+    spawn_timeout = (
+        runner.spawn_timeout_seconds
+        if isinstance(runner, AnyioProcessRunner)
+        else DEFAULT_SPAWN_TIMEOUT_SECONDS
+    )
 
-    runner = subprocess.run if run_fn is None else run_fn
-    try:
-        completed = runner(
-            [_LSOF_BIN, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=probe_timeout,
-            check=False,
+    effective_runner: ProcessRunner = (
+        AnyioProcessRunner(
+            terminate_grace_seconds=_LSOF_TERMINATE_GRACE_SECONDS,
+            drain_timeout_seconds=_LSOF_DRAIN_TIMEOUT_SECONDS,
+            spawn_timeout_seconds=spawn_timeout,
         )
-    except subprocess.TimeoutExpired:
+        if runner is None or isinstance(runner, AnyioProcessRunner)
+        else runner
+    )
+    request = ProcessRequest(
+        argv=(lsof_bin, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"),
+        timeout_seconds=probe_timeout,
+    )
+    try:
+        result = await effective_runner.run(request)
+    except _SpawnTimeoutError:
         return False
-    except OSError as exc:
-        msg = f"Failed to start {_LSOF_BIN} to inspect port {port}: {exc}"
-        raise ToolExecutionError(msg) from exc
-    except subprocess.SubprocessError as exc:
-        msg = f"{_LSOF_BIN} failed while inspecting port {port}: {exc}"
+    except ToolExecutionError as exc:
+        detail = str(exc.__cause__) if isinstance(exc.__cause__, OSError) else str(exc)
+        msg = f"Failed to start {lsof_bin} to inspect port {port}: {detail}"
         raise ToolExecutionError(msg) from exc
 
-    for line in completed.stdout.splitlines():
+    if result.timed_out:
+        return False
+
+    for line in result.stdout.splitlines():
         if line.startswith("p"):
             raw_pid = line[1:]
             if raw_pid.isdigit():
@@ -415,293 +570,534 @@ def _lsof_pgid_owns_tcp_port(
     return False
 
 
-def _pgid_owns_tcp_port(  # noqa: PLR0913  Injectable test seams for Linux /proc and macOS lsof.
+async def owns_tcp_port(  # noqa: PLR0913  Injectable seams for Linux /proc and macOS lsof tests.
     pgid: int,
     port: int,
     *,
     timeout_seconds: float | None = None,
     proc_root: Path = _PROC_ROOT,
     proc_net_files: tuple[Path, ...] | None = None,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    runner: ProcessRunner | None = None,
+    lsof_bin: str = _LSOF_BIN,
     getpgid_fn: Callable[[int], int] = os.getpgid,
+    limiter: anyio.CapacityLimiter | None = None,
 ) -> bool:
-    """Return True iff a process in process group `pgid` holds a TCP LISTEN socket on `port`."""
-    net_files = (
-        proc_net_files
-        if proc_net_files is not None
-        else (
-            _PROC_NET_FILES
-            if proc_root == _PROC_ROOT
-            else (proc_root / "net" / "tcp", proc_root / "net" / "tcp6")
-        )
-    )
-    if net_files[0].is_file():
-        return _linux_pgid_owns_tcp_port(
+    """Return True iff a process in `pgid` owns a TCP LISTEN socket on `port`.
+
+    Reads `/proc` in a limited worker thread under a monotonic deadline on Linux, and runs
+    `/usr/sbin/lsof` with the full capped wait timeout, normal spawn backstop, and short teardown
+    grace elsewhere (macOS).
+    """
+    if timeout_seconds is not None and timeout_seconds <= 0:
+        await _cancel_checkpoint()
+        return False
+
+    if limiter is not None:
+        effective_limiter = limiter
+    elif isinstance(runner, AnyioProcessRunner):
+        effective_limiter = runner.thread_limiter()
+    else:
+        effective_limiter = anyio.CapacityLimiter(DEFAULT_THREAD_LIMITER_TOKENS)
+
+    deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+    linux_result = await anyio.to_thread.run_sync(
+        functools.partial(
+            _try_linux_pgid_owns_tcp_port,
             pgid,
             port,
             proc_root=proc_root,
-            proc_net_files=net_files,
+            proc_net_files=proc_net_files,
             getpgid_fn=getpgid_fn,
-        )
-    return _lsof_pgid_owns_tcp_port(
+            deadline=deadline,
+        ),
+        limiter=effective_limiter,
+    )
+    # Never return a stale result when caller cancellation arrived during the worker scan.
+    await _cancel_checkpoint()
+    if linux_result is not None:
+        return linux_result
+
+    return await _lsof_pgid_owns_tcp_port(
         pgid,
         port,
         timeout_seconds=timeout_seconds,
-        run_fn=run_fn,
+        runner=runner,
+        lsof_bin=lsof_bin,
         getpgid_fn=getpgid_fn,
     )
 
 
-class _SubprocessHandle:
-    """Managed long-running child process group backed by temporary stdio capture files."""
+class _AnyioManagedProcess:
+    """Scope-owned long-running child process group backed by AnyIO."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  Internal handle constructed only by _ManagedProcessContext.
         self,
         *,
-        proc: subprocess.Popen[bytes],
-        stdout_file: IO[bytes],
-        stderr_file: IO[bytes],
+        proc: anyio.abc.Process,
+        stdout_file: IO[bytes] | None,
+        stderr_file: IO[bytes] | None,
         terminate_grace_seconds: float,
+        port_checker: _PortChecker,
+        thread_limiter_fn: Callable[[], anyio.CapacityLimiter],
     ) -> None:
         self._proc = proc
         self._stdout_file = stdout_file
         self._stderr_file = stderr_file
+        self._has_capture_files = stdout_file is not None or stderr_file is not None
         self._terminate_grace_seconds = terminate_grace_seconds
-        self._terminated_result: ProcessResult | None = None
+        self._port_checker = port_checker
+        self._thread_limiter_fn = thread_limiter_fn
+        self._teardown_lock = anyio.Lock()
+        self._capture_lock = anyio.Lock()
+        self._process_torn_down = False
+        self._scope_exited = False
+        self._result: ProcessResult | None = None
+        self._terminal_error: OSError | None = None
 
     @property
     def pid(self) -> int:
         """Return the child leader PID (also its session/process-group ID)."""
         return self._proc.pid
 
-    def poll(self) -> int | None:
-        """Return the child exit code if exited, or None while running."""
-        if self._terminated_result is not None:
-            return self._terminated_result.returncode
-        return self._proc.poll()
+    @property
+    def returncode(self) -> int | None:
+        """Return the child exit code if exited or terminated, or None while running."""
+        if self._result is not None:
+            return self._result.returncode
+        return self._proc.returncode
 
-    def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
-        """Return True iff this live process group holds a TCP LISTEN socket on `port`."""
-        if self._terminated_result is not None or self._proc.poll() is not None:
+    @property
+    def result(self) -> ProcessResult | None:
+        """Return the cached ProcessResult once torn down and read, or None otherwise."""
+        return self._result
+
+    async def wait(self) -> int:
+        """Wait for the child leader to exit and return its exit code."""
+        if self._result is not None:
+            await _cancel_checkpoint()
+            return self._result.returncode
+        if self._process_torn_down:
+            await _cancel_checkpoint()
+            return self._proc.returncode if self._proc.returncode is not None else -1
+        return await self._proc.wait()
+
+    def send_signal(self, sig: signal.Signals | int) -> None:
+        """Send `sig` to the child's process group if the group is still active."""
+        if self._process_torn_down or self._result is not None or self._terminal_error is not None:
+            return
+        if self._proc.returncode is not None and not _process_group_alive(self._proc.pid):
+            return
+        _signal_process_group(self._proc.pid, int(sig))
+
+    def process_group_alive(self) -> bool:
+        """Return True iff the child leader or any process in its group is still active."""
+        if self._process_torn_down or self._result is not None or self._terminal_error is not None:
             return False
-        return _pgid_owns_tcp_port(self._proc.pid, port, timeout_seconds=timeout_seconds)
+        return self._proc.returncode is None or _process_group_alive(self._proc.pid)
 
-    def terminate(self) -> ProcessResult:
-        """Tear down this process group with deferred cancellation and return captured stdio."""
-        if self._terminated_result is not None:
-            return self._terminated_result
-        with defer_cancellation():
-            if self._proc.poll() is None or _process_group_alive(self._proc.pid):
-                _terminate_process_group(self._proc, self._terminate_grace_seconds)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                self._proc.wait(timeout=_KILL_WAIT_FLOOR_SECONDS)
-            stdout = _read_and_close_temp_output(self._stdout_file)
-            stderr = _read_and_close_temp_output(self._stderr_file)
-            self._terminated_result = ProcessResult(
+    async def owns_tcp_port(
+        self,
+        port: int,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> bool:
+        """Return True iff this live process group holds a TCP LISTEN socket on `port`."""
+        if (
+            self._process_torn_down
+            or self._result is not None
+            or self._terminal_error is not None
+            or self._proc.returncode is not None
+        ):
+            await _cancel_checkpoint()
+            return False
+        if self._port_checker is owns_tcp_port:
+            return await owns_tcp_port(
+                self._proc.pid,
+                port,
+                timeout_seconds=timeout_seconds,
+                limiter=self._thread_limiter_fn(),
+            )
+        return await self._port_checker(
+            self._proc.pid,
+            port,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def _close_capture_files(self) -> None:
+        """Close and clear both capture handles (called only on publish, EIO, or `__aexit__`)."""
+        _close_quietly(self._stdout_file)
+        _close_quietly(self._stderr_file)
+        self._stdout_file = None
+        self._stderr_file = None
+
+    async def _teardown_process_shielded(self) -> bool:
+        """Tear down the process group once under one shared shielded finite deadline."""
+        if self._process_torn_down:
+            return True
+        deadline = anyio.current_time() + _teardown_budget(self._terminate_grace_seconds)
+        with anyio.move_on_after(_remaining_budget(deadline), shield=True):
+            async with self._teardown_lock:
+                if not self._process_torn_down:
+                    await _teardown_and_close_process(
+                        self._proc,
+                        grace_seconds=self._terminate_grace_seconds,
+                        deadline=deadline,
+                    )
+                    self._process_torn_down = True
+        return self._process_torn_down
+
+    async def _read_captures_locked(self) -> ProcessResult:
+        """Read and publish capture output while holding `self._capture_lock`.
+
+        A cancelled read publishes nothing and destroys nothing: capture files stay open
+        (each read seeks to 0) until the single successful publish, a terminal `OSError`,
+        or `__aexit__` closes them.
+        """
+        existing = self.result
+        if existing is not None:
+            return existing
+        if self._terminal_error is not None:  # pragma: no cover  Waiter sees error.
+            raise self._terminal_error
+
+        stdout_file = self._stdout_file
+        stderr_file = self._stderr_file
+        if self._has_capture_files and stdout_file is None and stderr_file is None:
+            return ProcessResult(
                 returncode=self._proc.returncode if self._proc.returncode is not None else -1,
-                stdout=stdout,
-                stderr=stderr,
+                stdout="",
+                stderr="",
                 timed_out=False,
             )
-        return self._terminated_result
+
+        try:
+            if stdout_file is not None or stderr_file is not None:
+                stdout, stderr = await anyio.to_thread.run_sync(
+                    functools.partial(_read_capture_pair, stdout_file, stderr_file),
+                    limiter=self._thread_limiter_fn(),
+                )
+                await _cancel_checkpoint()
+            else:
+                stdout, stderr = "", ""
+        except OSError as exc:
+            self._close_capture_files()
+            self._terminal_error = exc
+            raise
+        except BaseException:
+            if self._scope_exited:  # pragma: no cover  Stray task cancelled after __aexit__.
+                self._close_capture_files()
+            raise
+
+        self._close_capture_files()
+        published = ProcessResult(
+            returncode=self._proc.returncode if self._proc.returncode is not None else -1,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=False,
+        )
+        self._result = published
+        return published
+
+    async def _read_captures_unshielded(self) -> ProcessResult:
+        """Read capture files off-loop under `_capture_lock`; cancellation destroys nothing."""
+        async with self._capture_lock:
+            return await self._read_captures_locked()
+
+    async def terminate_on_scope_exit(self, *, exc_type: type[BaseException] | None) -> None:
+        """Tear down on `async with` exit, always closing capture files in `finally`."""
+        preserve_exc = exc_type is not None
+        try:
+            torn_down = await self._teardown_process_shielded()
+            if not torn_down:
+                if not preserve_exc:
+                    await _cancel_checkpoint()
+                return
+
+            if preserve_exc:
+                if exc_type is not None and issubclass(exc_type, anyio.get_cancelled_exc_class()):
+                    return
+                try:
+                    await self._read_captures_unshielded()
+                except (OSError, anyio.get_cancelled_exc_class()):
+                    return
+                return
+
+            await _cancel_checkpoint()
+            await self._read_captures_unshielded()
+        finally:
+            self._scope_exited = True
+            if not self._capture_lock.locked():
+                self._close_capture_files()
+
+    async def terminate(self) -> ProcessResult:
+        """Tear down this process group (shielded) then read captured stdio (unshielded)."""
+        existing = self.result
+        if existing is not None:
+            await _cancel_checkpoint()
+            return existing
+        if self._terminal_error is not None:
+            await _cancel_checkpoint()
+            raise self._terminal_error
+
+        torn_down = await self._teardown_process_shielded()
+        if not torn_down:
+            await _cancel_checkpoint()
+            return ProcessResult(returncode=-1, stdout="", stderr="", timed_out=True)
+
+        await _cancel_checkpoint()
+        return await self._read_captures_unshielded()
 
 
-@contextlib.contextmanager
-def _forward_signals_to_group(pgid: int) -> Iterator[None]:
-    """Forward SIGINT/SIGTERM/SIGHUP to `pgid` while waiting on an inherited-stdio child."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
+class _ManagedProcessContext(AbstractAsyncContextManager[ManagedProcess]):
+    """Single-use async context manager guaranteeing process-group teardown and FD cleanup."""
 
-    def _forward(signum: int, _frame: FrameType | None) -> None:
-        _signal_process_group(pgid, signum)
+    def __init__(
+        self,
+        *,
+        request: ProcessRequest,
+        terminate_grace_seconds: float,
+        spawn_timeout_seconds: float,
+        port_checker: _PortChecker,
+        thread_limiter_fn: Callable[[], anyio.CapacityLimiter],
+    ) -> None:
+        self._request = request
+        self._terminate_grace_seconds = terminate_grace_seconds
+        self._spawn_timeout_seconds = spawn_timeout_seconds
+        self._port_checker = port_checker
+        self._thread_limiter_fn = thread_limiter_fn
+        self._entered = False
+        self._handle: _AnyioManagedProcess | None = None
 
-    previous: list[tuple[signal.Signals, _SignalHandler]] = []
-    try:
-        previous.extend((sig, signal.signal(sig, _forward)) for sig in _FORWARDED_SIGNALS)
-        yield
-    finally:
-        for sig, handler in reversed(previous):
-            signal.signal(sig, handler)
+    async def __aenter__(self) -> ManagedProcess:
+        if self._entered:
+            msg = "AnyioProcessRunner.start() context managers cannot be entered more than once"
+            raise RuntimeError(msg)
+        self._entered = True
+
+        if not self._request.argv:
+            msg = "Cannot start a process with an empty command"
+            raise ToolExecutionError(msg)
+
+        await _cancel_checkpoint()
+        inherit = self._request.stdio is StdioMode.INHERIT
+        stdout_file: IO[bytes] | None = None
+        stderr_file: IO[bytes] | None = None
+        proc: anyio.abc.Process | None = None
+
+        try:
+            if inherit:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            else:
+                try:
+                    stdout_file, stderr_file = _open_capture_files()
+                except OSError as exc:
+                    msg = f"Failed to start {self._request.argv[0]}: {exc}"
+                    raise ToolExecutionError(msg) from exc
+
+            proc = await _spawn_in_session(
+                self._request,
+                stdin_devnull=not inherit,
+                stdout_target=stdout_file,
+                stderr_target=stderr_file,
+                pipe_stdio=False,
+                spawn_timeout_seconds=self._spawn_timeout_seconds,
+            )
+            handle = _AnyioManagedProcess(
+                proc=proc,
+                stdout_file=stdout_file,
+                stderr_file=stderr_file,
+                terminate_grace_seconds=self._terminate_grace_seconds,
+                port_checker=self._port_checker,
+                thread_limiter_fn=self._thread_limiter_fn,
+            )
+            await _cancel_checkpoint()
+        except BaseException:
+            if proc is not None:
+                await _teardown_and_close_process(
+                    proc,
+                    grace_seconds=self._terminate_grace_seconds,
+                )
+            _close_quietly(stdout_file)
+            _close_quietly(stderr_file)
+            raise
+
+        self._handle = handle
+        return handle
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        del exc_val, exc_tb
+        if self._handle is not None:
+            await self._handle.terminate_on_scope_exit(exc_type=exc_type)
 
 
-class SubprocessRunner:
-    """Production process runner using `subprocess.Popen` in a dedicated session."""
+class AnyioProcessRunner:
+    """Production process runner on AnyIO with scope-owned process-group teardown."""
 
     def __init__(
         self,
         *,
         terminate_grace_seconds: float = DEFAULT_TERMINATE_GRACE_SECONDS,
         drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
+        spawn_timeout_seconds: float = DEFAULT_SPAWN_TIMEOUT_SECONDS,
+        thread_limiter_tokens: int = DEFAULT_THREAD_LIMITER_TOKENS,
+        port_checker: _PortChecker = owns_tcp_port,
     ) -> None:
-        """Configure the SIGTERM-to-SIGKILL grace window and final pipe drain timeout."""
-        self._terminate_grace_seconds = terminate_grace_seconds
-        self._drain_timeout_seconds = drain_timeout_seconds
+        """Configure teardown grace, drain, spawn shield, thread limiter, and port probe seam."""
+        self._terminate_grace_seconds = _validate_positive_finite(
+            "terminate_grace_seconds", terminate_grace_seconds
+        )
+        _teardown_budget(self._terminate_grace_seconds)
+        self._drain_timeout_seconds = _validate_positive_finite(
+            "drain_timeout_seconds", drain_timeout_seconds
+        )
+        self._spawn_timeout_seconds = _validate_positive_finite(
+            "spawn_timeout_seconds", spawn_timeout_seconds
+        )
+        self._thread_limiter_tokens = _validate_limiter_tokens(thread_limiter_tokens)
+        self._thread_limiter: anyio.CapacityLimiter | None = None
+        self._port_checker = port_checker
 
-    def _run_captured(
-        self,
-        request: ProcessRequest,
-        env: dict[str, str] | None,
-    ) -> ProcessResult:
-        """Run `request` capturing UTF-8-decoded stdout/stderr with DEVNULL stdin."""
-        proc: subprocess.Popen[str] | None = None
+    @property
+    def spawn_timeout_seconds(self) -> float:
+        """Return the configured spawn registration backstop in seconds."""
+        return self._spawn_timeout_seconds
+
+    def thread_limiter(self) -> anyio.CapacityLimiter:
+        """Return this runner's lazily created CapacityLimiter inside the active event loop."""
+        if self._thread_limiter is None:
+            self._thread_limiter = anyio.CapacityLimiter(self._thread_limiter_tokens)
+        return self._thread_limiter
+
+    async def _run_captured(self, request: ProcessRequest) -> ProcessResult:
+        """Run `request` waiting for exit and pipe EOF with `communicate(timeout)` parity."""
+        proc = await _spawn_in_session(
+            request,
+            stdin_devnull=True,
+            stdout_target=None,
+            stderr_target=None,
+            pipe_stdio=True,
+            spawn_timeout_seconds=self._spawn_timeout_seconds,
+        )
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        stdout_done = anyio.Event()
+        stderr_done = anyio.Event()
+        timed_out = False
+        drain_completed = True
+        teardown_done = False
+
         try:
-            with defer_cancellation():
-                try:
-                    proc = subprocess.Popen(  # noqa: S603  Runs explicit argv without a shell.
-                        list(request.argv),
-                        cwd=request.cwd,
-                        env=env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        start_new_session=True,
-                    )
-                except OSError as exc:
-                    msg = f"Failed to start {request.argv[0]}: {exc}"
-                    raise ToolExecutionError(msg) from exc
-        except BaseException:
-            if proc is not None:
-                with proc, defer_cancellation():
-                    _terminate_process_group(proc, self._terminate_grace_seconds)
-            raise
+            await _cancel_checkpoint()
+            async with anyio.create_task_group() as drain_tg:
+                drain_tg.start_soon(_drain_stream, proc.stdout, stdout_buf, stdout_done)
+                drain_tg.start_soon(_drain_stream, proc.stderr, stderr_buf, stderr_done)
 
-        with proc:
-            try:
-                stdout, stderr = proc.communicate(timeout=request.timeout_seconds)
-            except subprocess.TimeoutExpired:
-                with defer_cancellation():
-                    _terminate_process_group(proc, self._terminate_grace_seconds)
-                    stdout, stderr = _drain_pipes_bounded(proc, self._drain_timeout_seconds)
-                return ProcessResult(
-                    returncode=proc.returncode if proc.returncode is not None else -1,
-                    stdout=stdout,
-                    stderr=stderr,
-                    timed_out=True,
-                )
-            except BaseException:
-                with defer_cancellation():
-                    _terminate_process_group(proc, self._terminate_grace_seconds)
-                raise
-            finally:
-                if _process_group_alive(proc.pid):
-                    with defer_cancellation():
-                        _terminate_process_group(proc, self._terminate_grace_seconds)
+                if request.timeout_seconds is not None:
+                    with anyio.move_on_after(request.timeout_seconds) as run_scope:
+                        await proc.wait()
+                        await stdout_done.wait()
+                        await stderr_done.wait()
+                    timed_out = run_scope.cancelled_caught
+                else:
+                    await proc.wait()
+                    await stdout_done.wait()
+                    await stderr_done.wait()
 
+                if timed_out:
+                    teardown_done = True
+                    if proc.returncode is None or _process_group_alive(proc.pid):
+                        await _terminate_process_group_async(
+                            proc,
+                            grace_seconds=self._terminate_grace_seconds,
+                        )
+                    with anyio.move_on_after(self._drain_timeout_seconds) as drain_scope:
+                        await stdout_done.wait()
+                        await stderr_done.wait()
+                    drain_completed = not drain_scope.cancelled_caught
+                    drain_tg.cancel_scope.cancel()
+        finally:
+            await _teardown_and_close_process(
+                proc,
+                grace_seconds=self._terminate_grace_seconds,
+                already_torn_down=teardown_done,
+            )
+
+        # Checkpoint outside the shield so caller cancellation during teardown is never swallowed.
+        await _cancel_checkpoint()
+
+        stdout = _decode_captured_text(stdout_buf)
+        stderr = _decode_captured_text(stderr_buf)
+        returncode = proc.returncode if proc.returncode is not None else -1
         return ProcessResult(
-            returncode=proc.returncode,
+            returncode=returncode,
             stdout=stdout,
             stderr=stderr,
-            timed_out=False,
+            timed_out=timed_out,
+            drain_completed=drain_completed,
         )
 
-    def _run_inherited(
-        self,
-        request: ProcessRequest,
-        env: dict[str, str] | None,
-    ) -> ProcessResult:
-        """Run `request` passing stdin/stdout/stderr directly through byte for byte."""
+    async def _run_inherited(self, request: ProcessRequest) -> ProcessResult:
+        """Run `request` passing stdin/stdout/stderr through byte for byte."""
         sys.stdout.flush()
         sys.stderr.flush()
+        proc = await _spawn_in_session(
+            request,
+            stdin_devnull=False,
+            stdout_target=None,
+            stderr_target=None,
+            pipe_stdio=False,
+            spawn_timeout_seconds=self._spawn_timeout_seconds,
+        )
+        timed_out = False
         try:
-            proc = subprocess.Popen(  # noqa: S603  Runs explicit argv without a shell.
-                list(request.argv),
-                cwd=request.cwd,
-                env=env,
-                stdin=None,
-                stdout=None,
-                stderr=None,
-                start_new_session=True,
+            await _cancel_checkpoint()
+            if request.timeout_seconds is not None:
+                with anyio.move_on_after(request.timeout_seconds) as run_scope:
+                    await proc.wait()
+                timed_out = run_scope.cancelled_caught
+            else:
+                await proc.wait()
+        finally:
+            await _teardown_and_close_process(
+                proc,
+                grace_seconds=self._terminate_grace_seconds,
             )
-        except OSError as exc:
-            msg = f"Failed to start {request.argv[0]}: {exc}"
-            raise ToolExecutionError(msg) from exc
 
-        with proc:
-            try:
-                with _forward_signals_to_group(proc.pid):
-                    returncode = proc.wait(timeout=request.timeout_seconds)
-            except subprocess.TimeoutExpired:
-                with defer_cancellation():
-                    _terminate_process_group(proc, self._terminate_grace_seconds)
-                return ProcessResult(
-                    returncode=proc.returncode if proc.returncode is not None else -1,
-                    stdout="",
-                    stderr="",
-                    timed_out=True,
-                )
-            except BaseException:
-                with defer_cancellation():
-                    _terminate_process_group(proc, self._terminate_grace_seconds)
-                raise
-            finally:
-                if _process_group_alive(proc.pid):
-                    with defer_cancellation():
-                        _terminate_process_group(proc, self._terminate_grace_seconds)
+        # Checkpoint outside the shield so caller cancellation during teardown is never swallowed.
+        await _cancel_checkpoint()
 
+        returncode = proc.returncode if proc.returncode is not None else -1
         return ProcessResult(
             returncode=returncode,
             stdout="",
             stderr="",
-            timed_out=False,
+            timed_out=timed_out,
         )
 
-    def run(self, request: ProcessRequest) -> ProcessResult:
-        """Run `request` without a shell, isolating its session and tearing down its group."""
+    async def run(self, request: ProcessRequest) -> ProcessResult:
+        """Execute `request` without a shell, isolating its session and tearing down its group."""
         if not request.argv:
             msg = "Cannot run a process with an empty command"
             raise ToolExecutionError(msg)
 
-        env = None if request.env is None else dict(request.env)
         if request.stdio is StdioMode.INHERIT:
-            return self._run_inherited(request, env)
-        return self._run_captured(request, env)
+            return await self._run_inherited(request)
+        return await self._run_captured(request)
 
-    def start(self, request: ProcessRequest) -> ManagedProcess:
-        """Start `request` in a dedicated session with temp-file stdio and return its handle."""
-        if not request.argv:
-            msg = "Cannot start a process with an empty command"
-            raise ToolExecutionError(msg)
-
-        env = None if request.env is None else dict(request.env)
-        stdout_file: IO[bytes] | None = None
-        stderr_file: IO[bytes] | None = None
-        proc: subprocess.Popen[bytes] | None = None
-        try:
-            with defer_cancellation():
-                try:
-                    stdout_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by handle.
-                    stderr_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115  Owned by handle.
-                    proc = subprocess.Popen(  # noqa: S603  Runs explicit argv without a shell.
-                        list(request.argv),
-                        cwd=request.cwd,
-                        env=env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=stdout_file,
-                        stderr=stderr_file,
-                        start_new_session=True,
-                    )
-                except OSError as exc:
-                    msg = f"Failed to start {request.argv[0]}: {exc}"
-                    raise ToolExecutionError(msg) from exc
-                handle = _SubprocessHandle(
-                    proc=proc,
-                    stdout_file=stdout_file,
-                    stderr_file=stderr_file,
-                    terminate_grace_seconds=self._terminate_grace_seconds,
-                )
-        except BaseException:
-            if proc is not None:
-                with defer_cancellation():
-                    _terminate_process_group(proc, self._terminate_grace_seconds)
-            if stdout_file is not None:
-                with contextlib.suppress(OSError):
-                    stdout_file.close()
-            if stderr_file is not None:
-                with contextlib.suppress(OSError):
-                    stderr_file.close()
-            raise
-        return handle
+    def start(
+        self,
+        request: ProcessRequest,
+    ) -> AbstractAsyncContextManager[ManagedProcess]:
+        """Start `request` as a scope-owned process group that always tears down on exit."""
+        return _ManagedProcessContext(
+            request=request,
+            terminate_grace_seconds=self._terminate_grace_seconds,
+            spawn_timeout_seconds=self._spawn_timeout_seconds,
+            port_checker=self._port_checker,
+            thread_limiter_fn=self.thread_limiter,
+        )

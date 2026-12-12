@@ -16,6 +16,19 @@ convention = "google"
 [lint.flake8-tidy-imports]
 ban-relative-imports = "all"
 
+[lint.flake8-tidy-imports.banned-api]
+"subprocess".msg = "Use the async process seam on anyio instead of subprocess (decision 0024)."
+"threading".msg = "Use anyio tasks or anyio.to_thread.run_sync with a capacity limiter instead of threading (decision 0024)."
+"asyncio".msg = "Use anyio instead of asyncio directly (decision 0024)."
+"concurrent.futures".msg = "Use anyio task groups or anyio.to_thread.run_sync instead of concurrent.futures (decision 0024)."
+"multiprocessing".msg = "Use the async process seam on anyio instead of multiprocessing (decision 0024)."
+"signal.signal".msg = "Use anyio.open_signal_receiver instead of signal.signal (decision 0024)."
+"time.sleep".msg = "Use anyio.sleep or cancel-scope timeouts instead of time.sleep (decision 0024)."
+"os.fork".msg = "Use the async process seam on anyio instead of os.fork (decision 0024)."
+"os.system".msg = "Use the async process seam on anyio instead of os.system (decision 0024)."
+"os.popen".msg = "Use the async process seam on anyio instead of os.popen (decision 0024)."
+"urllib.request".msg = "Use httpx2.AsyncClient behind the downloader seam instead of urllib.request (decision 0024)."
+
 [lint.per-file-ignores]
 "tests/**" = [
   "S101",   # Assertions are how pytest states the contract.
@@ -25,6 +38,7 @@ ban-relative-imports = "all"
 "scripts/**" = [
   "INP001", # Repository scripts are standalone, not an importable package.
   "S603",   # The check runner invokes fixed git and just commands without a shell.
+  "TID251", # Repository scripts under scripts/ are standalone sync tooling outside src/ and tests/.
 ]
 
 # ruff 0.17 also formats Python blocks inside Markdown; exclude Markdown so

@@ -6,7 +6,6 @@ import hashlib
 import io
 import os
 import shutil
-import subprocess
 import sys
 import tarfile
 import zipfile
@@ -15,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from git_helpers import run_git
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMOKE_SCRIPT = REPO_ROOT / "scripts" / "wheel_smoke.py"
@@ -60,17 +60,16 @@ def _base_python() -> str:
     return f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
-def _run_smoke(
+async def _run_smoke(
     *args: str,
     extra_env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(SMOKE_SCRIPT), *args],
-        cwd=REPO_ROOT,
-        env=_clean_env(extra=extra_env),
-        capture_output=True,
-        text=True,
-        check=False,
+) -> ProcessResult:
+    return await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(sys.executable, str(SMOKE_SCRIPT), *args),
+            cwd=REPO_ROOT,
+            env=_clean_env(extra=extra_env),
+        )
     )
 
 
@@ -134,26 +133,25 @@ def _repack_sdist(source_sdist: Path, dest_sdist: Path, *, extra_files: dict[str
 
 
 @pytest.fixture(scope="module")
-def built_dist(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
+async def built_dist(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
     """Build the wheel and sdist once offline into a temporary directory."""
     dist_dir = tmp_path_factory.mktemp("built-dist")
-    proc = subprocess.run(
-        [
-            _uv_bin(),
-            "build",
-            "--offline",
-            "--no-python-downloads",
-            "--no-create-gitignore",
-            "--python",
-            _base_python(),
-            "--out-dir",
-            str(dist_dir),
-        ],
-        cwd=REPO_ROOT,
-        env=_clean_env(),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(
+                _uv_bin(),
+                "build",
+                "--offline",
+                "--no-python-downloads",
+                "--no-create-gitignore",
+                "--python",
+                _base_python(),
+                "--out-dir",
+                str(dist_dir),
+            ),
+            cwd=REPO_ROOT,
+            env=_clean_env(),
+        )
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     wheels = sorted(dist_dir.glob("*.whl"))
@@ -163,12 +161,13 @@ def built_dist(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Pa
     return dist_dir, wheels[0], sdists[0]
 
 
-def test_smoke_builds_into_fresh_temp_dir_and_leaves_worktree_clean() -> None:
+@pytest.mark.anyio
+async def test_smoke_builds_into_fresh_temp_dir_and_leaves_worktree_clean() -> None:
     """Default mode builds into a temp dir, runs offline checks, and writes nothing to repo."""
     dist_in_repo = REPO_ROOT / "dist"
     existed_before = dist_in_repo.exists()
 
-    result = _run_smoke(
+    result = await _run_smoke(
         extra_env={
             "PYTHONPATH": str(REPO_ROOT / "src"),
             "GITHUB_ACTIONS": "true",
@@ -182,30 +181,35 @@ def test_smoke_builds_into_fresh_temp_dir_and_leaves_worktree_clean() -> None:
     assert dist_in_repo.exists() == existed_before
 
 
-def test_smoke_accepts_prebuilt_dist_dir(built_dist: tuple[Path, Path, Path]) -> None:
+@pytest.mark.anyio
+async def test_smoke_accepts_prebuilt_dist_dir(built_dist: tuple[Path, Path, Path]) -> None:
     """`--dist-dir` smoke-tests an already-built wheel and sdist without rebuilding."""
     dist_dir, wheel, sdist = built_dist
     before_mtimes = {wheel.name: wheel.stat().st_mtime_ns, sdist.name: sdist.stat().st_mtime_ns}
 
-    result = _run_smoke("--dist-dir", str(dist_dir))
+    result = await _run_smoke("--dist-dir", str(dist_dir))
 
     assert result.returncode == 0, result.stdout + result.stderr
     after_mtimes = {wheel.name: wheel.stat().st_mtime_ns, sdist.name: sdist.stat().st_mtime_ns}
     assert after_mtimes == before_mtimes
 
 
-def test_smoke_accepts_explicit_wheel_and_sdist(built_dist: tuple[Path, Path, Path]) -> None:
+@pytest.mark.anyio
+async def test_smoke_accepts_explicit_wheel_and_sdist(
+    built_dist: tuple[Path, Path, Path],
+) -> None:
     """`--wheel` works with or without `--sdist`."""
     _dist_dir, wheel, sdist = built_dist
 
-    both = _run_smoke("--wheel", str(wheel), "--sdist", str(sdist))
+    both = await _run_smoke("--wheel", str(wheel), "--sdist", str(sdist))
     assert both.returncode == 0, both.stdout + both.stderr
 
-    wheel_only = _run_smoke("--wheel", str(wheel))
+    wheel_only = await _run_smoke("--wheel", str(wheel))
     assert wheel_only.returncode == 0, wheel_only.stdout + wheel_only.stderr
 
 
-def test_smoke_rejects_multiple_wheels_or_sdists_in_dist_dir(
+@pytest.mark.anyio
+async def test_smoke_rejects_multiple_wheels_or_sdists_in_dist_dir(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -217,7 +221,7 @@ def test_smoke_rejects_multiple_wheels_or_sdists_in_dist_dir(
     shutil.copy2(wheel, two_wheels / wheel.name)
     shutil.copy2(wheel, two_wheels / "smolquint-0.0.0.dev0-py3-none-any.whl")
     shutil.copy2(sdist, two_wheels / sdist.name)
-    res_wheels = _run_smoke("--dist-dir", str(two_wheels))
+    res_wheels = await _run_smoke("--dist-dir", str(two_wheels))
     assert res_wheels.returncode != 0
     assert "wheel_smoke: expected one wheel" in res_wheels.stderr
 
@@ -226,18 +230,19 @@ def test_smoke_rejects_multiple_wheels_or_sdists_in_dist_dir(
     shutil.copy2(wheel, two_sdists / wheel.name)
     shutil.copy2(sdist, two_sdists / sdist.name)
     shutil.copy2(sdist, two_sdists / "smolquint-0.0.0.dev0.tar.gz")
-    res_sdists = _run_smoke("--dist-dir", str(two_sdists))
+    res_sdists = await _run_smoke("--dist-dir", str(two_sdists))
     assert res_sdists.returncode != 0
     assert "wheel_smoke: expected one sdist" in res_sdists.stderr
 
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
-    res_empty = _run_smoke("--dist-dir", str(empty_dir))
+    res_empty = await _run_smoke("--dist-dir", str(empty_dir))
     assert res_empty.returncode != 0
     assert "wheel_smoke: expected one wheel" in res_empty.stderr
 
 
-def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> None:
     """Building an sdist from a repo with tickets, .github, and .scratch excludes them all."""
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -256,28 +261,27 @@ def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> N
     (repo / ".github" / "workflows").mkdir(parents=True)
     (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
 
-    run_git(repo, "init")
-    run_git(repo, "add", ".")
-    run_git(repo, "commit", "-m", "initial")
+    await run_git(repo, "init")
+    await run_git(repo, "add", ".")
+    await run_git(repo, "commit", "-m", "initial")
 
     out_dir = tmp_path / "dist"
-    build_proc = subprocess.run(
-        [
-            _uv_bin(),
-            "build",
-            "--offline",
-            "--no-python-downloads",
-            "--sdist",
-            "--python",
-            _base_python(),
-            "--out-dir",
-            str(out_dir),
-        ],
-        cwd=repo,
-        env=_clean_env(),
-        capture_output=True,
-        text=True,
-        check=False,
+    build_proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(
+                _uv_bin(),
+                "build",
+                "--offline",
+                "--no-python-downloads",
+                "--sdist",
+                "--python",
+                _base_python(),
+                "--out-dir",
+                str(out_dir),
+            ),
+            cwd=repo,
+            env=_clean_env(),
+        )
     )
     assert build_proc.returncode == 0, build_proc.stdout + build_proc.stderr
     sdists = sorted(out_dir.glob("*.tar.gz"))
@@ -299,6 +303,7 @@ def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> N
         assert leaked == [], f"sdist leaked {forbidden}: {leaked}"
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "leaked_path",
     [
@@ -307,7 +312,7 @@ def test_sdist_excludes_tickets_ci_config_and_scratch_files(tmp_path: Path) -> N
         ".github/workflows/ci.yml",
     ],
 )
-def test_smoke_rejects_sdist_containing_forbidden_files(
+async def test_smoke_rejects_sdist_containing_forbidden_files(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
     leaked_path: str,
@@ -319,12 +324,13 @@ def test_smoke_rejects_sdist_containing_forbidden_files(
         tmp_path / sdist.name,
         extra_files={leaked_path: b"leaked\n"},
     )
-    result = _run_smoke("--wheel", str(wheel), "--sdist", str(bad_sdist))
+    result = await _run_smoke("--wheel", str(wheel), "--sdist", str(bad_sdist))
     assert result.returncode != 0
     assert leaked_path in result.stderr or Path(leaked_path).parts[0] in result.stderr
 
 
-def test_smoke_fails_on_broken_wheel_import(
+@pytest.mark.anyio
+async def test_smoke_fails_on_broken_wheel_import(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -335,12 +341,13 @@ def test_smoke_fails_on_broken_wheel_import(
         tmp_path / wheel.name,
         replace={"smolquint/__init__.py": b'raise RuntimeError("broken wheel")\n'},
     )
-    result = _run_smoke("--wheel", str(broken))
+    result = await _run_smoke("--wheel", str(broken))
     assert result.returncode != 0
     assert "broken wheel" in result.stderr
 
 
-def test_smoke_fails_on_eager_cli_import(
+@pytest.mark.anyio
+async def test_smoke_fails_on_eager_cli_import(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -358,12 +365,13 @@ def test_smoke_fails_on_eager_cli_import(
             )
         },
     )
-    result = _run_smoke("--wheel", str(broken))
+    result = await _run_smoke("--wheel", str(broken))
     assert result.returncode != 0
     assert "typer" in result.stderr
 
 
-def test_smoke_fails_on_missing_py_typed(
+@pytest.mark.anyio
+async def test_smoke_fails_on_missing_py_typed(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -374,12 +382,13 @@ def test_smoke_fails_on_missing_py_typed(
         tmp_path / wheel.name,
         remove={"smolquint/py.typed"},
     )
-    result = _run_smoke("--wheel", str(broken))
+    result = await _run_smoke("--wheel", str(broken))
     assert result.returncode != 0
     assert "py.typed" in result.stderr
 
 
-def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
+@pytest.mark.anyio
+async def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -397,10 +406,46 @@ def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
             )
         },
     )
-    result = _run_smoke(
+    result = await _run_smoke(
         "--wheel",
         str(broken),
         extra_env={"PYTHONPATH": str(REPO_ROOT / "src")},
     )
     assert result.returncode != 0
     assert "deliberately broken cli" in result.stderr
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("injected_req", "expected_name"),
+    [
+        ("trio>=0.35.0", "trio"),
+        ("pytest-httpx2==1.0.0", "pytest-httpx2"),
+    ],
+)
+async def test_smoke_fails_on_dev_only_requires_dist(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+    injected_req: str,
+    expected_name: str,
+) -> None:
+    """A prebuilt wheel declaring a dev-only Requires-Dist fails wheel_smoke metadata checks."""
+    _dist_dir, wheel, _sdist = built_dist
+    with zipfile.ZipFile(wheel, "r") as zf:
+        metadata_entries = [name for name in zf.namelist() if name.endswith(".dist-info/METADATA")]
+        assert len(metadata_entries) == 1, metadata_entries
+        metadata_name = metadata_entries[0]
+        original_metadata = zf.read(metadata_name)
+
+    header, sep, body = original_metadata.partition(b"\n\n")
+    patched_header = header + f"\nRequires-Dist: {injected_req}".encode()
+    patched_metadata = patched_header + sep + body
+
+    bad_wheel = _repack_wheel(
+        wheel,
+        tmp_path / wheel.name,
+        replace={metadata_name: patched_metadata},
+    )
+    result = await _run_smoke("--wheel", str(bad_wheel))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert expected_name in result.stderr

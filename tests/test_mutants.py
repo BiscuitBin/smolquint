@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for mutant checks, patch header parsing, patch seam, and cleanup."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -10,11 +11,13 @@ import tarfile
 from collections.abc import Callable
 from pathlib import Path
 
+import anyio
 import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
+from smolquint.command import CommandCancelledError
 from smolquint.config import (
     CONFIG_FILENAME,
     VerifyMutantConfig,
@@ -41,13 +44,7 @@ from smolquint.mutants import (
     verify_mutant,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import (
-    CancellationError,
-    ManagedProcess,
-    ProcessRequest,
-    ProcessResult,
-    cancellation_scope,
-)
+from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -111,7 +108,10 @@ def _cli_runner() -> CliRunner:
 
 def _build_archive(files: dict[str, tuple[bytes, int]]) -> bytes:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for rel, (content, mode) in files.items():
             info = tarfile.TarInfo(name=rel)
             info.type = tarfile.REGTYPE
@@ -230,11 +230,11 @@ _CANARY = "canary_reaches_one"
 
 
 class _VerifyFakeRunner(FakeProcessRunner):
-    """Fake runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
+    """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
     def __init__(
         self,
-        quint_handler: Callable[[ProcessRequest], ProcessResult] | None = None,
+        quint_handler: Callable[[ProcessRequest], ProcessResult | ManagedProcess] | None = None,
     ) -> None:
         self._quint_handler = quint_handler
         self.server_calls: list[ProcessRequest] = []
@@ -267,7 +267,10 @@ class _VerifyFakeRunner(FakeProcessRunner):
             return FakeManagedProcess(
                 exit_result=ProcessResult(returncode=0, stdout="", stderr="")
             )
-        return FakeManagedProcess(exit_result=self._quint_handler(request))
+        handled = self._quint_handler(request)
+        if isinstance(handled, ProcessResult):
+            return FakeManagedProcess(exit_result=handled)
+        return handled
 
 
 def _make_runtime(
@@ -820,7 +823,8 @@ def test_classify_mutant_outcome_enforces_strict_verified_violation_only() -> No
 # ------------------------------------------------------- end-to-end mutant ---
 
 
-def test_verify_mutant_caught_uses_temp_copy_only_named_invariant_and_cleans_up(
+@pytest.mark.anyio
+async def test_verify_mutant_caught_uses_temp_copy_only_named_invariant_and_cleans_up(
     tmp_path: Path,
 ) -> None:
     """Caught mutant patches a temp copy outside project, runs one --invariant, and cleans up."""
@@ -847,7 +851,7 @@ def test_verify_mutant_caught_uses_temp_copy_only_named_invariant_and_cleans_up(
 
     runner = _VerifyFakeRunner(quint_handler)
     cfg = load_config(project)
-    result = verify_mutant(
+    result = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -883,7 +887,8 @@ def test_verify_mutant_caught_uses_temp_copy_only_named_invariant_and_cleans_up(
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
 
 
-def test_verify_mutant_surviving_or_wrong_property_fails_verify_and_cleans_up(
+@pytest.mark.anyio
+async def test_verify_mutant_surviving_or_wrong_property_fails_verify_and_cleans_up(
     tmp_path: Path,
 ) -> None:
     """When the named property is not violated (status ok), mutant fails verify (exit 1)."""
@@ -902,7 +907,7 @@ def test_verify_mutant_surviving_or_wrong_property_fails_verify_and_cleans_up(
     runner = _VerifyFakeRunner(quint_handler)
     runtime = _make_runtime(tmp_path, process_runner=runner)
 
-    report = run_verify(project, runtime)
+    report = await run_verify(project, runtime)
     assert [check.kind for check in report.checks] == [
         VerifyCheckKind.INSTANCE,
         VerifyCheckKind.CANARY,
@@ -924,7 +929,10 @@ def test_verify_mutant_surviving_or_wrong_property_fails_verify_and_cleans_up(
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
 
 
-def test_verify_mutant_deadlock_and_missing_trace_never_count_as_caught(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_verify_mutant_deadlock_and_missing_trace_never_count_as_caught(
+    tmp_path: Path,
+) -> None:
     """Deadlock fails as VIOLATED (exit 1) and missing-trace violation fails as TOOL_ERROR (3)."""
     project = _make_mutant_project(tmp_path)
     cfg = load_config(project)
@@ -941,7 +949,7 @@ def test_verify_mutant_deadlock_and_missing_trace_never_count_as_caught(tmp_path
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
 
-    dl_res = verify_mutant(
+    dl_res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -965,7 +973,7 @@ def test_verify_mutant_deadlock_and_missing_trace_never_count_as_caught(tmp_path
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
 
-    no_trace_res = verify_mutant(
+    no_trace_res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -978,7 +986,10 @@ def test_verify_mutant_deadlock_and_missing_trace_never_count_as_caught(tmp_path
     assert no_trace_res.raw_status is QuintVerifyStatus.TOOL_ERROR
 
 
-def test_verify_mutant_reports_header_property_and_apply_errors_clearly(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_verify_mutant_reports_header_property_and_apply_errors_clearly(
+    tmp_path: Path,
+) -> None:
     """Missing header, unknown property, and failing patch produce TOOL_ERROR without Apalache."""
     # 1. Header with no property
     no_header_proj = _make_mutant_project(
@@ -987,7 +998,7 @@ def test_verify_mutant_reports_header_property_and_apply_errors_clearly(tmp_path
     )
     runner1 = _VerifyFakeRunner()
     cfg1 = load_config(no_header_proj)
-    res1 = verify_mutant(
+    res1 = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg1.root,
         instance=cfg1.verify.instances[0],
@@ -1008,7 +1019,7 @@ def test_verify_mutant_reports_header_property_and_apply_errors_clearly(tmp_path
     )
     runner2 = _VerifyFakeRunner()
     cfg2 = load_config(wrong_prop_proj)
-    res2 = verify_mutant(
+    res2 = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg2.root,
         instance=cfg2.verify.instances[0],
@@ -1035,7 +1046,7 @@ def test_verify_mutant_reports_header_property_and_apply_errors_clearly(tmp_path
     fake_applier = FakePatchApplier(handler=fail_apply)
     runner3 = _VerifyFakeRunner()
     cfg3 = load_config(apply_fail_proj)
-    res3 = verify_mutant(
+    res3 = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg3.root,
         instance=cfg3.verify.instances[0],
@@ -1053,7 +1064,8 @@ def test_verify_mutant_reports_header_property_and_apply_errors_clearly(tmp_path
     assert not seen_roots[0].exists()
 
 
-def test_run_verify_fails_preflight_on_missing_mutant_patch_before_downloads(
+@pytest.mark.anyio
+async def test_run_verify_fails_preflight_on_missing_mutant_patch_before_downloads(
     tmp_path: Path,
 ) -> None:
     """Missing mutant patch on disk raises MissingMutantPatchesError before any download."""
@@ -1063,33 +1075,43 @@ def test_run_verify_fails_preflight_on_missing_mutant_patch_before_downloads(
     runner = _VerifyFakeRunner()
     runtime = _make_runtime(tmp_path, process_runner=runner)
     with pytest.raises(MissingMutantPatchesError, match=r"mutants/exceed_bound\.patch"):
-        run_verify(project, runtime)
+        await run_verify(project, runtime)
     assert isinstance(runtime.downloader, FakeDownloader)
     assert runtime.downloader.calls == []
 
 
-def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_path: Path) -> None:
     """A SIGTERM during mutant verification removes the temporary spec copy completely."""
     project = _make_mutant_project(tmp_path)
     cfg = load_config(project)
     captured_copy_roots: list[Path] = []
 
-    def sigterm_quint(request: ProcessRequest) -> ProcessResult:
+    def sigterm_quint(request: ProcessRequest) -> ManagedProcess:
         spec_path = Path(request.argv[-1])
         captured_copy_roots.append(spec_path.parent.parent)
-        os.kill(os.getpid(), signal.SIGTERM)
-        return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
+
+        async def _wait(_proc: FakeManagedProcess) -> ProcessResult:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await anyio.sleep(60)
+            return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
+
+        return FakeManagedProcess(wait_handler=_wait)
 
     runner = _VerifyFakeRunner(sigterm_quint)
-    with pytest.raises(CancellationError) as exc_info, cancellation_scope():
-        verify_mutant(
-            toolchain=_make_toolchain(tmp_path),
-            project_root=cfg.root,
-            instance=cfg.verify.instances[0],
-            mutant=cfg.verify.mutants[0],
-            runner=runner,
-            port_allocator=FakePortAllocator(start=43_400),
-            patch_applier=UnifiedDiffPatchApplier(),
+    with pytest.raises(CommandCancelledError) as exc_info:
+        await cli_module.run_command_async(
+            lambda ctx: verify_mutant(
+                toolchain=_make_toolchain(tmp_path),
+                project_root=cfg.root,
+                instance=cfg.verify.instances[0],
+                mutant=cfg.verify.mutants[0],
+                runner=runner,
+                port_allocator=FakePortAllocator(start=43_400),
+                patch_applier=UnifiedDiffPatchApplier(),
+                command_ctx=ctx,
+            ),
+            command_label="Verification",
         )
 
     # The interruption names the active mutant check, not its baseline instance.
@@ -1100,7 +1122,8 @@ def test_verify_mutant_cleans_up_temp_copy_on_sigterm_cancellation(tmp_path: Pat
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
 
 
-def test_verify_mutant_refuses_tmpdir_inside_project_root(
+@pytest.mark.anyio
+async def test_verify_mutant_refuses_tmpdir_inside_project_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1114,7 +1137,7 @@ def test_verify_mutant_refuses_tmpdir_inside_project_root(
     monkeypatch.setattr(_tempfile, "tempdir", None)
 
     cfg = load_config(project)
-    res = verify_mutant(
+    res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -1129,7 +1152,8 @@ def test_verify_mutant_refuses_tmpdir_inside_project_root(
     assert list(inner_tmp.iterdir()) == []
 
 
-def test_verify_mutant_copies_sibling_qnt_files_and_skips_git_and_escaping_symlinks(
+@pytest.mark.anyio
+async def test_verify_mutant_copies_sibling_qnt_files_and_skips_git_and_escaping_symlinks(
     tmp_path: Path,
 ) -> None:
     """Temp spec copy includes imported `.qnt` files while skipping unconfigured/escaping files."""
@@ -1180,7 +1204,7 @@ def test_verify_mutant_copies_sibling_qnt_files_and_skips_git_and_escaping_symli
         return ProcessResult(returncode=1, stdout="", stderr="")
 
     cfg = load_config(project)
-    res = verify_mutant(
+    res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -1232,7 +1256,8 @@ def test_cli_verify_reports_caught_and_surviving_mutants_with_expected_exit_code
     assert "mutants/exceed_bound.patch" in err_res.stderr
 
 
-def test_patch_applier_and_mutant_error_edge_cases(
+@pytest.mark.anyio
+async def test_patch_applier_and_mutant_error_edge_cases(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1308,7 +1333,7 @@ def test_patch_applier_and_mutant_error_edge_cases(
     project = _make_mutant_project(tmp_path / "bad_utf8")
     (project / "mutants" / "exceed_bound.patch").write_bytes(b"\xff\xfe")
     cfg = load_config(project)
-    bad_utf8_res = verify_mutant(
+    bad_utf8_res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -1331,7 +1356,7 @@ def test_patch_applier_and_mutant_error_edge_cases(
         raise OSError(msg)
 
     monkeypatch.setattr(_tempfile, "TemporaryDirectory", _boom_tempdir)
-    tmpdir_err_res = verify_mutant(
+    tmpdir_err_res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg2.root,
         instance=cfg2.verify.instances[0],
@@ -1386,7 +1411,8 @@ def test_mutant_live_fixtures_and_decision_0022_contract(tmp_path: Path) -> None
 # ------------------------------------------- coordinator review regressions ---
 
 
-def test_finding_1_symlinked_dir_with_dotdot_stays_canonical_inside_temp_copy(
+@pytest.mark.anyio
+async def test_finding_1_symlinked_dir_with_dotdot_stays_canonical_inside_temp_copy(
     tmp_path: Path,
 ) -> None:
     """In-project symlink + `..` copies to canonical path inside temp root without escaping."""
@@ -1443,7 +1469,7 @@ def test_finding_1_symlinked_dir_with_dotdot_stays_canonical_inside_temp_copy(
         return ProcessResult(returncode=1, stdout="", stderr="")
 
     cfg = load_config(project)
-    res = verify_mutant(
+    res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -1460,8 +1486,9 @@ def test_finding_1_symlinked_dir_with_dotdot_stays_canonical_inside_temp_copy(
     assert not (copy_root.parent / "d2").exists()
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
-def test_finding_2_signal_during_tempdir_allocation_still_removes_temp_copy(
+async def test_finding_2_signal_during_tempdir_allocation_still_removes_temp_copy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     sig: signal.Signals,
@@ -1486,24 +1513,33 @@ def test_finding_2_signal_during_tempdir_allocation_still_removes_temp_copy(
 
     monkeypatch.setattr(_tempfile, "TemporaryDirectory", signaling_tempdir)
 
-    with pytest.raises(CancellationError), cancellation_scope():
-        verify_mutant(
-            toolchain=_make_toolchain(tmp_path),
-            project_root=cfg.root,
-            instance=cfg.verify.instances[0],
-            mutant=cfg.verify.mutants[0],
-            runner=_VerifyFakeRunner(),
-            port_allocator=FakePortAllocator(start=43_650),
-            patch_applier=UnifiedDiffPatchApplier(),
-            configured_specs=cfg.specs,
+    runner = _VerifyFakeRunner()
+    with pytest.raises(CommandCancelledError) as exc_info:
+        await cli_module.run_command_async(
+            lambda ctx: verify_mutant(
+                toolchain=_make_toolchain(tmp_path),
+                project_root=cfg.root,
+                instance=cfg.verify.instances[0],
+                mutant=cfg.verify.mutants[0],
+                runner=runner,
+                port_allocator=FakePortAllocator(start=43_650),
+                patch_applier=UnifiedDiffPatchApplier(),
+                configured_specs=cfg.specs,
+                command_ctx=ctx,
+            ),
+            command_label="Verification",
         )
 
+    assert exc_info.value.sig is sig
+    assert exc_info.value.check_id == "mutant:counter_holds:exceed_bound"
+    assert runner.server_calls == []
     assert len(created_paths) == 1
     assert not created_paths[0].exists()
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
-def test_finding_2_signal_during_verification_removes_temp_copy(
+async def test_finding_2_signal_during_verification_removes_temp_copy(
     tmp_path: Path,
     sig: signal.Signals,
 ) -> None:
@@ -1512,23 +1548,34 @@ def test_finding_2_signal_during_verification_removes_temp_copy(
     cfg = load_config(project)
     captured_roots: list[Path] = []
 
-    def signal_during_quint(request: ProcessRequest) -> ProcessResult:
+    def signal_during_quint(request: ProcessRequest) -> ManagedProcess:
         captured_roots.append(Path(request.argv[-1]).parent.parent)
-        os.kill(os.getpid(), sig)
-        return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
-    with pytest.raises(CancellationError), cancellation_scope():
-        verify_mutant(
-            toolchain=_make_toolchain(tmp_path),
-            project_root=cfg.root,
-            instance=cfg.verify.instances[0],
-            mutant=cfg.verify.mutants[0],
-            runner=_VerifyFakeRunner(signal_during_quint),
-            port_allocator=FakePortAllocator(start=43_680),
-            patch_applier=UnifiedDiffPatchApplier(),
-            configured_specs=cfg.specs,
+        async def _wait(_proc: FakeManagedProcess) -> ProcessResult:
+            os.kill(os.getpid(), sig)
+            await anyio.sleep(60)
+            return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
+
+        return FakeManagedProcess(wait_handler=_wait)
+
+    with pytest.raises(CommandCancelledError) as exc_info:
+        await cli_module.run_command_async(
+            lambda ctx: verify_mutant(
+                toolchain=_make_toolchain(tmp_path),
+                project_root=cfg.root,
+                instance=cfg.verify.instances[0],
+                mutant=cfg.verify.mutants[0],
+                runner=_VerifyFakeRunner(signal_during_quint),
+                port_allocator=FakePortAllocator(start=43_680),
+                patch_applier=UnifiedDiffPatchApplier(),
+                configured_specs=cfg.specs,
+                command_ctx=ctx,
+            ),
+            command_label="Verification",
         )
 
+    assert exc_info.value.sig is sig
+    assert exc_info.value.check_id == "mutant:counter_holds:exceed_bound"
     assert len(captured_roots) == 1
     assert not captured_roots[0].exists()
 
@@ -1686,7 +1733,8 @@ def test_finding_3_strict_diff_body_ranges_and_eof_newline_validation(
     assert target.read_text(encoding="utf-8") == source_text
 
 
-def test_finding_4_patch_targets_restricted_to_configured_specs_and_imports(
+@pytest.mark.anyio
+async def test_finding_4_patch_targets_restricted_to_configured_specs_and_imports(
     tmp_path: Path,
 ) -> None:
     """Only configured specs and their transitive imports are copied and patchable."""
@@ -1731,7 +1779,7 @@ def test_finding_4_patch_targets_restricted_to_configured_specs_and_imports(
     )
 
     cfg = load_config(project)
-    res = verify_mutant(
+    res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -1790,7 +1838,7 @@ def test_finding_4_patch_targets_restricted_to_configured_specs_and_imports(
         patch=Path("mutants/hit_helper.patch"),
         timeout_seconds=30.0,
     )
-    ok_res = verify_mutant(
+    ok_res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
@@ -1804,7 +1852,8 @@ def test_finding_4_patch_targets_restricted_to_configured_specs_and_imports(
     assert copied_sets == [{"specs/counter.qnt", "specs/helper.qnt"}]
 
 
-def test_finding_5_symlinked_entry_spec_preserves_canonical_path_for_relative_import(
+@pytest.mark.anyio
+async def test_finding_5_symlinked_entry_spec_preserves_canonical_path_for_relative_import(
     tmp_path: Path,
 ) -> None:
     """Symlinked entry spec keeps its canonical path in the snapshot so `./helper` resolves."""
@@ -1864,7 +1913,7 @@ def test_finding_5_symlinked_entry_spec_preserves_canonical_path_for_relative_im
         return ProcessResult(returncode=1, stdout="", stderr="")
 
     cfg = load_config(project)
-    res = verify_mutant(
+    res = await verify_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],

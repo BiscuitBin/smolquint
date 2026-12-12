@@ -28,7 +28,6 @@ from smolquint.mutants import (
     parse_mutant_header,
 )
 from smolquint.pins import SHIPPED_PINS, ArtifactPin, PinSet, Platform
-from smolquint.process import defer_cancellation, is_cancellation_pending
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -587,18 +586,17 @@ def validate_receipt_output_path(path: Path) -> bool:
 
 def prepare_receipt_output_path(path: Path) -> None:
     """Validate `path` and immediately remove any stale smolquint verify receipt before work."""
-    with defer_cancellation():
-        existed = validate_receipt_output_path(path)
-        if existed:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                msg = f"Failed to remove previous receipt at {path}: {exc}"
-                raise ReceiptError(msg) from exc
+    existed = validate_receipt_output_path(path)
+    if existed:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            msg = f"Failed to remove previous receipt at {path}: {exc}"
+            raise ReceiptError(msg) from exc
 
 
 def write_verify_receipt(path: Path, receipt: VerifyReceipt) -> Path:
-    """Atomically write `receipt` as UTF-8 JSON to `path`, cleaning up on deferred cancel."""
+    """Atomically write `receipt` as UTF-8 JSON to `path`."""
     validate_receipt_output_path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -608,31 +606,24 @@ def write_verify_receipt(path: Path, receipt: VerifyReceipt) -> Path:
 
     serialized = json.dumps(receipt.to_dict(), indent=2, sort_keys=False) + "\n"
     tmp_path: Path | None = None
-    replaced = False
-    with defer_cancellation():
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=".smolquint-receipt-",
-                suffix=".tmp",
-                delete=False,
-            ) as fh:
-                tmp_path = Path(fh.name)
-                fh.write(serialized)
-            tmp_path.replace(path)
-            replaced = True
-        except OSError as exc:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
-            msg = f"Failed to write receipt to {path}: {exc}"
-            raise ReceiptError(msg) from exc
-        finally:
-            if replaced and is_cancellation_pending():
-                with contextlib.suppress(OSError):
-                    path.unlink(missing_ok=True)
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".smolquint-receipt-",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+        tmp_path.replace(path)
+    except OSError as exc:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        msg = f"Failed to write receipt to {path}: {exc}"
+        raise ReceiptError(msg) from exc
     return path
 
 

@@ -67,43 +67,51 @@
 --     implementation and links both `rust-evaluator-<version>` and
 --     `apalache-dist-<version>` into the managed `QUINT_HOME` via the generic
 --     `link_into_quint_home` helper, starts the pinned Apalache server directly
---     (`apalache-mc server --port=<port>`) in its own process group per check,
---     waits until that process owns the TCP listener, retries fresh ports on
+--     (`apalache-mc server --port=<port>`) as an `async with` scope-owned
+--     process group per attempt, waits until that process owns the TCP listener
+--     in a task group under the check's deadline scope, retries fresh ports on
 --     bind conflicts under one shared monotonic per-check deadline (keeping
---     teardown separately bounded), runs `quint verify` against that server in
---     an isolated temporary directory for the instance invariants, its canary
---     (single `--invariant=<canary>`, passing only on a verified violation with
---     a non-empty trace — never on a deadlock, missing trace, or tool error),
---     and each configured witness (`--no-invariant --observation=<witness>`,
---     passing only when `status == "observed"` and its own name is in `reached`),
---     converts port-allocation or temp-workspace setup errors into per-check
---     tool errors while continuing remaining checks, tears down Quint and
---     Apalache process groups with deferred whole-command `SIGINT`/`SIGTERM`
---     cancellation so registration and `SIGKILL` escalation cannot be
---     interrupted, requires a non-empty trace for counterexamples, runs each
---     configured mutant by parsing its single-property header, copying
---     project specs to a temporary directory outside the project, applying the
---     patch behind a seam, running `quint verify` with only that named property as
---     `--invariant` (no canary or witness checks), removing the temporary
---     copy even on failure or `SIGTERM`, and passing the mutant only on a
---     verified violation with a non-empty trace, reports which instance,
---     canary, witness, or mutant failed and why, and distinguishes violations
---     (exit 1) from tool/config/install/patch/header errors (exit 3).
+--     teardown separately bounded), runs `quint verify` as a scope-owned
+--     process group against that server in an isolated temporary directory while
+--     supervising Quint, server exit, and periodic port re-checks as sibling
+--     tasks in a task group (where the first to finish cancels the rest) for
+--     the instance invariants, its canary (single `--invariant=<canary>`,
+--     passing only on a verified violation with a non-empty trace — never on a
+--     deadlock, missing trace, or tool error), and each configured witness
+--     (`--no-invariant --observation=<witness>`, passing only when
+--     `status == "observed"` and its own name is in `reached`), converts
+--     port-allocation or temp-workspace setup errors into per-check tool errors
+--     while continuing remaining checks, tears down Quint and Apalache process
+--     groups inside finite shielded cancel scopes driven by the command
+--     boundary's `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` so registration
+--     and `SIGKILL` escalation cannot be interrupted, requires a non-empty
+--     trace for counterexamples, runs each configured mutant by parsing its
+--     single-property header, copying project specs to a temporary directory
+--     outside the project, applying the patch behind a seam, running `quint
+--     verify` with only that named property as `--invariant` (no canary or
+--     witness checks), removing the temporary copy synchronously so it cannot
+--     be interrupted mid-check (even on failure or signal cancellation), and
+--     passing the mutant only on a verified violation with a non-empty trace,
+--     reports which instance, canary, witness, or mutant failed and why, and
+--     distinguishes violations (exit 1) from tool/config/install/patch/header
+--     errors (exit 3).
 --   - Split CI verification (`smolquint verify --part N/M --receipt <path>`
 --     and `smolquint verify join <receipt>...`): builds one canonical,
 --     cross-machine deterministic check plan covering every configured
 --     instance, canary, witness, and mutant check, partitions it deterministically
 --     across `1/M .. M/M`, runs only the checks assigned to `N/M` (allowing
 --     empty parts when `N` exceeds the check count without downloading tools),
---     writes a versioned JSON receipt naming the checks run, their outcomes,
---     the part `N/M`, the platform, the SHA-256 hash of the effective verify
---     config, and the SHA-256 hash and tool versions of the shipped pin set
---     (writing receipts even when a check fails with a violation or tool error,
---     and failing with exit 3 if receipt output fails), and provides a
---     read-only offline join step (`smolquint verify join`) that validates
---     every receipt against the current effective config and shipped pin set
---     and fails on unreadable/malformed/tampered receipts, config or pin-set
---     mismatches, missing/duplicate/inconsistent parts, wrong-part checks,
+--     settles pending signals before writing a versioned JSON receipt naming the
+--     checks run, their outcomes, the part `N/M`, the platform, the SHA-256 hash
+--     of the effective verify config, and the SHA-256 hash and tool versions of
+--     the shipped pin set (writing receipts even when a check fails with a
+--     violation or tool error, removing any partial receipt through the command
+--     boundary on cancellation, and failing with exit 3 if receipt output
+--     fails), and provides a read-only offline join step (`smolquint verify
+--     join`) through the same command boundary that validates every receipt
+--     against the current effective config and shipped pin set and fails on
+--     unreadable/malformed/tampered receipts, config or pin-set mismatches,
+--     missing/duplicate/inconsistent parts, wrong-part checks,
 --     missing/duplicate/unexpected checks, or failed checks (exiting 0 when
 --     every expected check ran once and held, 1 when all receipts are complete
 --     and consistent with violations and zero tool errors, and 3 on any tool,
@@ -117,6 +125,29 @@
 --   - Reusable Studio capability check: allows Studio only on macOS arm64 with
 --     hardware virtualization available, and refuses clearly otherwise so later
 --     Studio commands can reuse it directly.
+--   - Structured concurrency contract (decisions 0024, 0025, 0026, 0027,
+--     0030): every async CLI command enters the single `run_command` boundary
+--     (`anyio.run(..., backend="asyncio")`) in `cli.py` (tested on both
+--     asyncio and trio), owns every child process in a scope with shielded
+--     time-bounded process-group teardown, keeps one
+--     `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` active across execution
+--     and teardown (promptly cancelling slow downloads and artifact lock waits
+--     with no second signal needed), uses task groups under deadline scopes
+--     for waiting, streams artifact downloads via `httpx2.AsyncClient` (HTTPS
+--     only, TLS 1.2+, HTTPS-only redirects, chunked temporary-file writes
+--     cleaned up on mid-download cancel), serializes per-artifact mutations
+--     via cancellable non-blocking `flock` with `anyio.sleep` back-off, runs
+--     heavy blocking disk work (SHA-256 hashing and archive extraction inside
+--     `ToolCache`) in limited `anyio.to_thread.run_sync` workers never
+--     abandoned on cancel, keeps pure logic synchronous, exposes the single
+--     process seam (`ProcessRunner`, `AnyioProcessRunner`, `ManagedProcess`,
+--     async `owns_tcp_port` via `/proc` or time-bounded AnyIO `lsof`, and
+--     `FakeProcessRunner`) in `smolquint.process` / `smolquint.fakes` with all
+--     legacy synchronous runner, global cancellation helpers, and legacy
+--     banned-API/AST allowlist entries deleted, runs `smolquint check`,
+--     `smolquint quint`, `smolquint doctor`, `smolquint verify`, `verify
+--     --part`, and `verify join` async end to end through `run_command`, and
+--     preserves sequential checks, exit codes, messages, and receipts.
 --
 -- Excludes
 --   Help output, usage errors (exit 2), argument parsing mechanics,
@@ -163,14 +194,17 @@
 --     source/import/patch content hash, pin set hash and tool versions,
 --     per-check results (including `witness_reached` for witnesses), and
 --     overall part outcome.
---   verify join: the read-only offline step (run inside the same cancellation
---     scope as `verify`) validating receipts against the running
+--   verify join: the read-only offline step (run through the same AnyIO
+--     command boundary as `verify`) validating receipts against the running
 --     `smolquint_version`, the project's effective verify config and
 --     source/import/patch content hash, mutant patch headers, and shipped pin
 --     set to prove every part and every expected check ran exactly once and
 --     held.
 --   virtualization probe: seam reporting whether host hardware virtualization
 --     is available (`kern.hv_support` on macOS, `/dev/kvm` on Linux).
+--   structured concurrency boundary: the single `anyio.run` command entry point
+--     in `cli.py` and its scoped child-process, signal-receiver, wait-group,
+--     and limited worker-thread invariants (decision 0024).
 --
 -- Black box functions (pure): installed_version, format_version_line,
 -- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin,
@@ -212,6 +246,7 @@ enum CheckOutcome {
     | download_failed
     | checksum_mismatch
     | archive_error
+    | interrupted
 }
 
 enum VerifyCheckKind { instance | canary | witness | mutant }
@@ -268,6 +303,7 @@ enum QuintOutcome {
     | checksum_mismatch
     | archive_error
     | tool_error
+    | interrupted
 }
 
 enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
@@ -275,6 +311,23 @@ enum HostPlatform { linux_x86_64 | darwin_arm64 | unsupported }
 enum OutputFormat { human | json }
 
 enum ToolCacheState { missing | valid | corrupt | error }
+
+enum AsyncBackend { asyncio | trio }
+
+enum SignalPolicy { cancel_command_scope | forward_to_process_group }
+
+enum AsyncCommandKind {
+    cmd_check
+    | cmd_quint
+    | cmd_doctor
+    | cmd_verify
+    | cmd_verify_part
+    | cmd_verify_join
+}
+
+enum ProcessStdioMode { capture | inherit }
+
+enum PortOwnershipStrategy { linux_procfs | lsof_anyio }
 
 ------------------------------------------------------------
 -- Value types
@@ -515,6 +568,7 @@ entity DoctorInvocation {
     verify_can_run: Boolean
     studio_can_run: Boolean
     has_cache_error: Boolean
+    interrupted: Boolean
     exit_code: ExitCode
 }
 
@@ -574,6 +628,84 @@ entity VerifyJoinInvocation {
     batch: VerifyReceiptBatch
     outcome: VerifyJoinOutcome
     exit_code: ExitCode
+}
+
+-- One CLI command execution running under the structured concurrency boundary
+-- (decision 0024).
+entity AsyncCommandRun {
+    operator: Operator
+    command_kind: AsyncCommandKind
+    event_loop_count: Integer
+    entrypoint_in_cli: Boolean
+    production_backend: AsyncBackend
+    signal_receiver_count: Integer
+    signal_policy: SignalPolicy
+    checks_sequential: Boolean
+    behaviour_preserved: Boolean
+}
+
+-- A child process group owned by a structured concurrency scope.
+entity ScopedChildProcess {
+    command_run: AsyncCommandRun
+    stdio_mode: ProcessStdioMode
+    owned_by_scope: Boolean
+    own_process_group: Boolean
+    concurrent_stream_drain: Boolean
+    drain_time_bounded: Boolean
+    teardown_shielded: Boolean
+    teardown_time_bounded: Boolean
+    sigterm_then_sigkill: Boolean
+    group_torn_down_on_exit: Boolean
+    fds_closed_on_exit: Boolean
+}
+
+-- An async TCP listener ownership check for a scoped child process group.
+entity AsyncPortOwnershipProbe {
+    process: ScopedChildProcess
+    strategy: PortOwnershipStrategy
+    time_bounded: Boolean
+    matches_process_group: Boolean
+}
+
+-- A structured waiting or supervision block backed by a task group under a
+-- deadline cancel scope.
+entity StructuredWaitScope {
+    command_run: AsyncCommandRun
+    has_deadline_scope: Boolean
+    uses_task_group: Boolean
+    first_finish_cancels_siblings: Boolean
+}
+
+-- A blocking disk operation offloaded via `anyio.to_thread.run_sync`.
+entity WorkerThreadOperation {
+    command_run: AsyncCommandRun
+    via_to_thread: Boolean
+    has_capacity_limiter: Boolean
+    abandon_on_cancel: Boolean
+}
+
+-- A cancellable per-artifact lock wait using non-blocking `flock` back-off.
+entity ArtifactLockWait {
+    command_run: AsyncCommandRun
+    non_blocking_flock: Boolean
+    cancellable_backoff: Boolean
+}
+
+-- An async artifact download performed over HTTPS with `httpx2.AsyncClient`.
+entity AsyncArtifactDownload {
+    command_run: AsyncCommandRun
+    https_only: Boolean
+    tls_1_2_or_later: Boolean
+    https_only_redirects: Boolean
+    streamed_to_temp_file: Boolean
+    no_partial_on_cancel: Boolean
+}
+
+-- Pure domain logic (config, parsing, receipts, patch application) kept
+-- synchronous outside the async I/O layer.
+entity PureLogicBoundary {
+    command_run: AsyncCommandRun
+    synchronous_only: Boolean
 }
 ------------------------------------------------------------
 -- Rules
@@ -813,10 +945,15 @@ rule DownloadPinnedQuintSucceeds {
     ensures: cache.download_count = cache.download_count + 1
 
     @guidance
-        -- Downloads the pinned Quint binary into a private staging file in the
-        -- per-user cache, verifies its SHA-256 against the shipped pin, marks
-        -- it executable, and atomically moves it into the version+checksum
-        -- cache path. Nothing is written into the project or worktree.
+        -- Serializes per-artifact mutations under a cancellable non-blocking
+        -- `fcntl.flock` lock with `anyio.sleep` back-off, streams the pinned
+        -- Quint binary over HTTPS (TLS 1.2+, HTTPS-only redirects) via
+        -- `httpx2.AsyncClient` into a private staging file in the per-user
+        -- cache, verifies its SHA-256 against the shipped pin on a limited
+        -- non-abandoned worker thread, marks it executable, and atomically
+        -- moves it into the version+checksum cache path. Mid-download
+        -- cancellation cleans up staging leaving no partial artifact. Nothing
+        -- is written into the project or worktree.
 }
 
 rule DownloadPinnedQuintChecksumMismatch {
@@ -863,16 +1000,19 @@ rule DownloadPinnedEvaluatorSucceeds {
     ensures: eval_cache.download_count = eval_cache.download_count + 1
 
     @guidance
-        -- Serializes per-artifact cache mutations under an exclusive
-        -- `fcntl.flock` lock, downloads the pinned Rust evaluator archive into
-        -- private staging, verifies its SHA-256 before extraction, extracts it
+        -- Serializes per-artifact cache mutations under a cancellable
+        -- non-blocking `fcntl.flock` lock with `anyio.sleep` back-off, streams
+        -- the pinned Rust evaluator archive over HTTPS (TLS 1.2+, HTTPS-only
+        -- redirects) via `httpx2.AsyncClient` into private staging, verifies
+        -- its SHA-256 and extracts it on limited non-abandoned worker threads
         -- under the single archive safety policy (rejecting absolute paths,
         -- `..`, escaping symlinks via `os.path.realpath` containment, hard
         -- links, and device/FIFO members while keeping executable bits),
         -- verifies `quint_evaluator` is present and executable, records its
         -- complete manifest (directories, file digests, and symlinks), and
-        -- atomically moves the directory into the per-user cache. Nothing is
-        -- written into the project tree.
+        -- atomically moves the directory into the per-user cache. Mid-download
+        -- cancellation cleans up staging leaving no partial artifact. Nothing
+        -- is written into the project tree.
 }
 
 rule DownloadPinnedEvaluatorChecksumMismatch {
@@ -1096,11 +1236,15 @@ rule CheckPassesWhenAllSpecsAndTestsPass {
     @guidance
         -- Runs `quint typecheck` for every configured spec, then runs
         -- `quint test --out <fresh.json>` for every configured `[[tests]]`
-        -- target using the same cleared child environment (`PATH`, `HOME`,
-        -- `TMPDIR`, and the project's pre-populated `QUINT_HOME`). Subsequent
-        -- runs with valid cached tools — including across installation routes
-        -- — reuse the per-user cache completely offline without downloading
-        -- again.
+        -- target sequentially through the `cli.py` `run_command` AnyIO
+        -- boundary on `AnyioProcessRunner`, using the same cleared child
+        -- environment (`PATH`, `HOME`, `TMPDIR`, and the project's
+        -- pre-populated `QUINT_HOME`). Tool-cache setup runs natively async
+        -- via `ToolCache` and `HttpxDownloader`, using the runner's
+        -- `CapacityLimiter` for non-abandoned hashing and extraction workers.
+        -- Subsequent runs with valid cached tools — including across
+        -- installation routes — reuse the per-user cache completely offline
+        -- without downloading again.
 }
 
 rule CheckFailsAndReportsEverySpecResult {
@@ -1185,6 +1329,38 @@ rule CheckFailsAndReportsEveryTestResult {
         -- that target, exiting 1.
 }
 
+rule CheckInterruptedStopsChildGroup {
+    when: OperatorInterruptsCheck(operator, project)
+    requires: project.has_config and project.config_valid and project.specs.count > 0
+    ensures: CheckInvocation.created(
+        operator: operator,
+        install_route: operator.install_route,
+        project: project,
+        outcome: interrupted,
+        exit_code: failed
+    )
+
+    @guidance
+        -- Runs through the `cli.py` `run_command` AnyIO boundary (including
+        -- report rendering and exit-status selection) with one
+        -- `open_signal_receiver` across non-`SIG_IGN` signals in
+        -- `(SIGINT, SIGTERM, SIGHUP)` kept active across execution, teardown,
+        -- and non-blocking post-body signal draining, restoring prior host
+        -- signal dispositions on exit. Inherited `SIG_IGN` dispositions (such
+        -- as `nohup`) remain ignored. When a handled signal arrives (including
+        -- while blocked on a slow download, waiting for an artifact lock held
+        -- by another process, or right as the command finishes, with no second
+        -- signal needed), the boundary cancels the command scope promptly,
+        -- aborts any in-flight download or lock wait leaving no partial
+        -- artifact, allows shielded time-bounded process-group teardown
+        -- (`SIGTERM` -> `SIGKILL`) to finish for any active Quint child
+        -- process group, awaits any in-flight limited hashing or extraction
+        -- worker without abandoning it, drains all pending deliveries before
+        -- closing the receiver, writes `Error: Check interrupted by <SIG>.` to
+        -- stderr (preserving the interrupt even if `on_cancel` cleanup fails),
+        -- and exits with `128 + signal` (`130`/`143`/`129`).
+}
+
 rule RunQuintPassthroughSucceeds {
     when: OperatorRunsQuint(operator, project, platform, cache, eval_cache, quint_home, child_succeeded)
     requires: cache.outside_project and eval_cache.outside_project and quint_home.outside_project
@@ -1202,13 +1378,28 @@ rule RunQuintPassthroughSucceeds {
     )
 
     @guidance
-        -- Executes the pinned Quint binary through the process seam in
-        -- inherited-stdio mode (passing stdin, stdout, stderr byte for byte
-        -- with no decoding and no wrapper banners), forwarding all arguments
-        -- verbatim (including `--help`, `--version`, and `--`) and forwarding
-        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group inside a
-        -- controlled environment (`PATH`, `HOME`, `TMPDIR`, `QUINT_HOME`, plus
-        -- allow-listed terminal/locale variables), and returning exit code 0.
+        -- Runs through the `cli.py` `run_command` AnyIO boundary (preparing the
+        -- pinned Quint binary and managed `QUINT_HOME` natively via async
+        -- `ToolCache` and `HttpxDownloader`). Enforces one
+        -- atomic spawn decision point: settles pending signals before commit
+        -- (cancelling without spawning Quint if a signal arrived before the
+        -- decision point), then synchronously installs a buffering signal
+        -- forwarder before `AnyioProcessRunner.start` in inherited-stdio mode
+        -- (passing stdin, stdout, stderr byte for byte with no decoding and no
+        -- wrapper banners), forwarding all arguments verbatim (including
+        -- `--help`, `--version`, and `--`) and replaying any post-decision
+        -- signals (including those arriving between spawn and `start()`
+        -- yielding the handle) to `proc.send_signal` rather than turning them
+        -- into a teardown. Once the child group is gone, keeps a post-exit
+        -- forwarder installed until `run_command_async` closes the signal
+        -- receiver, recording the first absorbed post-exit signal (exiting
+        -- `128 + signal` with empty stderr if one arrives after Quint exits,
+        -- while signals forwarded while the child was alive still yield the
+        -- child's own outcome). Runs inside a controlled environment (`PATH`,
+        -- `HOME`, `TMPDIR`, `QUINT_HOME`, plus allow-listed terminal/locale
+        -- variables), spending the shielded teardown budget at most once, and
+        -- returns exit code 0 (even if a lingering descendant outlives the
+        -- teardown budget).
 }
 
 rule RunQuintPassthroughNonZero {
@@ -1228,8 +1419,16 @@ rule RunQuintPassthroughNonZero {
     )
 
     @guidance
-        -- Returns Quint's exact non-zero exit code (or `128 + signal` when
-        -- terminated by a POSIX signal) without modifying stdout or stderr.
+        -- Returns Quint's exact non-zero exit code, or `128 + signal` when
+        -- terminated by a POSIX signal (including after forwarding
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` to the child's process group), when
+        -- `SIGINT`/`SIGTERM`/`SIGHUP` arrives during active descendant
+        -- teardown after the leader exits (matching base `process.py` exit
+        -- status parity while still completing shielded teardown), or when the
+        -- post-exit forwarder absorbs a signal arriving after Quint exits
+        -- before the command boundary closes (with empty stderr; signals
+        -- forwarded while the child was alive still yield the child's own
+        -- outcome).
 }
 
 rule QuintFailsOnCacheInsideProject {
@@ -1300,8 +1499,32 @@ rule QuintFailsOnToolError {
     )
 
     @guidance
-        -- When Quint cannot be launched or times out, writes a clear error to
-        -- stderr and exits 1.
+        -- When Quint cannot be launched or the wait timeout scope itself
+        -- expires (`wait_scope.cancelled_caught`), tears down any started child
+        -- process group at most once, writes a clear error to stderr, and exits
+        -- 1. Teardown-budget expiry on a lingering descendant after the leader
+        -- already exited does not raise a child-timeout error.
+}
+
+rule QuintInterruptedBeforeChildSpawns {
+    when: OperatorInterruptsQuintBeforeChild(operator, project)
+    ensures: QuintInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: interrupted,
+        exit_code: failed
+    )
+
+    @guidance
+        -- When `SIGINT`, `SIGTERM`, or `SIGHUP` (not inherited as `SIG_IGN`)
+        -- arrives before the single spawn decision point (during setup, a slow
+        -- download, an artifact lock wait, or pre-spawn signal settlement,
+        -- with no second signal needed), the command boundary cancels the
+        -- command scope promptly, aborts the download or lock wait leaving no
+        -- partial artifact, awaits any in-flight limited hashing or extraction
+        -- worker without abandoning it, skips spawning Quint completely,
+        -- writes `Error: Quint interrupted by <SIG>.` to stderr, restores
+        -- prior host signal dispositions, and exits with `128 + signal`.
 }
 
 rule DoctorReportsSupportedHost {
@@ -1317,6 +1540,7 @@ rule DoctorReportsSupportedHost {
         verify_can_run: true,
         studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
         has_cache_error: false,
+        interrupted: false,
         exit_code: ok
     )
     ensures: DoctorToolReport.created(
@@ -1328,16 +1552,28 @@ rule DoctorReportsSupportedHost {
     )
 
     @guidance
-        -- Read-only inspection: never downloads binaries or mutates the cache
-        -- or working directory, and inspects cached paths non-blockingly
-        -- (`lstat` regular-file check plus `O_NOFOLLOW | O_NONBLOCK` and
-        -- `fstat`) so FIFOs or symlinks are reported as `corrupt` without
-        -- blocking. Reports platform, virtualization availability via the
-        -- probe seam, each pinned tool's installation, pin-match status
-        -- (`missing`, `valid`, or `corrupt`), and diagnostic `reason` when
-        -- corrupt, and whether `check`, `verify`, and `studio` can run on this
-        -- host. Writes human-readable text by default or structured JSON when
-        -- `--json` is passed, writes nothing to stderr, and exits 0.
+        -- Runs async through the `cli.py` `run_command` AnyIO boundary
+        -- (settling signals before rendering human or JSON output inside the
+        -- boundary). Read-only inspection: never downloads binaries or mutates
+        -- the cache or working directory, never blocks on an artifact lock,
+        -- and inspects cached paths sequentially via async `ToolCache.inspect`
+        -- (whose SHA-256 hashing runs on limited non-abandoned
+        -- `anyio.to_thread.run_sync` workers taking the `CapacityLimiter` from
+        -- the async runner) using non-blocking checks (`lstat` regular-file
+        -- check plus `O_NOFOLLOW | O_NONBLOCK` and `fstat`) so FIFOs or
+        -- symlinks are reported as `corrupt` without blocking. Reports
+        -- platform, virtualization availability via the async probe seam
+        -- (passing the macOS `sysctl` timeout on `ProcessRequest.timeout_seconds`
+        -- so `AnyioProcessRunner` enforces it with a finite `anyio.move_on_after`
+        -- cancel scope around the process wait only while keeping group teardown
+        -- separately bounded — tearing down any hanging child process group and
+        -- reporting virtualization unavailable on timeout, without misclassifying
+        -- a timely answer whose descendant outlives `SIGTERM`), each pinned tool's
+        -- installation, pin-match status (`missing`, `valid`, or `corrupt`),
+        -- and diagnostic `reason` when corrupt, and whether `check`, `verify`,
+        -- and `studio` can run on this host. Writes human-readable text by
+        -- default or structured JSON when `--json` is passed, writes nothing
+        -- to stderr, and exits 0.
 }
 
 rule DoctorReportsSupportedHostCacheError {
@@ -1352,6 +1588,7 @@ rule DoctorReportsSupportedHostCacheError {
         verify_can_run: true,
         studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
         has_cache_error: true,
+        interrupted: false,
         exit_code: failed
     )
     ensures: DoctorToolReport.created(
@@ -1365,9 +1602,10 @@ rule DoctorReportsSupportedHostCacheError {
     @guidance
         -- When resolving the cache directory or inspecting a pinned tool fails
         -- on a supported host (for example `SMOLQUINT_CACHE_DIR=~nonexistent-user`
-        -- or an override pointing at a regular file), doctor still prints the
-        -- full human or JSON report with tool state `error` and its diagnostic
-        -- reason, then exits 1.
+        -- or an override pointing at a regular file), doctor still settles
+        -- signals and prints the full human or JSON report inside the command
+        -- boundary with tool state `error` and its diagnostic reason, then
+        -- exits 1.
 }
 
 rule DoctorReportsUnsupportedHost {
@@ -1381,6 +1619,7 @@ rule DoctorReportsUnsupportedHost {
         verify_can_run: false,
         studio_can_run: false,
         has_cache_error: false,
+        interrupted: false,
         exit_code: ok
     )
 
@@ -1388,9 +1627,37 @@ rule DoctorReportsUnsupportedHost {
         -- On an unsupported host platform, cache directory resolution is
         -- best-effort so a broken cache override never prevents doctor from
         -- printing its report. Reports the platform as unsupported, probes
-        -- virtualization availability, lists no pinned tools for the platform,
-        -- marks `check`, `verify`, and `studio` unavailable with clear
-        -- reasons, writes nothing to stderr, and exits 0.
+        -- virtualization availability asynchronously, lists no pinned tools
+        -- for the platform, marks `check`, `verify`, and `studio` unavailable
+        -- with clear reasons, settles signals before rendering inside the
+        -- command boundary, writes nothing to stderr, and exits 0.
+}
+
+rule DoctorInterruptedStopsProbe {
+    when: OperatorInterruptsDoctor(operator, host, output_format)
+    ensures: DoctorInvocation.created(
+        operator: operator,
+        host: host,
+        output_format: output_format,
+        check_can_run: host.host_platform != unsupported,
+        verify_can_run: host.host_platform != unsupported,
+        studio_can_run: host.host_platform = darwin_arm64 and host.virtualization_available,
+        has_cache_error: false,
+        interrupted: true,
+        exit_code: failed
+    )
+
+    @guidance
+        -- When `SIGINT`, `SIGTERM`, or `SIGHUP` arrives while `smolquint doctor`
+        -- is running (during probe execution, cache inspection, or right before
+        -- report rendering, with no second signal needed), the `cli.py`
+        -- `run_command` boundary cancels the command scope, allows shielded
+        -- time-bounded process-group teardown (`SIGTERM` -> `SIGKILL`) to
+        -- finish for any active probe child process group, awaits any
+        -- in-flight limited `ToolCache.inspect` hashing worker without
+        -- abandoning it, drains pending signal deliveries, emits nothing to
+        -- stdout, writes `Error: Doctor interrupted by <SIG>.` to stderr, and
+        -- exits with `128 + signal` (`130`/`143`/`129`).
 }
 
 rule EvaluateStudioCapabilityAllowed {
@@ -1404,7 +1671,11 @@ rule EvaluateStudioCapabilityAllowed {
 
     @guidance
         -- Studio is allowed only on macOS arm64 (`darwin-arm64`) when hardware
-        -- virtualization (Apple Hypervisor.framework) is available.
+        -- virtualization (Apple Hypervisor.framework) is available. The public
+        -- capability helpers (`assess_capabilities`, `check_studio_capability`,
+        -- `require_studio_capability`) are async on `VirtualizationProbe` with
+        -- stable keyword-only signatures for reuse inside async Studio
+        -- commands, and probe timeouts are enforced with AnyIO cancel scopes.
 }
 
 rule EvaluateStudioCapabilityRefused {
@@ -1416,10 +1687,11 @@ rule EvaluateStudioCapabilityRefused {
     )
 
     @guidance
-        -- Reusable public capability check for Studio commands: refuses on
-        -- Linux, on unsupported platforms, and on macOS arm64 without hardware
-        -- virtualization, providing a clear refusal reason naming the platform
-        -- or missing virtualization.
+        -- Reusable public async capability check for Studio commands: refuses
+        -- on Linux, on unsupported platforms, and on macOS arm64 without
+        -- hardware virtualization (including when the virtualization probe
+        -- exceeds its cancel-scope timeout), providing a clear refusal reason
+        -- naming the platform or missing virtualization.
 }
 
 rule VerifyFailsOnInvalidOrEmptyConfig {
@@ -1542,13 +1814,17 @@ rule VerifyStopsServerOnInterruption {
     )
 
     @guidance
-        -- Cancellation handling (`SIGINT`, `SIGTERM`, and `SIGHUP`) spans the
-        -- entire `smolquint verify` command. Signal-triggered cancellation is
-        -- deferred during process registration and process-group teardown so
-        -- `SIGTERM`-to-`SIGKILL` escalation always finishes for both Quint and
-        -- Apalache process groups before unwinding temporary directories,
-        -- reporting the cancelling signal and active `check_id` (when a check
-        -- is running) to stderr, and exiting with exit code 3.
+        -- Runs inside the single AnyIO command boundary
+        -- (`open_signal_receiver(SIGINT, SIGTERM, SIGHUP)`). When a signal
+        -- arrives — including while blocked on a slow download or waiting for
+        -- an artifact lock held by another process, with no second signal
+        -- needed — the receiver records the signal and active `check_id` and
+        -- cancels the command scope; in-flight downloads and lock waits stop
+        -- promptly leaving no partial artifact, scope-owned Quint and Apalache
+        -- process groups tear down inside finite shielded cancel scopes
+        -- (`SIGTERM` then `SIGKILL`) before synchronous temporary-directory
+        -- cleanup, reporting the cancelling signal and active `check_id` (when
+        -- a check is running) to stderr, and exiting with exit code 3.
 }
 
 rule VerifyPassesWhenAllInstancesHold {
@@ -1615,18 +1891,26 @@ rule VerifyPassesWhenAllInstancesHold {
         -- `--no-invariant --observation=<witness>`). Each check computes one
         -- shared monotonic deadline (`timeout_seconds`), allocates a fresh
         -- loopback port, starts the pinned `apalache-mc server --port=<port>`
-        -- directly (JRE first on `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`,
-        -- and the project's managed `QUINT_HOME` in the per-user cache with
+        -- directly as an `async with` scope-owned process group (JRE first on
+        -- `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`, and the project's
+        -- managed `QUINT_HOME` in the per-user cache with
         -- `apalache-dist-<version>` linked via `link_into_quint_home`), waits
-        -- until that server process group owns the TCP listener, retries
-        -- bounded fresh ports on bind conflict while the shared deadline has
-        -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
-        -- while supervising the owned Apalache server, stops both Quint and
-        -- Apalache process groups under separately bounded teardown, and exits
-        -- 0 only when every instance reports `status == "ok"`, every canary
-        -- reports a verified counterexample violation (`status == "violation"`,
-        -- `"found a counterexample"`, non-empty `trace`), and every witness
-        -- reports `status == "observed"` with its own name in `reached`.
+        -- until that server process group owns the TCP listener in a task
+        -- group under the check deadline scope, retries bounded fresh ports on
+        -- bind conflict while the shared deadline has time remaining, runs
+        -- `quint verify --server-endpoint=127.0.0.1:<port>` as a scope-owned
+        -- process group while supervising Quint (bounded by the check
+        -- deadline), server exit, and periodic port re-checks as sibling tasks
+        -- in a task group (waiting for any in-flight periodic probe to finish
+        -- under its own timeout budget when Quint exits or the check deadline
+        -- hits, honouring any completed port-loss observation over a later
+        -- healthy sample or deadline expiry, and unwrapping single-exception
+        -- task-group failures), stops both Quint and Apalache process
+        -- groups under finite shielded teardown, and exits 0 only when every
+        -- instance reports `status == "ok"`, every canary reports a verified
+        -- counterexample violation (`status == "violation"`, `"found a
+        -- counterexample"`, non-empty `trace`), and every witness reports
+        -- `status == "observed"` with its own name in `reached`.
 }
 
 rule VerifyReportsViolationWithDistinctExitCode {
@@ -1835,12 +2119,14 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
         -- the patch seam without touching the project's own files, runs
         -- `quint verify` against the patched copy with ONLY the header-named
         -- property passed as `--invariant=<property>`, removes the temporary
-        -- copy in a cancellation-deferred `finally` block (even on failure or
-        -- `SIGTERM`), stops the owned Apalache server, and passes the mutant
-        -- (`outcome = held`) only when Quint returns a verified counterexample
-        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
-        -- non-empty trace). One report holds every instance, canary, witness,
-        -- and mutant result, so the run exits 0 only when all of them hold.
+        -- copy synchronously in a `finally` block (so mid-check cancellation
+        -- cannot interrupt workspace cleanup, even on failure or signal
+        -- cancellation), stops the scope-owned Apalache server, and passes the
+        -- mutant (`outcome = held`) only when Quint returns a verified
+        -- counterexample violation (exit 1, `status = "violation"`, `"found a
+        -- counterexample"`, non-empty trace). One report holds every instance,
+        -- canary, witness, and mutant result, so the run exits 0 only when all
+        -- of them hold.
 }
 
 rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
@@ -2004,9 +2290,10 @@ rule VerifyPartPassesAndWritesReceipt {
         -- `check_id`, selects slice `part` (`N/M`) by round-robin index
         -- (`i % M == N - 1`), runs only those checks (allowing empty parts
         -- when `N` exceeds the check count without downloading tools), records
-        -- `witness_reached` on every witness check, writes the versioned JSON
-        -- receipt atomically (temp file in the same directory plus
-        -- `os.replace`) carrying that pre-run identity, and exits 0.
+        -- `witness_reached` on every witness check, calls `settle_signals()`
+        -- before writing the versioned JSON receipt atomically (temp file in
+        -- the same directory plus `os.replace`) carrying that pre-run
+        -- identity, renders inside the command boundary, and exits 0.
 }
 
 rule VerifyPartReportsViolationAndWritesReceipt {
@@ -2126,11 +2413,14 @@ rule VerifyPartInterruptedLeavesNoReceipt {
     )
 
     @guidance
-        -- On `SIGINT`, `SIGTERM`, or `SIGHUP` (including a deferred signal
-        -- arriving during receipt write or report emission), tears down active
-        -- child process groups, removes any receipt written during the
-        -- interrupted run so no passing or partial receipt remains on disk,
-        -- and exits 3.
+        -- On `SIGINT`, `SIGTERM`, or `SIGHUP` (including a real signal
+        -- arriving as the last check finishes before receipt write — caught by
+        -- `settle_signals()` before writing — or during receipt write or
+        -- line-by-line report emission), tears down active child process
+        -- groups under finite shields, stops emitting further output lines,
+        -- directly unlinks any receipt written by this run without
+        -- re-validating/re-reading it (so restrictive umasks such as `0400`
+        -- never leave a passing receipt behind), and exits 3.
 }
 
 rule VerifyJoinFailsOnInvalidOrEmptyConfig {
@@ -2383,8 +2673,257 @@ rule VerifyJoinInterruptedExitsToolError {
     )
 
     @guidance
-        -- Runs inside the same `cancellation_scope()` as `verify` so `SIGINT`,
-        -- `SIGTERM`, and `SIGHUP` exit 3 rather than `128 + signal`.
+        -- Runs through the same AnyIO command boundary (`run_command`) as
+        -- `verify` with `settle_signals()` between emitted report lines and
+        -- before the summary, so `SIGINT`, `SIGTERM`, and `SIGHUP` stop
+        -- further output immediately and exit 3 rather than `128 + signal`.
+}
+
+rule StartCancelScopedAsyncCommand {
+    when: OperatorStartsAsyncCommand(operator, command_kind)
+    requires:
+        command_kind = cmd_check
+        or command_kind = cmd_doctor
+        or command_kind = cmd_verify
+        or command_kind = cmd_verify_part
+        or command_kind = cmd_verify_join
+    ensures: AsyncCommandRun.created(
+        operator: operator,
+        command_kind: command_kind,
+        event_loop_count: 1,
+        entrypoint_in_cli: true,
+        production_backend: asyncio,
+        signal_receiver_count: 1,
+        signal_policy: cancel_command_scope,
+        checks_sequential: true,
+        behaviour_preserved: true
+    )
+
+    @guidance
+        -- `check`, `doctor`, `verify`, `verify --part`, and `verify join`
+        -- enter the single `run_command` boundary (`anyio.run(..., backend="asyncio")`)
+        -- in `cli.py` (tested via `run_command_async` on both `asyncio` and
+        -- `trio`), skipping inherited `SIG_IGN` signals, keeping one
+        -- `open_signal_receiver` active across execution, shielded teardown,
+        -- and non-blocking end-of-command signal draining so no delivery is
+        -- dropped or re-delivered on close, restoring prior host signal
+        -- dispositions on exit, and cancelling the command scope on signal
+        -- delivery.
+}
+
+rule StartPassthroughAsyncCommand {
+    when: OperatorStartsAsyncCommand(operator, command_kind)
+    requires: command_kind = cmd_quint
+    ensures: AsyncCommandRun.created(
+        operator: operator,
+        command_kind: cmd_quint,
+        event_loop_count: 1,
+        entrypoint_in_cli: true,
+        production_backend: asyncio,
+        signal_receiver_count: 1,
+        signal_policy: forward_to_process_group,
+        checks_sequential: true,
+        behaviour_preserved: true
+    )
+
+    @guidance
+        -- `smolquint quint` enters the single `run_command` boundary
+        -- (`anyio.run(..., backend="asyncio")`) in `cli.py` (tested via
+        -- `run_command_async` on both `asyncio` and `trio`), skipping inherited
+        -- `SIG_IGN` signals, keeping one `open_signal_receiver` active across
+        -- toolchain setup, child execution, shielded process-group teardown,
+        -- and post-body signal draining. Uses one spawn decision point:
+        -- signals before commit cancel without spawning; signals from commit
+        -- onward are buffered until the handle exists and replayed to
+        -- `proc.send_signal` (recording `128 + signal` if a signal arrives
+        -- during active descendant teardown), and keeping a post-exit
+        -- forwarder installed once the group is gone until `run_command_async`
+        -- closes the signal receiver (recording the first absorbed post-exit
+        -- signal so the command exits `128 + signal` with empty stderr) before
+        -- restoring prior host dispositions.
+}
+
+rule SpawnCapturedScopedChildProcess {
+    when: CommandSpawnsChildProcess(command_run, stdio_mode)
+    requires: command_run.command_kind != cmd_verify_join
+    requires: stdio_mode = capture
+    ensures: ScopedChildProcess.created(
+        command_run: command_run,
+        stdio_mode: capture,
+        owned_by_scope: true,
+        own_process_group: true,
+        concurrent_stream_drain: true,
+        drain_time_bounded: true,
+        teardown_shielded: true,
+        teardown_time_bounded: true,
+        sigterm_then_sigkill: true,
+        group_torn_down_on_exit: true,
+        fds_closed_on_exit: true
+    )
+
+    @guidance
+        -- Captured child processes run in their own session (`start_new_session`),
+        -- drain stdout and stderr concurrently waiting for leader exit and pipe
+        -- EOF up to `timeout_seconds` with universal-newline translation, tear
+        -- down the process group once via `os.killpg` SIGTERM -> bounded grace
+        -- -> SIGKILL inside a finite shielded scope (plus bounded post-timeout
+        -- drain on expiry), checkpoint outside the shield so caller cancellation
+        -- is never swallowed, and close all file descriptors cleanly.
+}
+
+rule SpawnInheritedScopedChildProcess {
+    when: CommandSpawnsChildProcess(command_run, stdio_mode)
+    requires: command_run.command_kind != cmd_verify_join
+    requires: stdio_mode = inherit
+    ensures: ScopedChildProcess.created(
+        command_run: command_run,
+        stdio_mode: inherit,
+        owned_by_scope: true,
+        own_process_group: true,
+        concurrent_stream_drain: false,
+        drain_time_bounded: false,
+        teardown_shielded: true,
+        teardown_time_bounded: true,
+        sigterm_then_sigkill: true,
+        group_torn_down_on_exit: true,
+        fds_closed_on_exit: true
+    )
+
+    @guidance
+        -- Inherited-stdio child processes pass stdin, stdout, and stderr through
+        -- byte for byte while keeping session isolation, shielded time-bounded
+        -- `os.killpg` SIGTERM -> SIGKILL teardown, post-shield cancel
+        -- checkpoints, and clean descriptor closure.
+}
+
+rule ProbePortOwnershipLinuxProcfs {
+    when: CommandProbesChildPortOwnership(child, strategy)
+    requires: strategy = linux_procfs
+    ensures: AsyncPortOwnershipProbe.created(
+        process: child,
+        strategy: linux_procfs,
+        time_bounded: true,
+        matches_process_group: true
+    )
+
+    @guidance
+        -- On Linux, async `owns_tcp_port` inspects `/proc/net/tcp{,6}` and
+        -- `/proc/<pid>/fd` in a worker thread sharing the runner's lazily
+        -- created `CapacityLimiter` under one monotonic deadline (checked
+        -- between table, PID, and fd steps) and checkpoints on return.
+}
+
+rule ProbePortOwnershipLsofAnyio {
+    when: CommandProbesChildPortOwnership(child, strategy)
+    requires: strategy = lsof_anyio
+    ensures: AsyncPortOwnershipProbe.created(
+        process: child,
+        strategy: lsof_anyio,
+        time_bounded: true,
+        matches_process_group: true
+    )
+
+    @guidance
+        -- Outside Linux (macOS), async `owns_tcp_port` invokes `/usr/sbin/lsof`
+        -- through AnyIO with the full capped caller timeout, the normal spawn
+        -- backstop (returning false on spawn timeout), and a short teardown
+        -- grace.
+}
+
+rule RunStructuredWait {
+    when: CommandRunsStructuredWait(command_run)
+    requires: command_run.command_kind != cmd_verify_join
+    ensures: StructuredWaitScope.created(
+        command_run: command_run,
+        has_deadline_scope: true,
+        uses_task_group: true,
+        first_finish_cancels_siblings: true
+    )
+
+    @guidance
+        -- Operations that supervise processes or wait on readiness/time
+        -- replace polling loops with task groups under a deadline scope.
+}
+
+rule OffloadWorkerThread {
+    when: CommandOffloadsDiskWork(command_run)
+    requires: command_run.command_kind != cmd_verify_join
+    ensures: WorkerThreadOperation.created(
+        command_run: command_run,
+        via_to_thread: true,
+        has_capacity_limiter: true,
+        abandon_on_cancel: false
+    )
+
+    @guidance
+        -- Heavy blocking disk operations (SHA-256 hashing, archive extraction,
+        -- corrupt-entry removal, and shielded staging tree cleanup) offload
+        -- through `anyio.to_thread.run_sync` with an explicit non-None
+        -- `CapacityLimiter` and never `abandon_on_cancel=True`.
+}
+
+rule AcquireArtifactLock {
+    when: CommandAcquiresArtifactLock(command_run)
+    requires:
+        command_run.command_kind = cmd_check
+        or command_run.command_kind = cmd_quint
+        or command_run.command_kind = cmd_verify
+        or command_run.command_kind = cmd_verify_part
+    ensures: ArtifactLockWait.created(
+        command_run: command_run,
+        non_blocking_flock: true,
+        cancellable_backoff: true
+    )
+
+    @guidance
+        -- Cache-populating commands acquire per-artifact locks with
+        -- non-blocking `flock` and cancellable `anyio.sleep` back-off, so a
+        -- waiter cancels promptly on `SIGINT`, `SIGTERM`, or `SIGHUP` while
+        -- another process holds the lock without releasing the holder's lock.
+}
+
+rule StreamArtifactDownload {
+    when: CommandDownloadsArtifact(command_run)
+    requires:
+        command_run.command_kind = cmd_check
+        or command_run.command_kind = cmd_quint
+        or command_run.command_kind = cmd_verify
+        or command_run.command_kind = cmd_verify_part
+    ensures: AsyncArtifactDownload.created(
+        command_run: command_run,
+        https_only: true,
+        tls_1_2_or_later: true,
+        https_only_redirects: true,
+        streamed_to_temp_file: true,
+        no_partial_on_cancel: true
+    )
+
+    @guidance
+        -- `HttpxDownloader` uses `httpx2.AsyncClient` (`trust_env=False`,
+        -- `max_redirects=10`) with `ssl.create_default_context()` at TLS 1.2
+        -- or later (honoring both `SSL_CERT_FILE` and `SSL_CERT_DIR`),
+        -- resolves per-request proxies with `urllib.request` pure-env helpers,
+        -- sends `Accept-Encoding: identity` and streams raw bytes via
+        -- `response.aiter_raw()` into a private temporary file in staging,
+        -- rejects non-HTTPS URLs and non-HTTPS redirect targets with
+        -- `non-HTTPS download URL`, closes clients and connecting/handshaking
+        -- network streams in finite shielded scopes on any exit or
+        -- cancellation (preventing descriptor leaks), formats HTTP errors as
+        -- `HTTP Error <code>: <reason>` while preserving network causes, and
+        -- removes temporary files without publishing on failure or cancel
+        -- (decision 0025).
+}
+
+rule ExecutePureDomainLogic {
+    when: CommandRunsPureLogic(command_run)
+    ensures: PureLogicBoundary.created(
+        command_run: command_run,
+        synchronous_only: true
+    )
+
+    @guidance
+        -- Configuration parsing, Quint output classification, receipt
+        -- validation, and patch application stay synchronous.
 }
 
 ------------------------------------------------------------
@@ -2487,8 +3026,8 @@ invariant SupportedInstallRoutes {
 
 invariant DoctorExitCodeMatchesCacheErrors {
     for d in DoctorInvocations:
-        (not d.has_cache_error and d.exit_code = ok)
-        or (d.has_cache_error and d.exit_code = failed)
+        (not d.has_cache_error and not d.interrupted and d.exit_code = ok)
+        or ((d.has_cache_error or d.interrupted) and d.exit_code = failed)
 }
 
 invariant DoctorCheckAndVerifyRequireSupportedPlatform {
@@ -2516,6 +3055,91 @@ invariant StudioCapabilityMatchesHostPolicy {
         )
 }
 
+invariant OneEventLoopPerCommandInCli {
+    for r in AsyncCommandRuns:
+        r.event_loop_count = 1
+        and r.entrypoint_in_cli
+        and r.production_backend = asyncio
+        and r.production_backend != trio
+}
+
+invariant EveryChildProcessOwnedByScopeWithGroupTeardown {
+    for p in ScopedChildProcesses:
+        p.owned_by_scope and p.own_process_group and p.group_torn_down_on_exit
+}
+
+invariant ChildTeardownShieldedAndTimeBounded {
+    for p in ScopedChildProcesses:
+        p.teardown_shielded and p.teardown_time_bounded
+}
+
+invariant CapturedChildDrainsConcurrentlyAndBounded {
+    for p in ScopedChildProcesses:
+        p.stdio_mode = capture implies (p.concurrent_stream_drain and p.drain_time_bounded)
+}
+
+invariant ChildTeardownEscalatesAndClosesFds {
+    for p in ScopedChildProcesses:
+        p.sigterm_then_sigkill and p.fds_closed_on_exit
+}
+
+invariant AsyncPortProbeTimeBoundedAndGroupScoped {
+    for probe in AsyncPortOwnershipProbes:
+        probe.time_bounded
+        and probe.matches_process_group
+        and (probe.strategy = linux_procfs or probe.strategy = lsof_anyio)
+}
+
+invariant OneSignalReceiverPerCommand {
+    for r in AsyncCommandRuns:
+        r.signal_receiver_count = 1
+        and (r.command_kind = cmd_quint implies r.signal_policy = forward_to_process_group)
+        and (
+            (
+                r.command_kind = cmd_verify
+                or r.command_kind = cmd_verify_part
+                or r.command_kind = cmd_verify_join
+                or r.command_kind = cmd_check
+                or r.command_kind = cmd_doctor
+            )
+            implies r.signal_policy = cancel_command_scope
+        )
+}
+
+invariant StructuredWaitingUnderDeadlineTaskGroup {
+    for w in StructuredWaitScopes:
+        w.has_deadline_scope and w.uses_task_group and w.first_finish_cancels_siblings
+}
+
+invariant WorkerThreadsLimitedAndNeverAbandoned {
+    for t in WorkerThreadOperations:
+        t.via_to_thread and t.has_capacity_limiter and not t.abandon_on_cancel
+}
+
+invariant ArtifactLockCancellableNonBlocking {
+    for l in ArtifactLockWaits:
+        l.non_blocking_flock and l.cancellable_backoff
+}
+
+invariant ArtifactDownloadHttpsTls12ChunkedAndCleanOnCancel {
+    for d in AsyncArtifactDownloads:
+        d.https_only
+        and d.tls_1_2_or_later
+        and d.https_only_redirects
+        and d.streamed_to_temp_file
+        and d.no_partial_on_cancel
+}
+
+invariant PureLogicStaysSynchronous {
+    for p in PureLogicBoundaries:
+        p.synchronous_only
+}
+
+invariant CommandChecksSequentialAndBehaviourPreserved {
+    for r in AsyncCommandRuns:
+        r.checks_sequential and r.behaviour_preserved
+}
+
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
@@ -2541,10 +3165,12 @@ surface CliCommands {
         OperatorCheckDownloadFails(operator, project, cache)
         OperatorCheckChecksumFails(operator, project, cache)
         OperatorCheckArchiveFails(operator, project, eval_cache)
+        OperatorInterruptsCheck(operator, project)
         OperatorQuintDownloadFails(operator, project, cache)
         OperatorQuintChecksumFails(operator, project, cache)
         OperatorQuintArchiveFails(operator, project, eval_cache)
         OperatorQuintLaunchFails(operator, project, cache, eval_cache, quint_home)
+        OperatorInterruptsQuintBeforeChild(operator, project)
         OperatorRunsVerify(operator, project, platform, quint_cache, jre_cache, apalache_cache)
         OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
         OperatorRunsVerifyUnsupportedPlatform(operator, project)
@@ -2559,7 +3185,16 @@ surface CliCommands {
         OperatorRunsDoctor(operator, host, platform, cache, output_format)
         OperatorRunsDoctorCacheError(operator, host, platform, output_format)
         OperatorRunsDoctorUnsupported(operator, host, output_format)
+        OperatorInterruptsDoctor(operator, host, output_format)
         CheckStudioCapability(host)
+        OperatorStartsAsyncCommand(operator, command_kind)
+        CommandSpawnsChildProcess(command_run, stdio_mode)
+        CommandProbesChildPortOwnership(child, strategy)
+        CommandRunsStructuredWait(command_run)
+        CommandOffloadsDiskWork(command_run)
+        CommandAcquiresArtifactLock(command_run)
+        CommandDownloadsArtifact(command_run)
+        CommandRunsPureLogic(command_run)
 
     @guarantee EqualInstallRoutes
         -- Invoking `smolquint` as a standalone tool (`uvx` or `pipx`,
@@ -2592,16 +3227,22 @@ surface CliCommands {
         -- `smolquint check`, `smolquint quint`, and `smolquint verify` refuse
         -- cache directories resolving inside the project root, use only the
         -- single release-shipped pin set (Quint, Rust evaluator, Temurin 21
-        -- JRE, and Apalache for macOS arm64 and Linux x86_64), verify
-        -- downloads by SHA-256 and safe archive extraction (through the single
-        -- locked `ToolCache.ensure_archive` path) before use without leaving a
-        -- usable file on mismatch or invalid archive, recover corrupt or
-        -- non-regular cached entries by removing and re-downloading, reuse
-        -- valid cached (or concurrently published) entries, wrap cache
-        -- filesystem errors (staging, locks, `QUINT_HOME` linking, path
-        -- resolution) in `CacheError` so `verify` exits 3 and `check`/`quint`
-        -- report them cleanly, and store downloads and managed `QUINT_HOME`
-        -- only in the per-user cache.
+        -- JRE, and Apalache for macOS arm64 and Linux x86_64), serialize
+        -- per-artifact cache mutations with cancellable non-blocking
+        -- `fcntl.flock` and `anyio.sleep` back-off, stream downloads over
+        -- HTTPS (TLS 1.2+, HTTPS-only redirects) via `httpx2.AsyncClient` into
+        -- private temporary staging files (leaving no partial artifact or
+        -- staging file on mismatch, invalid archive, or mid-download
+        -- cancellation), verify downloads by SHA-256 and safe archive
+        -- extraction (through the single locked `ToolCache.ensure_archive`
+        -- path, offloading hashing and extraction onto limited non-abandoned
+        -- worker threads) before use, recover corrupt or non-regular cached
+        -- entries by removing and re-downloading, reuse valid cached (or
+        -- concurrently published) entries, wrap cache filesystem errors
+        -- (staging, locks, `QUINT_HOME` linking, path resolution) in
+        -- `CacheError` so `verify` exits 3 and `check`/`quint` report them
+        -- cleanly, and store downloads and managed `QUINT_HOME` only in the
+        -- per-user cache (decisions 0013, 0015, 0024, 0025).
 
     @guarantee EvaluatorPreinstalledInQuintHome
         -- Before every managed or passthrough Quint invocation, the pinned
@@ -2613,10 +3254,19 @@ surface CliCommands {
         -- evaluator or Apalache at run time.
 
     @guarantee QuintPassthroughUnchanged
-        -- `smolquint quint ...` passes its arguments, stdin/stdout/stderr
-        -- (byte for byte via inherited stdio in the process seam), and exit
-        -- code through unchanged while keeping session and process-group
-        -- lifecycle cleanup.
+        -- `smolquint quint ...` runs through the `cli.py` `run_command` AnyIO
+        -- boundary on `AnyioProcessRunner.start` in inherited-stdio mode,
+        -- passing its arguments, stdin/stdout/stderr (byte for byte), and exit
+        -- code (`0`, non-zero, or `128 + signal`, including signals received
+        -- during active descendant teardown or absorbed post-exit before the
+        -- command boundary closes) through unchanged, using one
+        -- spawn decision point (cancelling without spawning before commit;
+        -- buffering and forwarding `SIGINT`/`SIGTERM`/`SIGHUP` after commit and
+        -- keeping a post-exit forwarder that records the first absorbed signal
+        -- until the receiver closes), spending the
+        -- shielded teardown budget at most once, raising timeout errors only
+        -- when the wait scope itself expires, and restoring prior host signal
+        -- dispositions.
 
     @guarantee CheckReportsEverySpecAndTest
         -- `smolquint check` fails when no specs are configured or any
@@ -2641,18 +3291,26 @@ surface CliCommands {
         -- monotonic deadline (re-checked after the final TCP ownership probe
         -- before accepting any report), opens child capture files inside its
         -- guarded startup block, starts the pinned
-        -- `apalache-mc server --port=<port>` directly in its own process
-        -- group, verifies that process owns the TCP listener (using Linux
+        -- `apalache-mc server --port=<port>` directly as an `async with`
+        -- scope-owned process group, verifies that process owns the TCP
+        -- listener in a task group under the check deadline scope (using Linux
         -- `/proc` or `/usr/sbin/lsof` by absolute path capped at the remaining
-        -- budget, reporting probe launch errors directly), supervises the
-        -- owned server while `quint verify` runs (stopping Quint and
-        -- classifying as `tool_error` if the server exits or loses port
-        -- ownership), retries bounded fresh ports on bind conflict while
-        -- deadline remains, turns setup failures into per-check tool errors,
-        -- and stops both Quint and Apalache process groups under separately
-        -- bounded teardown with whole-command deferred
-        -- `SIGINT`/`SIGTERM`/`SIGHUP` cancellation (carrying the signal and
-        -- active `check_id` through cleanup and reporting both) so
+        -- budget, reporting probe launch errors directly without duplicating
+        -- the launch prefix), supervises the owned server while `quint verify`
+        -- runs in a task group (Quint waiter bounded by the check deadline,
+        -- server-exit watcher, and periodic port re-check as sibling tasks:
+        -- server exit or port loss stops Quint immediately, while Quint exit
+        -- or check-deadline expiry waits for any in-flight periodic probe to
+        -- complete under its own timeout budget without cancelling its
+        -- teardown, honours any completed port-loss observation over a later
+        -- healthy sample or deadline expiry, and unwraps single-exception
+        -- task-group failures so runner `ToolExecutionError` becomes a
+        -- per-check `tool_error`), retries bounded fresh ports on bind
+        -- conflict while deadline remains, turns setup failures into per-check
+        -- tool errors, and stops both Quint and Apalache process groups under
+        -- finite shielded teardown driven by the command boundary's
+        -- `open_signal_receiver(SIGINT, SIGTERM, SIGHUP)` (carrying the signal
+        -- and active `check_id` through cleanup and reporting both) so
         -- registration and `SIGKILL` escalation cannot be interrupted.
 
     @guarantee VerifyDistinctViolationAndToolError
@@ -2683,13 +3341,17 @@ surface CliCommands {
         -- body, bounded hunk-number, dual-range, EOF-newline, and allowlist
         -- validation without modifying the project's own files, runs
         -- `quint verify` against the patched canonical entry spec with ONLY the
-        -- named property passed as `--invariant`, defers cancellation across
-        -- temp-directory allocation/registration and cleanup (reporting
-        -- persistent cleanup failures as `tool_error` exit 3), passes a mutant
-        -- (`outcome = held`) only on a verified violation (exit 1,
-        -- `status = "violation"`, `"found a counterexample"`, non-empty trace),
-        -- fails verify (`outcome = violated`, exit 1) on surviving or
-        -- deadlocking mutants, and reports missing patches, missing/invalid
+        -- named property passed as `--invariant` through the same async verify
+        -- engine, keeps temp-directory allocation and cleanup synchronous so
+        -- mid-check cancellation cannot interrupt workspace cleanup (reporting
+        -- persistent cleanup failures as `tool_error` exit 3), settles signals
+        -- inside `check_context(mutant_check_id)` on every exit path (including
+        -- header/patch/setup errors and after final mutant classification) so
+        -- active-check attribution is never dropped or shifted to the next
+        -- check, passes a mutant (`outcome = held`) only on a verified
+        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
+        -- non-empty trace), fails verify (`outcome = violated`, exit 1) on
+        -- surviving or deadlocking mutants, and reports missing patches, missing/invalid
         -- headers, non-applying or malformed patches, missing traces, and tool
         -- errors clearly (`tool_error`, exit 3).
 
@@ -2713,52 +3375,138 @@ surface CliCommands {
         -- witness, and mutant checks across machines (independent of OS,
         -- checkout path, TOML order, or Python hash seed), runs only the
         -- checks assigned to part `N/M` (allowing empty parts cleanly without
-        -- downloading tools), records `witness_reached` on witnesses, writes a
-        -- versioned JSON receipt atomically (temp file in the same directory
-        -- plus `os.replace`, removing the receipt if cancellation is pending
-        -- when the deferred write finishes) carrying `format`,
-        -- `schema_version`, `smolquint_version`, `part`, `platform`, the
-        -- pre-run `config_hash`, `pin_set_hash` and `pin_set` versions, every
-        -- check result, and overall `outcome` (even on violation or tool
-        -- error), and exits 0 (held), 1 (violated), 2 (usage error such as bad
-        -- `--part` or missing `--receipt`), or 3 (tool, config, install,
-        -- interruption, or receipt-write error).
+        -- downloading tools), records `witness_reached` on witnesses, calls
+        -- `settle_signals()` before writing the versioned JSON receipt
+        -- atomically (synchronous temp file in the same directory plus
+        -- `os.replace`), immediately after writing, between emitted report
+        -- lines, and before printing `Wrote receipt ...` and the summary
+        -- inside the command boundary (directly unlinking any receipt written
+        -- by this run on cancellation without re-validating/re-reading it so
+        -- restrictive umasks such as `0400` never leave a passing receipt
+        -- behind) carrying `format`, `schema_version`, `smolquint_version`,
+        -- `part`, `platform`, the pre-run `config_hash`, `pin_set_hash` and
+        -- `pin_set` versions, every check result, and overall `outcome` (even
+        -- on violation or tool error), and exits 0 (held), 1 (violated), 2
+        -- (usage error such as bad `--part` or missing `--receipt`), or 3
+        -- (tool, config, install, interruption, or receipt-write error).
         -- `smolquint verify join <receipt>...` runs offline and read-only
-        -- inside the same cancellation scope as `verify` (`SIGINT`, `SIGTERM`,
-        -- and `SIGHUP` exit 3), treats deeply nested or malformed JSON
-        -- (`JSONDecodeError`, `RecursionError`, `ValueError`, non-standard
-        -- JSON constants) as receipt errors with exit 3, re-derives every
-        -- check's outcome from its raw fields via the verify/mutant
-        -- classifiers (including `witness_reached` and `returncode`), verifies
-        -- every mutant's `target` against its patch header in the current
-        -- checkout (`parse_mutant_header`), requires every receipt's
-        -- `smolquint_version`, `config_hash`, `pin_set_hash`, and `pin_set`
-        -- versions to agree with each other and the running checkout/release,
-        -- checks part completeness/uniqueness and part-to-check assignment,
-        -- and exits 0 only when every part `1..M` and every expected check ran
-        -- once and held, 1 when complete and consistent with violations and
-        -- zero tool errors, and 3 on any missing, duplicated, unexpected,
-        -- malformed, inconsistent, mismatched, interrupted, or tool-errored
-        -- check or receipt.
+        -- through the same AnyIO command boundary as `verify` (`SIGINT`,
+        -- `SIGTERM`, and `SIGHUP` stop report output between lines and exit
+        -- 3), treats deeply nested or malformed JSON (`JSONDecodeError`, `RecursionError`, `ValueError`,
+        -- non-standard JSON constants) as receipt errors with exit 3,
+        -- re-derives every check's outcome from its raw fields via the
+        -- verify/mutant classifiers (including `witness_reached` and
+        -- `returncode`), verifies every mutant's `target` against its patch
+        -- header in the current checkout (`parse_mutant_header`), requires
+        -- every receipt's `smolquint_version`, `config_hash`, `pin_set_hash`,
+        -- and `pin_set` versions to agree with each other and the running
+        -- checkout/release, checks part completeness/uniqueness and
+        -- part-to-check assignment, and exits 0 only when every part `1..M`
+        -- and every expected check ran once and held, 1 when complete and
+        -- consistent with violations and zero tool errors, and 3 on any
+        -- missing, duplicated, unexpected, malformed, inconsistent,
+        -- mismatched, interrupted, or tool-errored check or receipt.
 
     @guarantee DoctorReadOnlyReport
-        -- `smolquint doctor` is read-only (never downloads or modifies files,
-        -- and never blocks on a FIFO at a cache path), works outside a
-        -- project, supports human-readable and `--json` machine-readable
-        -- output, always prints a report (best-effort cache resolution on
-        -- unsupported hosts; tool state `error` with reason and exit 1 on
-        -- supported hosts with cache errors), and reports platform,
+        -- `smolquint doctor` runs async through `cli.py`'s `run_command`
+        -- boundary (settling signals before rendering human or JSON output
+        -- inside the boundary, and tearing down any active probe process group
+        -- on `SIGINT`/`SIGTERM`/`SIGHUP`), is read-only (never downloads or
+        -- modifies files, never blocks on a FIFO or artifact lock, and inspects
+        -- cached pins via async `ToolCache.inspect` whose hashing runs on
+        -- limited non-abandoned worker threads), works outside a project,
+        -- enforces virtualization probe timeouts with AnyIO cancel scopes,
+        -- always prints a report when not interrupted (best-effort cache
+        -- resolution on unsupported hosts; tool state `error` with reason and
+        -- exit 1 on supported hosts with cache errors), and reports platform,
         -- virtualization availability, each pinned tool's (Quint, Rust
         -- evaluator, JRE, Apalache) installation and pin-match status, and
         -- whether `check`, `verify`, and `studio` can run here.
 
     @guarantee StudioCapabilityPolicy
-        -- The reusable Studio capability check allows Studio only on macOS
-        -- arm64 (`darwin-arm64`) with hardware virtualization available, and
-        -- refuses with a clear diagnostic message on Linux, unsupported
-        -- platforms, or macOS arm64 without virtualization; `check` and
-        -- `verify` still run directly on Linux and macOS arm64 without
-        -- virtualization.
+        -- The reusable async Studio capability check (`assess_capabilities`,
+        -- `check_studio_capability`, `require_studio_capability`) keeps its
+        -- keyword-only signature, enforces probe timeouts via AnyIO cancel
+        -- scopes, allows Studio only on macOS arm64 (`darwin-arm64`) with
+        -- hardware virtualization available, and refuses with a clear
+        -- diagnostic message on Linux, unsupported platforms, or macOS arm64
+        -- without virtualization; `check` and `verify` still run directly on
+        -- Linux and macOS arm64 without virtualization.
+
+    @guarantee StructuredConcurrencyContract
+        -- Every async CLI command enters the single `run_command` boundary in
+        -- `cli.py` (enforced by the AST gate to require canonical `cli.py` on
+        -- full scans and contain exactly one live `anyio.run` call with
+        -- literal `backend="asyncio"`, excluding `if TYPE_CHECKING:` and
+        -- `if False:`, tested via `run_command_async` on both `asyncio` and
+        -- `trio`), owns every child process group in an `async with` scope
+        -- with shielded time-bounded `os.killpg` SIGTERM-then-SIGKILL
+        -- teardown, skips inherited `SIG_IGN` signals, keeps one
+        -- `open_signal_receiver` active across execution, report emission,
+        -- teardown, and non-blocking post-body signal draining (leaving zero
+        -- unconsumed signals on close and restoring prior host signal
+        -- dispositions on exit; cancelling the command scope promptly —
+        -- including while blocked on a slow download or waiting for an
+        -- artifact lock held by another process, with no second signal needed —
+        -- for `check` and `doctor` with exit 128+signal and
+        -- `Error: <Label> interrupted by <SIG>.`, for `verify`/`verify
+        -- --part`/`verify join` with exit 3, active check id,
+        -- `settle_signals()` before receipt writes and rendering, and partial
+        -- receipt removal via `on_cancel`, keeping the interrupt primary even
+        -- if `on_cancel` fails, and for `quint` passthrough cancelling cleanly
+        -- before spawn with exit 128+signal or forwarding to the child process
+        -- group once spawned), uses task groups under deadline scopes for
+        -- waiting and supervision, streams downloads asynchronously via
+        -- `httpx2.AsyncClient` (HTTPS-only, TLS 1.2+, HTTPS-only redirects,
+        -- chunked writes to a private temporary file, atomic cleanup leaving
+        -- no partial artifact on mid-download cancel), acquires per-artifact
+        -- locks with non-blocking `flock` and cancellable `anyio.sleep`
+        -- back-off, runs heavy blocking disk work (SHA-256 hashing and archive
+        -- extraction inside `ToolCache`, with no `to_thread` cache bridges in
+        -- callers) in limited `anyio.to_thread.run_sync` workers taking the
+        -- `CapacityLimiter` from `ProcessRunner` and never abandoned on
+        -- cancel, keeps pure logic synchronous, enforces empty legacy
+        -- banned-API (`ruff.toml` `TID251` for `src/` and `tests/`, keeping
+        -- only one reasoned inline `# noqa: TID251` in `cli.py` and one in
+        -- `download.py`) and AST-gate (`LEGACY_ALLOWLIST`) allowlists, and
+        -- preserves sequential checks, exit codes, messages, and receipts
+        -- (decisions 0024, 0025, 0026, 0027, 0030).
+
+    @guarantee AsyncProcessCoreContract
+        -- The sole process seam (`ProcessRunner`, `AnyioProcessRunner`, and
+        -- `ManagedProcess` in `smolquint.process`, with legacy `SubprocessRunner`,
+        -- its fake, `CancellationError`, `_CANCELLATION`, `cancellation_scope`,
+        -- `cancellation_check_context`, `defer_cancellation`,
+        -- `is_cancellation_pending`, main-thread guards, and
+        -- `_forward_signals_to_group` deleted) implements captured `run`
+        -- waiting for both leader exit and EOF on stdout and stderr up to
+        -- `request.timeout_seconds` (translating universal newlines
+        -- `\r\n`/`\r` to `\n`), running a single shielded time-bounded
+        -- `os.killpg` SIGTERM -> SIGKILL escalation pass plus bounded
+        -- post-timeout drain on expiry (recording `drain_completed` on
+        -- `ProcessResult` while keeping partial bytes for runner clients so
+        -- `check` discards incomplete post-timeout output, and cleaning up any
+        -- lingering group members after EOF), inherited `run` passing raw bytes
+        -- unchanged, single-use `start` entering a scope-owned process group
+        -- (`start_new_session`) supporting both captured temp files and
+        -- inherited stdio that always tears down its group inside one finite
+        -- shielded cancel scope on exit, error, or cancellation (including
+        -- mid-spawn), reading capture files unshielded and cancellably afterward
+        -- through the runner's limited worker thread (where a cancelled read
+        -- publishes nothing and leaves files open for a retry, while only the
+        -- single publishing read, a terminal read error, or context exit closes
+        -- both descriptors), recording terminal read errors consistently,
+        -- checkpointing outside the shield after cleanup so caller cancellation
+        -- is never swallowed (while preserving propagating body exceptions),
+        -- calling `proc.aclose()` only after reap is confirmed while closing
+        -- streams boundedly under the shared teardown deadline, async
+        -- `owns_tcp_port` enforcing a monotonic deadline under the runner's
+        -- lazily created `CapacityLimiter` on Linux `/proc` and giving
+        -- `/usr/sbin/lsof` the full capped caller timeout with normal spawn
+        -- backstop (returning false on spawn timeout) and short teardown grace
+        -- elsewhere, and `FakeProcessRunner` / `FakeManagedProcess` in
+        -- `smolquint.fakes` mirroring the same contract offline (decisions
+        -- 0015, 0024, 0026, 0027).
 }
 
 surface VersionOutput {
@@ -2972,6 +3720,7 @@ surface DoctorOutput {
         invocation.verify_can_run
         invocation.studio_can_run
         invocation.has_cache_error
+        invocation.interrupted
         invocation.exit_code
 }
 
@@ -3032,4 +3781,102 @@ surface VerifyJoinOutput {
         invocation.batch
         invocation.outcome
         invocation.exit_code
+}
+
+surface AsyncCommandRunView {
+    facing operator: Operator
+    context run: AsyncCommandRun where operator = operator
+
+    exposes:
+        run.command_kind
+        run.event_loop_count
+        run.entrypoint_in_cli
+        run.production_backend
+        run.signal_receiver_count
+        run.signal_policy
+        run.checks_sequential
+        run.behaviour_preserved
+}
+
+surface ScopedChildProcessView {
+    facing operator: Operator
+    context child: ScopedChildProcess where command_run.operator = operator
+
+    exposes:
+        child.command_run
+        child.stdio_mode
+        child.owned_by_scope
+        child.own_process_group
+        child.concurrent_stream_drain
+        child.drain_time_bounded
+        child.teardown_shielded
+        child.teardown_time_bounded
+        child.sigterm_then_sigkill
+        child.group_torn_down_on_exit
+        child.fds_closed_on_exit
+}
+
+surface AsyncPortOwnershipProbeView {
+    facing operator: Operator
+    context probe: AsyncPortOwnershipProbe where process.command_run.operator = operator
+
+    exposes:
+        probe.process
+        probe.strategy
+        probe.time_bounded
+        probe.matches_process_group
+}
+
+surface StructuredWaitScopeView {
+    facing operator: Operator
+    context wait_scope: StructuredWaitScope where command_run.operator = operator
+
+    exposes:
+        wait_scope.command_run
+        wait_scope.has_deadline_scope
+        wait_scope.uses_task_group
+        wait_scope.first_finish_cancels_siblings
+}
+
+surface WorkerThreadOperationView {
+    facing operator: Operator
+    context op: WorkerThreadOperation where command_run.operator = operator
+
+    exposes:
+        op.command_run
+        op.via_to_thread
+        op.has_capacity_limiter
+        op.abandon_on_cancel
+}
+
+surface ArtifactLockWaitView {
+    facing operator: Operator
+    context lock_wait: ArtifactLockWait where command_run.operator = operator
+
+    exposes:
+        lock_wait.command_run
+        lock_wait.non_blocking_flock
+        lock_wait.cancellable_backoff
+}
+
+surface PureLogicBoundaryView {
+    facing operator: Operator
+    context boundary: PureLogicBoundary where command_run.operator = operator
+
+    exposes:
+        boundary.command_run
+        boundary.synchronous_only
+}
+
+surface AsyncArtifactDownloadView {
+    facing operator: Operator
+    context download: AsyncArtifactDownload where command_run.operator = operator
+
+    exposes:
+        download.command_run
+        download.https_only
+        download.tls_1_2_or_later
+        download.https_only_redirects
+        download.streamed_to_temp_file
+        download.no_partial_on_cancel
 }

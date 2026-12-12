@@ -48,7 +48,7 @@ Add the new record to the index below.
 | [0012](0012-smolquint-toml-config.md) | `smolquint.toml` as the project configuration file |
 | [0013](0013-per-user-tool-cache.md) | Per-user tool cache keyed by version and checksum |
 | [0014](0014-single-shipped-pin-set.md) | One shipped pin set per release |
-| [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes |
+| [0015](0015-process-and-download-seams.md) | Process and download seams with in-memory fakes (amended by 0024 and 0025) |
 | [0016](0016-quint-passthrough-evaluator-and-spec-tests.md) | Quint passthrough (`StdioMode.INHERIT`), pre-installed Rust evaluator in project `QUINT_HOME`, and `smolquint check` spec tests |
 | [0017](0017-dual-install-routes-and-fixture-testing.md) | Dual installation routes (`uvx`/`pipx` and Python dev dependency) and offline/live fixture testing |
 | [0018](0018-doctor-and-capability-checks.md) | `smolquint doctor`, virtualization probe seam, and Studio capability checks |
@@ -57,3 +57,8 @@ Add the new record to the index below.
 | [0021](0021-canary-and-witness-checks.md) | Canary and witness checks in `smolquint verify` |
 | [0022](0022-mutant-checks-and-patch-seam.md) | Mutant checks, patch header contract, and patch-applier seam |
 | [0023](0023-split-verify-and-ci-receipts.md) | Split verify across CI jobs and receipt join |
+| [0024](0024-structured-concurrency-on-anyio.md) | Structured concurrency on AnyIO, both-backend testing, and enforcement gates |
+| [0025](0025-httpx2-downloader-and-async-cache.md) | Async downloader on `httpx2`, `pytest-httpx2` mocking, and async `ToolCache` |
+| [0026](0026-async-process-core.md) | Async process core on AnyIO, registration shield, and async port ownership probes |
+| [0027](0027-command-boundary-and-check.md) | Single CLI AnyIO command boundary and async `smolquint check` |
+| [0030](0030-verify-on-anyio.md) | `verify`, `verify --part`, `verify join`, and mutant checks on AnyIO |

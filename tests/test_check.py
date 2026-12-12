@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for `smolquint init` and `smolquint check` through fake seams."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -16,7 +17,7 @@ from smolquint.config import CONFIG_FILENAME, STARTER_SPEC_RELPATH
 from smolquint.errors import DownloadError, ToolExecutionError, UnsupportedPlatformError
 from smolquint.fakes import FakeDownloader, FakeProcessRunner
 from smolquint.pins import ArtifactPin, PinSet, Platform
-from smolquint.process import ProcessRequest, ProcessResult
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 from smolquint.workflows import Runtime
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
@@ -30,7 +31,10 @@ EXPECTED_THREE_SPECS = 3
 def _build_fake_evaluator_tar() -> bytes:
     buf = io.BytesIO()
     payload = b"#!/bin/sh\nexit 0\n"
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         info = tarfile.TarInfo(name="quint_evaluator")
         info.type = tarfile.REGTYPE
         info.mode = 0o755
@@ -422,7 +426,10 @@ def test_cli_check_reports_download_platform_and_tool_errors(
         msg = "Failed to start quint"
         raise ToolExecutionError(msg)
 
-    tool_runtime, _, _ = _make_runtime(tmp_path, process_runner=FakeProcessRunner(raise_tool))
+    tool_runtime, _, _ = _make_runtime(
+        tmp_path,
+        process_runner=FakeProcessRunner(raise_tool),
+    )
     monkeypatch.setattr(cli_module, "_build_runtime", lambda: tool_runtime)
     tool_res = _cli_runner().invoke(cli_module.app, ["check"], prog_name="smolquint")
     assert tool_res.exit_code == 1
@@ -462,6 +469,7 @@ def test_default_runtime_uses_detected_platform_and_cache_override(
 
     assert runtime.cache_dir == override.resolve()
     assert runtime.platform in {Platform.LINUX_X86_64, Platform.DARWIN_ARM64}
+    assert isinstance(runtime.process_runner, AnyioProcessRunner)
 
 
 def test_cli_check_refuses_cache_dir_inside_project(

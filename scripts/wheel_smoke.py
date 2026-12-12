@@ -13,6 +13,7 @@ import importlib.abc
 import importlib.metadata
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -68,7 +69,16 @@ REQUIRED_PACKAGE_FILES = frozenset(
         "smolquint/py.typed",
     }
 )
-DEV_ONLY_MODULES = ("alliumpy", "pytest", "mypy", "ruff", "coverage")
+DEV_ONLY_MODULES = (
+    "alliumpy",
+    "pytest",
+    "mypy",
+    "ruff",
+    "coverage",
+    "trio",
+    "respx",
+    "pytest_httpx2",
+)
 STRIPPED_ENV_VARS = frozenset(
     {
         "VIRTUAL_ENV",
@@ -298,8 +308,29 @@ def _check_installed_files(version: str) -> None:
         raise _SmokeError(msg)
 
 
+_REQ_DIST_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _normalize_dist_name(name: str) -> str:
+    """Normalize a Python distribution or module name according to PEP 503."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _check_requires_dist(metadata: importlib.metadata.PackageMetadata) -> None:
+    """Reject any wheel METADATA Requires-Dist naming a dev-only distribution."""
+    forbidden = frozenset(_normalize_dist_name(mod) for mod in DEV_ONLY_MODULES)
+    for req in metadata.get_all("Requires-Dist") or []:
+        match = _REQ_DIST_NAME_RE.match(req)
+        if match is None:
+            msg = f"malformed Requires-Dist in wheel metadata: {req!r}"
+            raise _SmokeError(msg)
+        if _normalize_dist_name(match.group(1)) in forbidden:
+            msg = f"wheel metadata declares dev-only Requires-Dist: {req!r}"
+            raise _SmokeError(msg)
+
+
 def _check_installed_metadata() -> None:
-    """Verify core metadata and console script entry point on the installed wheel."""
+    """Verify core metadata, Requires-Dist, and console script entry point on the wheel."""
     metadata = importlib.metadata.metadata("smolquint")
     if metadata["Requires-Python"] != ">=3.11":
         msg = f"Requires-Python is {metadata['Requires-Python']!r}, expected '>=3.11'"
@@ -311,6 +342,7 @@ def _check_installed_metadata() -> None:
     if "Typing :: Typed" not in classifiers:
         msg = "classifier 'Typing :: Typed' is missing from wheel metadata"
         raise _SmokeError(msg)
+    _check_requires_dist(metadata)
     entry_points = sorted(
         (ep.group, ep.name, ep.value)
         for ep in importlib.metadata.distribution("smolquint").entry_points
