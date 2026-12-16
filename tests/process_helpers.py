@@ -9,8 +9,10 @@ import gzip
 import hashlib
 import io
 import os
+import select
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 import anyio
@@ -67,6 +69,18 @@ async def assert_all_gone(*pid_files: Path) -> None:
             with anyio.fail_after(5):
                 while _exists(pid):  # noqa: ASYNC110  Orphans are reaped by init.
                     await anyio.sleep(0.01)
+
+
+def assert_all_gone_sync(*pid_files: Path) -> None:
+    """Do the same as `assert_all_gone` in a test that runs the CLI in-process."""
+    deadline = time.monotonic() + 5
+    for path in pid_files:
+        pids = read_pids(path)
+        assert pids, f"{path} recorded no PIDs"
+        for pid in pids:
+            while _exists(pid):
+                assert time.monotonic() < deadline, f"process {pid} is still running"
+                select.select([], [], [], 0.01)
 
 
 def _exists(pid: int) -> bool:

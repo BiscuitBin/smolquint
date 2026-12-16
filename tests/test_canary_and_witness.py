@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
 import smolquint.verify as verify_module
+from process_helpers import assert_all_gone_sync
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
 from smolquint.fakes import (
@@ -1243,8 +1244,4 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert "SIGTERM" in res.stderr
     assert "witness:counter_sig:reached_three" in res.stderr
-    for pid_path in (server_pid_file, quint_desc_pid_file):
-        assert pid_path.is_file()
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+    assert_all_gone_sync(server_pid_file, quint_desc_pid_file)

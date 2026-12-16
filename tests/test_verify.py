@@ -1019,10 +1019,7 @@ async def test_verify_competing_listener_triggers_port_retry_and_real_server_own
         assert result.raw_status is QuintVerifyStatus.OK
         assert result.attempts == EXPECTED_TWO_CHECKS
         assert result.port == free_port
-        assert server_pid_file.is_file()
-        owned_pid = int(server_pid_file.read_text(encoding="utf-8").strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(owned_pid, 0)
+        await assert_all_gone(server_pid_file)
 
         # Exhausting all 3 attempts on occupied ports yields TOOL_ERROR (never VIOLATED).
         exhausted = await verify_instance(
@@ -1728,10 +1725,7 @@ async def test_verify_stops_quint_and_classifies_tool_error_when_owned_server_ex
     assert result.detail is not None
     assert "Apalache server exited" in result.detail
     assert "Fatal Apalache JVM crash" in result.stderr
-    assert quint_desc_pid.is_file()
-    desc_pid = int(quint_desc_pid.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(desc_pid, 0)
+    await assert_all_gone(quint_desc_pid)
 
 
 @pytest.mark.anyio
