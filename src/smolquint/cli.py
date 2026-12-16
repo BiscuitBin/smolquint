@@ -1,7 +1,6 @@
 # Copyright 2026 Steven Cutting
 """Command-line interface for smolquint."""
 
-import functools
 import signal
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -135,34 +134,43 @@ async def run_command_async(
 
 
 def run_command(
-    body: Callable[[CommandContext], Awaitable[_T]],
+    body: Callable[[CommandContext], Awaitable[int]],
     *,
     command_label: str,
     error_exit_code: int = 1,
     cancel_exit_code: int | None = None,
-) -> _T:
-    """Run `body` in the command's one event loop, mapping errors and signals to exit codes."""
+) -> None:
+    """Run `body` in the command's one event loop and exit with the code it returns.
+
+    Bodies print their own report, so a signal that arrives while it prints is simply ignored.
+    """
+    exit_codes: list[int] = []
+
+    async def _main() -> None:
+        exit_codes.append(await run_command_async(body, command_label=command_label))
+
     try:
-        return anyio.run(  # noqa: TID251  The one event-loop entry point.
-            functools.partial(run_command_async, body, command_label=command_label),
-            backend="asyncio",
-        )
+        anyio.run(_main, backend="asyncio")  # noqa: TID251  The one event-loop entry point.
     except SmolquintError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=error_exit_code) from exc
     except (CommandCancelledError, KeyboardInterrupt) as exc:
-        # KeyboardInterrupt covers Ctrl-C in the moments before the signal receiver opens.
-        interruption = (
-            exc
-            if isinstance(exc, CommandCancelledError)
-            else CommandCancelledError(signal.SIGINT, command_label=command_label)
-        )
-        typer.echo(f"Error: {interruption}", err=True)
-        raise typer.Exit(
-            code=SIGNAL_EXIT_OFFSET + int(interruption.sig)
-            if cancel_exit_code is None
-            else cancel_exit_code
-        ) from exc
+        # Ctrl-C raises KeyboardInterrupt only before the signal receiver opens or after it
+        # closes. In the second case the command has already finished, so its result stands.
+        if not exit_codes:
+            interruption = (
+                exc
+                if isinstance(exc, CommandCancelledError)
+                else CommandCancelledError(signal.SIGINT, command_label=command_label)
+            )
+            typer.echo(f"Error: {interruption}", err=True)
+            raise typer.Exit(
+                code=SIGNAL_EXIT_OFFSET + int(interruption.sig)
+                if cancel_exit_code is None
+                else cancel_exit_code
+            ) from exc
+    if exit_codes[0] != 0:
+        raise typer.Exit(code=exit_codes[0])
 
 
 def _print_version(*, requested: bool) -> None:
@@ -222,8 +230,8 @@ def _emit_verify_report(
     *,
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
-) -> None:
-    """Print per-check verify results and the summary, exiting with the report's code."""
+) -> int:
+    """Print per-check verify results and the summary, and return the exit code."""
     _emit_verify_checks(report.checks)
     if receipt_path is not None:
         typer.echo(f"Wrote receipt {receipt_path}")
@@ -240,17 +248,12 @@ def _emit_verify_report(
             f"{report.held_count} held, {report.violated_count} violated, "
             f"{report.tool_error_count} tool error(s)."
         )
-    exit_code = report.exit_code
-    if exit_code == VERIFY_EXIT_OK:
-        typer.echo(summary)
-        return
-
-    typer.echo(summary, err=True)
-    raise typer.Exit(code=exit_code)
+    typer.echo(summary, err=report.exit_code != VERIFY_EXIT_OK)
+    return report.exit_code
 
 
-def _emit_verify_join_report(report: VerifyJoinReport) -> None:
-    """Print joined check results, join errors, and the summary, exiting with the report's code."""
+def _emit_verify_join_report(report: VerifyJoinReport) -> int:
+    """Print joined check results, join errors, and the summary, and return the exit code."""
     _emit_verify_checks(report.checks)
     for issue in report.issues:
         typer.echo(f"JOIN_ERROR {issue}", err=True)
@@ -261,13 +264,8 @@ def _emit_verify_join_report(report: VerifyJoinReport) -> None:
         f"{report.held_count} held, {report.violated_count} violated, "
         f"{report.tool_error_count} tool error(s), {len(report.issues)} join error(s)."
     )
-    exit_code = report.exit_code
-    if exit_code == VERIFY_EXIT_OK:
-        typer.echo(summary)
-        return
-
-    typer.echo(summary, err=True)
-    raise typer.Exit(code=exit_code)
+    typer.echo(summary, err=report.exit_code != VERIFY_EXIT_OK)
+    return report.exit_code
 
 
 @app.callback()
@@ -315,9 +313,7 @@ def quint_command(ctx: typer.Context) -> None:
     async def _run(command_ctx: CommandContext) -> int:
         return await run_quint(cwd, args, _build_runtime(), command_context=command_ctx)
 
-    exit_code = run_command(_run, command_label="Quint")
-    if exit_code != 0:
-        raise typer.Exit(code=exit_code)
+    run_command(_run, command_label="Quint")
 
 
 def _echo_spec_result(item: TypecheckSpecResult) -> None:
@@ -348,8 +344,8 @@ def _echo_test_result(item: SpecTestResult) -> None:
             typer.echo(f"  {line}", err=True)
 
 
-def _emit_check_report(report: CheckReport) -> None:
-    """Emit check spec/test results and summary, raising `typer.Exit(1)` on any failure."""
+def _emit_check_report(report: CheckReport) -> int:
+    """Emit check spec/test results and summary, returning exit code 1 on any failure."""
     for item in report.specs:
         _echo_spec_result(item)
 
@@ -368,12 +364,8 @@ def _emit_check_report(report: CheckReport) -> None:
     else:
         summary = f"{spec_summary}."
 
-    if report.passed:
-        typer.echo(summary)
-        return
-
-    typer.echo(summary, err=True)
-    raise typer.Exit(code=1)
+    typer.echo(summary, err=not report.passed)
+    return 0 if report.passed else 1
 
 
 @app.command("check")
@@ -381,10 +373,10 @@ def check_command() -> None:
     """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
     cwd = Path.cwd()
 
-    async def _run(_ctx: CommandContext) -> CheckReport:
-        return await run_check(cwd, _build_runtime())
+    async def _run(_ctx: CommandContext) -> int:
+        return _emit_check_report(await run_check(cwd, _build_runtime()))
 
-    _emit_check_report(run_command(_run, command_label="Check"))
+    run_command(_run, command_label="Check")
 
 
 @verify_app.callback(invoke_without_command=True)
@@ -425,24 +417,24 @@ def verify_command(
 
     cwd = Path.cwd()
 
-    async def _run(command_ctx: CommandContext) -> VerifyReport:
+    async def _run(command_ctx: CommandContext) -> int:
         if receipt is not None:
             prepare_receipt_output_path(receipt)
-        return await run_verify(
+        report = await run_verify(
             cwd,
             _build_runtime(),
             part=parsed_part,
             receipt_path=receipt,
             command_ctx=command_ctx,
         )
+        return _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
 
-    report = run_command(
+    run_command(
         _run,
         command_label="Verification",
         error_exit_code=VERIFY_EXIT_TOOL_ERROR,
         cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
     )
-    _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
 
 
 @verify_app.command("join")
@@ -457,26 +449,25 @@ def verify_join_command(
     """Validate and join split-verify receipts offline against the current config and pin set."""
     cwd = Path.cwd()
 
-    async def _run(_ctx: CommandContext) -> VerifyJoinReport:
-        return await run_verify_join(cwd, receipts, pins=_build_pin_set())
+    async def _run(_ctx: CommandContext) -> int:
+        report = await run_verify_join(cwd, receipts, pins=_build_pin_set())
+        return _emit_verify_join_report(report)
 
-    report = run_command(
+    run_command(
         _run,
         command_label="Verification",
         error_exit_code=VERIFY_EXIT_TOOL_ERROR,
         cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
     )
-    _emit_verify_join_report(report)
 
 
-def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> None:
-    """Emit doctor report in human or JSON format, raising `typer.Exit(1)` on cache errors."""
+def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> int:
+    """Emit doctor report in human or JSON format, returning exit code 1 on cache errors."""
     if json_output:
         typer.echo(format_doctor_json(report))
     else:
         typer.echo(format_doctor_human(report))
-    if report.has_errors:
-        raise typer.Exit(code=1)
+    return 1 if report.has_errors else 0
 
 
 @app.command("doctor")
@@ -492,7 +483,8 @@ def doctor_command(
 ) -> None:
     """Inspect host platform, virtualization, pinned tool cache, and runnable features."""
 
-    async def _run(_ctx: CommandContext) -> DoctorReport:
-        return await run_doctor(_build_doctor_runtime())
+    async def _run(_ctx: CommandContext) -> int:
+        report = await run_doctor(_build_doctor_runtime())
+        return _emit_doctor_report(report, json_output=json_output)
 
-    _emit_doctor_report(run_command(_run, command_label="Doctor"), json_output=json_output)
+    run_command(_run, command_label="Doctor")

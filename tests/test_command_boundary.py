@@ -3,6 +3,7 @@
 
 import os
 import signal
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import anyio
@@ -164,8 +165,8 @@ def test_run_command_maps_failures_to_exit_codes(
     def _raise(*_args: object, **_kwargs: object) -> None:
         raise error
 
-    async def _body(_ctx: CommandContext) -> None:
-        """Never runs: entering the event loop is replaced."""
+    async def _body(_ctx: CommandContext) -> int:
+        raise AssertionError  # Entering the event loop is replaced.
 
     monkeypatch.setattr(anyio, "run", _raise)
     with pytest.raises(typer.Exit) as default:
@@ -179,6 +180,24 @@ def test_run_command_maps_failures_to_exit_codes(
         )
     assert (default.value.exit_code, verify.value.exit_code) == (exit_code, VERIFY_EXIT)
     assert capsys.readouterr().err == f"Error: {message}\n" * 2
+
+
+def test_ctrl_c_after_the_body_finishes_does_not_change_the_result(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ctrl-C while the event loop shuts down keeps the completed command's exit code."""
+    real_run = anyio.run  # noqa: TID251  Wrapped to add the interrupt.
+
+    def _run_then_interrupt(main: Callable[[], Awaitable[None]], *, backend: str) -> None:
+        real_run(main, backend=backend)
+        raise KeyboardInterrupt
+
+    async def _body(_ctx: CommandContext) -> int:
+        return 0
+
+    monkeypatch.setattr(anyio, "run", _run_then_interrupt)
+    run_command(_body, command_label="Check")
+    assert capsys.readouterr().err == ""
 
 
 # ------------------------------------------------------------------ real CLI ---
@@ -231,3 +250,30 @@ async def test_signals_ignored_by_the_parent_stay_ignored(
         result = await cli.terminate()
     assert "PASS specs/counter.qnt" in result.stdout
     assert result.stderr == ""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sig", SIGNALS)
+async def test_signal_while_the_report_prints_keeps_the_completed_result(
+    check_project: Path, sig: signal.Signals
+) -> None:
+    """A signal that lands between report lines neither cuts the report nor changes the exit."""
+    request = cli_request(
+        "check",
+        project=check_project,
+        quint=b"#!/bin/sh\n",
+        setup=f"""
+import os
+real_echo = cli.typer.echo
+def echo(*args, **kwargs):
+    os.kill(os.getpid(), {int(sig)})
+    real_echo(*args, **kwargs)
+cli.typer.echo = echo
+""",
+    )
+    result = await AnyioProcessRunner().run(request)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert result.stdout.splitlines() == [
+        "PASS specs/counter.qnt",
+        "Checked 1 spec(s): 1 passed, 0 failed.",
+    ]
