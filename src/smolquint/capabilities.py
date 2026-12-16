@@ -11,7 +11,7 @@ from typing import Protocol
 
 from smolquint.errors import StudioUnavailableError, ToolExecutionError
 from smolquint.pins import HostPlatform, Platform, detect_host_platform
-from smolquint.process import ProcessRequest, ProcessRunner, SubprocessRunner
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessRunner
 
 _SYSCTL_BINARY = "/usr/sbin/sysctl"
 _SYSCTL_TIMEOUT_SECONDS = 5.0
@@ -30,33 +30,37 @@ class VirtualizationStatus:
 class VirtualizationProbe(Protocol):
     """Seam for probing whether host hardware virtualization is available."""
 
-    def probe(self, *, system: str) -> VirtualizationStatus:
+    async def probe(self, *, system: str) -> VirtualizationStatus:
         """Return virtualization availability and a human-readable detail for `system`."""
 
 
 class SystemVirtualizationProbe:
     """Production virtualization probe using `sysctl` on macOS and `/dev/kvm` on Linux."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  Explicit seams for runner, timeout, sysctl, and KVM hooks.
         self,
         *,
         process_runner: ProcessRunner | None = None,
+        timeout_seconds: float = _SYSCTL_TIMEOUT_SECONDS,
+        sysctl_bin: str = _SYSCTL_BINARY,
         kvm_path: Path = _DEFAULT_KVM_PATH,
         stat_fn: Callable[[Path], os.stat_result] = os.stat,
         access_fn: Callable[[Path, int], bool] = os.access,
     ) -> None:
-        """Configure the process runner seam and Linux KVM inspection hooks."""
+        """Configure the process runner seam, probe timeout, and Linux KVM hooks."""
         self._process_runner: ProcessRunner = (
-            SubprocessRunner() if process_runner is None else process_runner
+            AnyioProcessRunner() if process_runner is None else process_runner
         )
+        self._timeout_seconds = timeout_seconds
+        self._sysctl_bin = sysctl_bin
         self._kvm_path = kvm_path
         self._stat_fn = stat_fn
         self._access_fn = access_fn
 
-    def probe(self, *, system: str) -> VirtualizationStatus:
+    async def probe(self, *, system: str) -> VirtualizationStatus:
         """Detect hardware virtualization availability for `system`."""
         if system == "Darwin":
-            return self._probe_darwin()
+            return await self._probe_darwin()
         if system == "Linux":
             return self._probe_linux()
         return VirtualizationStatus(
@@ -64,15 +68,15 @@ class SystemVirtualizationProbe:
             detail=f"Virtualization detection is not supported on {system}",
         )
 
-    def _probe_darwin(self) -> VirtualizationStatus:
-        """Query `kern.hv_support` on macOS through the injected ProcessRunner seam."""
+    async def _probe_darwin(self) -> VirtualizationStatus:
+        """Query `kern.hv_support` on macOS with a wait-only cancel-scope timeout on the runner."""
         request = ProcessRequest(
-            argv=(_SYSCTL_BINARY, "-n", "kern.hv_support"),
+            argv=(self._sysctl_bin, "-n", "kern.hv_support"),
             env=_SYSCTL_ENV,
-            timeout_seconds=_SYSCTL_TIMEOUT_SECONDS,
+            timeout_seconds=self._timeout_seconds,
         )
         try:
-            result = self._process_runner.run(request)
+            result = await self._process_runner.run(request)
         except ToolExecutionError as exc:
             return VirtualizationStatus(
                 available=False,
@@ -230,7 +234,7 @@ def _evaluate_studio_feature(
     )
 
 
-def assess_capabilities(
+async def assess_capabilities(
     *,
     host: HostPlatform | Platform | None = None,
     virtualization_probe: VirtualizationProbe | None = None,
@@ -240,7 +244,7 @@ def assess_capabilities(
     probe: VirtualizationProbe = (
         SystemVirtualizationProbe() if virtualization_probe is None else virtualization_probe
     )
-    virtualization = probe.probe(system=resolved_host.system)
+    virtualization = await probe.probe(system=resolved_host.system)
     return HostCapabilities(
         host=resolved_host,
         virtualization=virtualization,
@@ -250,22 +254,25 @@ def assess_capabilities(
     )
 
 
-def check_studio_capability(
+async def check_studio_capability(
     *,
     host: HostPlatform | Platform | None = None,
     virtualization_probe: VirtualizationProbe | None = None,
 ) -> FeatureCapability:
     """Return whether Quint Studio can run on this host, with a clear reason if not."""
-    return assess_capabilities(host=host, virtualization_probe=virtualization_probe).studio
+    return (await assess_capabilities(host=host, virtualization_probe=virtualization_probe)).studio
 
 
-def require_studio_capability(
+async def require_studio_capability(
     *,
     host: HostPlatform | Platform | None = None,
     virtualization_probe: VirtualizationProbe | None = None,
 ) -> FeatureCapability:
     """Verify Quint Studio can run here or raise StudioUnavailableError with a clear message."""
-    capability = check_studio_capability(host=host, virtualization_probe=virtualization_probe)
+    capability = await check_studio_capability(
+        host=host,
+        virtualization_probe=virtualization_probe,
+    )
     if not capability.available:
         raise StudioUnavailableError(capability.reason)
     return capability

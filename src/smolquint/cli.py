@@ -1,16 +1,19 @@
 # Copyright 2026 Steven Cutting
 """Command-line interface for smolquint."""
 
-import contextlib
-from collections.abc import Sequence
+import signal
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TypeVar
 
+import anyio
 import typer
 
 import smolquint
+from smolquint.command import HANDLED_SIGNALS, CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, STARTER_SPEC_RELPATH, init_project
 from smolquint.doctor import (
+    DoctorReport,
     DoctorRuntime,
     default_doctor_runtime,
     format_doctor_human,
@@ -19,8 +22,7 @@ from smolquint.doctor import (
 )
 from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, PinSet
-from smolquint.process import CancellationError, cancellation_scope
-from smolquint.quint import SpecTestResult, TypecheckSpecResult
+from smolquint.quint import SIGNAL_EXIT_OFFSET, SpecTestResult, TypecheckSpecResult
 from smolquint.split import (
     VerifyJoinReport,
     VerifyPart,
@@ -36,6 +38,7 @@ from smolquint.verify import (
     VerifyReport,
 )
 from smolquint.workflows import (
+    CheckReport,
     Runtime,
     default_runtime,
     run_check,
@@ -43,6 +46,8 @@ from smolquint.workflows import (
     run_verify,
     run_verify_join,
 )
+
+_T = TypeVar("_T")
 
 app = typer.Typer(name="smolquint", no_args_is_help=True, add_completion=False)
 verify_app = typer.Typer(
@@ -76,6 +81,96 @@ def _build_doctor_runtime() -> DoctorRuntime:
 def _build_pin_set() -> PinSet:
     """Return the active PinSet for offline `smolquint verify join` validation."""
     return SHIPPED_PINS
+
+
+async def run_command_async(
+    body: Callable[[CommandContext], Awaitable[_T]],
+    *,
+    command_label: str,
+) -> _T:
+    """Run a command body that SIGINT, SIGTERM, or SIGHUP cancels (decision 0024).
+
+    The first signal is recorded and cancels the body. The receiver keeps consuming signals until
+    the body has cleaned up, so a second Ctrl-C cannot interrupt process teardown. A signal that
+    arrives too late to stop the body is ignored and the completed result is returned.
+    """
+    ctx = CommandContext()
+    # Signals the parent chose to ignore stay ignored, so `nohup smolquint ...` keeps working.
+    handled = [sig for sig in HANDLED_SIGNALS if signal.getsignal(sig) is not signal.SIG_IGN]
+    if not handled:
+        return await body(ctx)
+
+    interruption: CommandCancelledError | None = None
+    error: Exception | None = None
+    results: list[_T] = []
+
+    with anyio.open_signal_receiver(*handled) as signals:
+        async with anyio.create_task_group() as tg:
+            with anyio.CancelScope() as body_scope:
+
+                async def _watch_signals() -> None:
+                    nonlocal interruption
+                    async for sig in signals:
+                        if ctx.forward_signal(sig) or interruption is not None:
+                            continue
+                        interruption = CommandCancelledError(
+                            sig, command_label=command_label, check_id=ctx.active_check_id
+                        )
+                        body_scope.cancel()
+
+                tg.start_soon(_watch_signals)
+                try:
+                    results.append(await body(ctx))
+                except Exception as exc:  # noqa: BLE001  Re-raised below, outside the task group.
+                    error = exc
+            tg.cancel_scope.cancel()
+
+    if results:
+        return results[0]
+    if interruption is not None:
+        raise interruption from error
+    assert error is not None  # noqa: S101  The body returned, was cancelled, or raised.
+    raise error
+
+
+def run_command(
+    body: Callable[[CommandContext], Awaitable[int]],
+    *,
+    command_label: str,
+    error_exit_code: int = 1,
+    cancel_exit_code: int | None = None,
+) -> None:
+    """Run `body` in the command's one event loop and exit with the code it returns.
+
+    Bodies print their own report, so a signal that arrives while it prints is simply ignored.
+    """
+    exit_codes: list[int] = []
+
+    async def _main() -> None:
+        exit_codes.append(await run_command_async(body, command_label=command_label))
+
+    try:
+        anyio.run(_main, backend="asyncio")  # noqa: TID251  The one event-loop entry point.
+    except SmolquintError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=error_exit_code) from exc
+    except (CommandCancelledError, KeyboardInterrupt) as exc:
+        # Ctrl-C raises KeyboardInterrupt only before the signal receiver opens or after it
+        # closes. In the second case the command has already finished, so its result stands.
+        if not exit_codes:
+            interruption = (
+                exc
+                if isinstance(exc, CommandCancelledError)
+                else CommandCancelledError(signal.SIGINT, command_label=command_label)
+            )
+            typer.echo(f"Error: {interruption}", err=True)
+            raise typer.Exit(
+                code=SIGNAL_EXIT_OFFSET + int(interruption.sig)
+                if cancel_exit_code is None
+                else cancel_exit_code
+            ) from exc
+    if exit_codes[0] != 0:
+        raise typer.Exit(code=exit_codes[0])
 
 
 def _print_version(*, requested: bool) -> None:
@@ -116,7 +211,7 @@ def _format_verify_details(result: VerifyCheckResult) -> str:
 
 
 def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
-    """Print per-check verify results to stdout (held) or stderr (violated/tool error)."""
+    """Print one line per check, plus indented details for checks that did not hold."""
     for item in checks:
         label = f"{item.check_id} ({item.spec.as_posix()} :: {item.main})"
         if item.outcome is VerifyOutcome.HELD:
@@ -135,8 +230,8 @@ def _emit_verify_report(
     *,
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
-) -> None:
-    """Print per-check verify results and summary, raising `typer.Exit` on non-zero exit."""
+) -> int:
+    """Print per-check verify results and the summary, and return the exit code."""
     _emit_verify_checks(report.checks)
     if receipt_path is not None:
         typer.echo(f"Wrote receipt {receipt_path}")
@@ -153,17 +248,12 @@ def _emit_verify_report(
             f"{report.held_count} held, {report.violated_count} violated, "
             f"{report.tool_error_count} tool error(s)."
         )
-    exit_code = report.exit_code
-    if exit_code == VERIFY_EXIT_OK:
-        typer.echo(summary)
-        return
-
-    typer.echo(summary, err=True)
-    raise typer.Exit(code=exit_code)
+    typer.echo(summary, err=report.exit_code != VERIFY_EXIT_OK)
+    return report.exit_code
 
 
-def _emit_verify_join_report(report: VerifyJoinReport) -> None:
-    """Print joined verify check results, join errors, and summary, exiting with status code."""
+def _emit_verify_join_report(report: VerifyJoinReport) -> int:
+    """Print joined check results, join errors, and the summary, and return the exit code."""
     _emit_verify_checks(report.checks)
     for issue in report.issues:
         typer.echo(f"JOIN_ERROR {issue}", err=True)
@@ -174,13 +264,8 @@ def _emit_verify_join_report(report: VerifyJoinReport) -> None:
         f"{report.held_count} held, {report.violated_count} violated, "
         f"{report.tool_error_count} tool error(s), {len(report.issues)} join error(s)."
     )
-    exit_code = report.exit_code
-    if exit_code == VERIFY_EXIT_OK:
-        typer.echo(summary)
-        return
-
-    typer.echo(summary, err=True)
-    raise typer.Exit(code=exit_code)
+    typer.echo(summary, err=report.exit_code != VERIFY_EXIT_OK)
+    return report.exit_code
 
 
 @app.callback()
@@ -222,15 +307,13 @@ def init_command() -> None:
 @app.command("quint", cls=_PassthroughCommand)
 def quint_command(ctx: typer.Context) -> None:
     """Run the pinned Quint binary with isolated QUINT_HOME and arguments passed through."""
-    try:
-        runtime = _build_runtime()
-        exit_code = run_quint(Path.cwd(), ctx.args, runtime)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    cwd = Path.cwd()
+    args = list(ctx.args)
 
-    if exit_code != 0:
-        raise typer.Exit(code=exit_code)
+    async def _run(command_ctx: CommandContext) -> int:
+        return await run_quint(cwd, args, _build_runtime(), command_context=command_ctx)
+
+    run_command(_run, command_label="Quint")
 
 
 def _echo_spec_result(item: TypecheckSpecResult) -> None:
@@ -261,16 +344,8 @@ def _echo_test_result(item: SpecTestResult) -> None:
             typer.echo(f"  {line}", err=True)
 
 
-@app.command("check")
-def check_command() -> None:
-    """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
-    try:
-        runtime = _build_runtime()
-        report = run_check(Path.cwd(), runtime)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
+def _emit_check_report(report: CheckReport) -> int:
+    """Emit check spec/test results and summary, returning exit code 1 on any failure."""
     for item in report.specs:
         _echo_spec_result(item)
 
@@ -289,19 +364,19 @@ def check_command() -> None:
     else:
         summary = f"{spec_summary}."
 
-    if report.passed:
-        typer.echo(summary)
-        return
-
-    typer.echo(summary, err=True)
-    raise typer.Exit(code=1)
+    typer.echo(summary, err=not report.passed)
+    return 0 if report.passed else 1
 
 
-def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
-    """Remove any smolquint receipt written by an interrupted verify run before exiting 3."""
-    if receipt_path is not None:
-        with contextlib.suppress(SmolquintError, OSError):
-            prepare_receipt_output_path(receipt_path)
+@app.command("check")
+def check_command() -> None:
+    """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
+    cwd = Path.cwd()
+
+    async def _run(_ctx: CommandContext) -> int:
+        return _emit_check_report(await run_check(cwd, _build_runtime()))
+
+    run_command(_run, command_label="Check")
 
 
 @verify_app.callback(invoke_without_command=True)
@@ -340,27 +415,26 @@ def verify_command(
             msg = "`--part` requires `--receipt PATH` to write the verification receipt."
             raise typer.BadParameter(msg, param_hint="'--receipt'")
 
-    prepared_receipt: Path | None = None
-    try:
-        with cancellation_scope():
-            cwd = Path.cwd()
-            if receipt is not None:
-                prepare_receipt_output_path(receipt)
-                prepared_receipt = receipt
-            runtime = _build_runtime()
-            report = run_verify(cwd, runtime, part=parsed_part, receipt_path=receipt)
-            _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except CancellationError as exc:
-        _cleanup_cancelled_receipt(prepared_receipt)
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except KeyboardInterrupt as exc:
-        _cleanup_cancelled_receipt(prepared_receipt)
-        typer.echo("Error: Verification interrupted.", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    cwd = Path.cwd()
+
+    async def _run(command_ctx: CommandContext) -> int:
+        if receipt is not None:
+            prepare_receipt_output_path(receipt)
+        report = await run_verify(
+            cwd,
+            _build_runtime(),
+            part=parsed_part,
+            receipt_path=receipt,
+            command_ctx=command_ctx,
+        )
+        return _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
+
+    run_command(
+        _run,
+        command_label="Verification",
+        error_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
+    )
 
 
 @verify_app.command("join")
@@ -373,19 +447,27 @@ def verify_join_command(
     ],
 ) -> None:
     """Validate and join split-verify receipts offline against the current config and pin set."""
-    try:
-        with cancellation_scope():
-            report = run_verify_join(Path.cwd(), receipts, pins=_build_pin_set())
-            _emit_verify_join_report(report)
-    except SmolquintError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except CancellationError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
-    except KeyboardInterrupt as exc:
-        typer.echo("Error: Verification join interrupted.", err=True)
-        raise typer.Exit(code=VERIFY_EXIT_TOOL_ERROR) from exc
+    cwd = Path.cwd()
+
+    async def _run(_ctx: CommandContext) -> int:
+        report = await run_verify_join(cwd, receipts, pins=_build_pin_set())
+        return _emit_verify_join_report(report)
+
+    run_command(
+        _run,
+        command_label="Verification",
+        error_exit_code=VERIFY_EXIT_TOOL_ERROR,
+        cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
+    )
+
+
+def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> int:
+    """Emit doctor report in human or JSON format, returning exit code 1 on cache errors."""
+    if json_output:
+        typer.echo(format_doctor_json(report))
+    else:
+        typer.echo(format_doctor_human(report))
+    return 1 if report.has_errors else 0
 
 
 @app.command("doctor")
@@ -400,11 +482,9 @@ def doctor_command(
     ] = False,
 ) -> None:
     """Inspect host platform, virtualization, pinned tool cache, and runnable features."""
-    runtime = _build_doctor_runtime()
-    report = run_doctor(runtime)
-    if json_output:
-        typer.echo(format_doctor_json(report))
-    else:
-        typer.echo(format_doctor_human(report))
-    if report.has_errors:
-        raise typer.Exit(code=1)
+
+    async def _run(_ctx: CommandContext) -> int:
+        report = await run_doctor(_build_doctor_runtime())
+        return _emit_doctor_report(report, json_output=json_output)
+
+    run_command(_run, command_label="Doctor")

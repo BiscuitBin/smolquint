@@ -3,6 +3,7 @@
 
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -11,11 +12,13 @@ import shutil
 import stat
 import tarfile
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import TypeGuard
+
+import anyio
 
 from smolquint.download import Downloader
 from smolquint.errors import (
@@ -32,6 +35,19 @@ REGULAR_FILE_MODE = 0o644
 STAGING_DIR_MODE = 0o700
 ARCHIVE_MANIFEST_NAME = ".smolquint-archive.json"
 PROJECT_ID_HEX_LEN = 16
+LOCK_RETRY_SECONDS = 0.05
+
+
+def _try_lock(lock_fd: int, lock_path: Path) -> bool:
+    """Take the exclusive lock on `lock_fd`, returning False while another process holds it."""
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError as exc:
+        msg = f"Failed to acquire cache lock {lock_path}: {exc}"
+        raise CacheError(msg) from exc
+    return True
 
 
 class CacheState(StrEnum):
@@ -724,19 +740,28 @@ class ToolCache:
             return self.archive_dir(pin)
         return self.binary_path(pin)
 
-    def inspect_binary(self, pin: ArtifactPin) -> CacheState:
+    async def inspect_binary(self, pin: ArtifactPin) -> CacheState:
         """Report whether standalone binary `pin` is missing, valid, or corrupt in the cache."""
-        return _inspect_binary_path(self.binary_path(pin), pin).state
+        inspection = await anyio.to_thread.run_sync(
+            _inspect_binary_path, self.binary_path(pin), pin
+        )
+        return inspection.state
 
-    def inspect(self, pin: ArtifactPin) -> CacheInspection:
+    async def inspect(self, pin: ArtifactPin) -> CacheInspection:
         """Read-only integrity inspection for any pinned tool artifact in the cache."""
         if pin.kind is ArtifactKind.ARCHIVE:
-            return _inspect_archive_dir(self.archive_dir(pin), pin, pin.required_executables)
-        return _inspect_binary_path(self.binary_path(pin), pin)
+            return await anyio.to_thread.run_sync(
+                _inspect_archive_dir, self.archive_dir(pin), pin, pin.required_executables
+            )
+        return await anyio.to_thread.run_sync(_inspect_binary_path, self.binary_path(pin), pin)
 
-    @contextlib.contextmanager
-    def _artifact_lock(self, pin: ArtifactPin) -> Iterator[None]:
-        """Serialize cache mutations for `pin` using an exclusive `fcntl.flock` lock file."""
+    @contextlib.asynccontextmanager
+    async def _artifact_lock(self, pin: ArtifactPin) -> AsyncIterator[None]:
+        """Serialize cache mutations for `pin` across processes with an exclusive `flock`.
+
+        A blocking `flock` in a worker thread could not be cancelled, so this polls instead and
+        one Ctrl-C ends the wait.
+        """
         locks_dir = self._cache_dir / "locks"
         lock_path = locks_dir / f"{pin.name}-{pin.sha256}"
         try:
@@ -745,19 +770,12 @@ class ToolCache:
         except OSError as exc:
             msg = f"Failed to open cache lock {lock_path}: {exc}"
             raise CacheError(msg) from exc
-
+        # Closing the descriptor releases the lock.
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        except OSError as exc:
-            os.close(lock_fd)
-            msg = f"Failed to acquire cache lock {lock_path}: {exc}"
-            raise CacheError(msg) from exc
-
-        try:
+            while not _try_lock(lock_fd, lock_path):  # noqa: ASYNC110  `flock` has no event.
+                await anyio.sleep(LOCK_RETRY_SECONDS)
             yield
         finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
 
     def _create_staging_file(self, pin: ArtifactPin) -> Path:
@@ -790,21 +808,21 @@ class ToolCache:
             raise CacheError(msg) from exc
         return staging_archive, staging_extract
 
-    def ensure_binary(self, pin: ArtifactPin) -> Path:
+    async def ensure_binary(self, pin: ArtifactPin) -> Path:
         """Return a verified executable path for `pin`, recovering corrupt entries via download."""
         target = self.binary_path(pin)
-        with self._artifact_lock(pin):
-            existing = _use_valid_existing(target, pin)
+        async with self._artifact_lock(pin):
+            existing = await anyio.to_thread.run_sync(_use_valid_existing, target, pin)
             if existing is not None:
                 return existing
 
-            _remove_corrupt_entry(target)
+            await anyio.to_thread.run_sync(_remove_corrupt_entry, target)
             staging_path = self._create_staging_file(pin)
 
             try:
-                self._downloader.download(pin.url, staging_path)
+                await self._downloader.download(pin.url, staging_path)
                 try:
-                    _verify_digest(staging_path, pin)
+                    await anyio.to_thread.run_sync(_verify_digest, staging_path, pin)
                     staging_path.chmod(EXECUTABLE_MODE)
                 except OSError as exc:
                     msg = f"Failed to prepare cached {pin.name} in staging: {exc}"
@@ -818,7 +836,7 @@ class ToolCache:
             except DownloadError:
                 with contextlib.suppress(OSError):
                     staging_path.unlink(missing_ok=True)
-                concurrent = _use_valid_existing(target, pin)
+                concurrent = await anyio.to_thread.run_sync(_use_valid_existing, target, pin)
                 if concurrent is not None:
                     return concurrent
                 raise
@@ -829,7 +847,7 @@ class ToolCache:
 
         return target
 
-    def ensure_archive(
+    async def ensure_archive(
         self,
         pin: ArtifactPin,
         *,
@@ -837,43 +855,49 @@ class ToolCache:
     ) -> Path:
         """Return a verified extracted archive directory for `pin`, downloading on miss."""
         target = self.archive_dir(pin)
-        with self._artifact_lock(pin):
+        async with self._artifact_lock(pin):
             try:
-                inspection = _inspect_archive_dir(target, pin, required_executables)
+                inspection = await anyio.to_thread.run_sync(
+                    _inspect_archive_dir, target, pin, required_executables
+                )
             except OSError as exc:
                 msg = f"Failed to inspect cached {pin.name} at {target}: {exc}"
                 raise CacheError(msg) from exc
             if inspection.state is CacheState.VALID:
                 return target
 
-            _remove_corrupt_entry(target)
+            await anyio.to_thread.run_sync(_remove_corrupt_entry, target)
             staging_archive, staging_extract = self._create_archive_staging(pin)
+            published = False
 
             try:
-                self._downloader.download(pin.url, staging_archive)
+                await self._downloader.download(pin.url, staging_archive)
                 try:
-                    _verify_digest(staging_archive, pin)
+                    await anyio.to_thread.run_sync(_verify_digest, staging_archive, pin)
                 except OSError as exc:
                     msg = f"Failed to read staged archive for {pin.name}: {exc}"
                     raise CacheError(msg) from exc
-                _extract_archive_safely(
-                    staging_archive,
-                    staging_extract,
-                    pin=pin,
-                    required_executables=required_executables,
+                await anyio.to_thread.run_sync(
+                    functools.partial(
+                        _extract_archive_safely,
+                        staging_archive,
+                        staging_extract,
+                        pin=pin,
+                        required_executables=required_executables,
+                    ),
                 )
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     staging_extract.rename(target)
+                    published = True
                 except OSError as exc:
                     msg = f"Failed to publish cached {pin.name} at {target}: {exc}"
                     raise CacheError(msg) from exc
             finally:
                 with contextlib.suppress(OSError):
                     staging_archive.unlink(missing_ok=True)
-                with contextlib.suppress(OSError):
-                    if staging_extract.exists():
-                        shutil.rmtree(staging_extract)
+                if not published:
+                    shutil.rmtree(staging_extract, ignore_errors=True)
 
         return target
 
@@ -910,7 +934,7 @@ class ToolCache:
             raise CacheError(msg) from exc
         return quint_home
 
-    def ensure_project_quint_home(
+    async def ensure_project_quint_home(
         self,
         project_root: Path | None,
         *,
@@ -918,7 +942,7 @@ class ToolCache:
     ) -> Path:
         """Install the pinned Rust evaluator into the managed `QUINT_HOME` and return it."""
         required = evaluator_pin.required_executables or (Path("quint_evaluator"),)
-        evaluator_dir = self.ensure_archive(evaluator_pin, required_executables=required)
+        evaluator_dir = await self.ensure_archive(evaluator_pin, required_executables=required)
         return self.link_into_quint_home(
             project_root,
             entry_name=f"rust-evaluator-{evaluator_pin.version}",

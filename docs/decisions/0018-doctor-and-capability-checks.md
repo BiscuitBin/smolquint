@@ -10,11 +10,11 @@ Accepted
 
 ## Decision
 
-- **Virtualization probe seam (`smolquint.capabilities.VirtualizationProbe`):** Place hardware virtualization detection behind a `VirtualizationProbe` protocol returning `VirtualizationStatus(available, detail)`, with an in-memory `FakeVirtualizationProbe` in `smolquint.fakes` for offline tests.
+- **Virtualization probe seam (`smolquint.capabilities.VirtualizationProbe`):** Place hardware virtualization detection behind an async `VirtualizationProbe` protocol returning `VirtualizationStatus(available, detail)`, with an in-memory `FakeVirtualizationProbe` in `smolquint.fakes` for offline tests.
   - On macOS (`Darwin`), `SystemVirtualizationProbe` invokes `/usr/sbin/sysctl -n kern.hv_support` through the existing `ProcessRunner` seam ([decision 0015](0015-process-and-download-seams.md)) with a minimal `PATH` and bounded timeout; stdout `"1"` reports Apple Hypervisor.framework available, `"0"` reports unavailable, and launch failures, timeouts, or non-zero exits report unavailable with the diagnostic cause. `kern.hv_support=1` shows Hypervisor.framework support only — it is a necessary but not sufficient check for running Quint Studio in a VM; ticket 12's Studio launcher must still validate its own Virtualization.framework backend (entitlements, OS prerequisites, and `smolvm` readiness) and report any refusal clearly.
   - On Linux (`Linux`), `SystemVirtualizationProbe` checks whether `/dev/kvm` exists as a character device (`stat.S_ISCHR`) and is readable and writable by the current user (`os.R_OK | os.W_OK`), with injectable `stat_fn`/`access_fn` hooks so unit tests cover every KVM state without root privileges.
   - Other operating systems report virtualization detection unsupported (`available=False`).
-- **Reusable capability functions (`smolquint.capabilities`):**
+- **Reusable async capability functions (`smolquint.capabilities`):**
   - `assess_capabilities(host=..., virtualization_probe=...)` evaluates `check`, `verify`, and `studio` against `HostPlatform` (from `smolquint.pins.detect_host_platform`, which represents both supported and unsupported hosts without raising) and `VirtualizationStatus`.
   - `check` and `verify` are available on every supported platform (`linux-x86_64` and `darwin-arm64`) regardless of virtualization, because the Quint CLI and Apalache run directly on the host.
   - `studio` is available only on `darwin-arm64` with `virtualization.available == True`.

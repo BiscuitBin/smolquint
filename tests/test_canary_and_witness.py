@@ -1,6 +1,7 @@
 # Copyright 2026 Steven Cutting
 """Offline tests for canary and witness verification checks (ticket 08, decision 0021)."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -9,8 +10,6 @@ import signal
 import socket
 import sys
 import tarfile
-import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,6 +18,8 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
+import smolquint.verify as verify_module
+from process_helpers import assert_all_gone_sync
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
 from smolquint.fakes import (
@@ -28,16 +29,7 @@ from smolquint.fakes import (
     FakeProcessRunner,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
-from smolquint.process import (
-    CancellationError,
-    ManagedProcess,
-    ProcessRequest,
-    ProcessResult,
-    SubprocessRunner,
-    cancellation_check_context,
-    cancellation_scope,
-    defer_cancellation,
-)
+from smolquint.process import AnyioProcessRunner, ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
@@ -76,7 +68,10 @@ def _cli_runner() -> CliRunner:
 def _build_archive(files: dict[str, tuple[bytes, int]]) -> bytes:
     """Create a `.tar.gz` archive containing regular files with explicit modes."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for rel, (content, mode) in files.items():
             info = tarfile.TarInfo(name=rel)
             info.type = tarfile.REGTYPE
@@ -104,7 +99,7 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
 
 
 class _VerifyFakeRunner(FakeProcessRunner):
-    """Fake runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
+    """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
     def __init__(
         self,
@@ -473,7 +468,8 @@ def test_classify_witness_outcome_matrix(
         assert detail_fragment in detail
 
 
-def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_with_trace(
+@pytest.mark.anyio
+async def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_with_trace(
     tmp_path: Path,
 ) -> None:
     """`verify_canary` passes exactly one `--invariant=<canary>` flag and checks trace."""
@@ -495,7 +491,7 @@ def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_w
     runner = _VerifyFakeRunner(handle)
     ports = FakePortAllocator(start=46_000)
 
-    res = verify_canary(
+    res = await verify_canary(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -531,7 +527,8 @@ def test_verify_canary_runs_single_invariant_flag_and_passes_on_counterexample_w
     assert as_dict["has_trace"] is True
 
 
-def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> None:
     """Missing trace is TOOL_ERROR and deadlock is VIOLATED — neither passes a canary."""
     inst = _sample_instance()
     toolchain = _make_toolchain(tmp_path)
@@ -548,7 +545,7 @@ def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> Non
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
 
-    no_trace_res = verify_canary(
+    no_trace_res = await verify_canary(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -571,7 +568,7 @@ def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> Non
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
 
-    deadlock_res = verify_canary(
+    deadlock_res = await verify_canary(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -585,7 +582,10 @@ def test_verify_canary_rejects_missing_trace_and_deadlock(tmp_path: Path) -> Non
     assert "deadlock" in deadlock_res.detail
 
 
-def test_verify_witness_runs_single_observation_flag_and_checks_reached(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_verify_witness_runs_single_observation_flag_and_checks_reached(
+    tmp_path: Path,
+) -> None:
     """`verify_witness` passes `--no-invariant` + single `--observation=<witness>`."""
     inst = _sample_instance(witnesses=("reached_three", "other_w"))
     toolchain = _make_toolchain(tmp_path)
@@ -603,7 +603,7 @@ def test_verify_witness_runs_single_observation_flag_and_checks_reached(tmp_path
         return ProcessResult(returncode=0, stdout="", stderr="")
 
     runner = _VerifyFakeRunner(handle)
-    res = verify_witness(
+    res = await verify_witness(
         toolchain=toolchain,
         project_root=tmp_path,
         target=WitnessTarget(instance=inst, witness="reached_three"),
@@ -638,7 +638,8 @@ def test_verify_witness_runs_single_observation_flag_and_checks_reached(tmp_path
     assert as_dict["witness_reached"] is True
 
 
-def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
+@pytest.mark.anyio
+async def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
     tmp_path: Path,
 ) -> None:
     """`verify_instance_checks` emits instance, canary, and each witness result in order."""
@@ -670,7 +671,7 @@ def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
 
     runner = _VerifyFakeRunner(handle)
     ports = FakePortAllocator(start=46_400)
-    results = verify_instance_checks(
+    results = await verify_instance_checks(
         toolchain=toolchain,
         project_root=tmp_path,
         instance=inst,
@@ -1063,99 +1064,6 @@ def test_canary_rejects_null_empty_and_mixed_trace_elements_as_tool_error(
     assert "1 held, 0 violated, 1 tool error(s)" in res.stderr
 
 
-def test_cli_verify_witness_exits_3_when_deadline_crosses_during_final_ownership_probe(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Crossing the monotonic deadline during the final ownership probe fails a passing witness."""
-    project = _make_project(
-        tmp_path,
-        (
-            "[[verify.instances]]\n"
-            'name = "witness_probe_deadline"\n'
-            'spec = "specs/counter.qnt"\n'
-            'main = "counter"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 5\n"
-            'invariants = ["non_negative"]\n'
-            'canary = "canary_moves"\n'
-            'witnesses = ["reached_three"]\n'
-            "timeout_seconds = 5\n"
-        ),
-    )
-    monkeypatch.chdir(project)
-
-    now = [1000.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-
-    server_index = [0]
-
-    class _SlowFinalProbeServer(FakeManagedProcess):
-        """Returns True on final ownership probe after advancing clock past the deadline."""
-
-        def __init__(self, port: int) -> None:
-            super().__init__(owned_ports={port})
-            self._probes = 0
-
-        def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
-            del port, timeout_seconds
-            self._probes += 1
-            if self._probes > 1:
-                now[0] += 6.0
-            return True
-
-    def start_server(request: ProcessRequest) -> FakeManagedProcess:
-        server_index[0] += 1
-        port = int(_extract_flag(request.argv, "--port="))
-        expected_witness_server_idx = 3
-        if server_index[0] == expected_witness_server_idx:
-            return _SlowFinalProbeServer(port)
-        return FakeManagedProcess(owned_ports={port})
-
-    def handle(request: ProcessRequest) -> ProcessResult:
-        if _has_flag_prefix(request.argv, "--observation="):
-            obs = _extract_flag(request.argv, "--observation=")
-            _write_json_out(
-                request,
-                {
-                    "stage": "verifying",
-                    "status": "observed",
-                    "reached": [obs],
-                    "trace": NON_EMPTY_TRACE,
-                },
-            )
-            return ProcessResult(returncode=0, stdout="", stderr="")
-        if _extract_flag(request.argv, "--invariant=") == "canary_moves":
-            _write_json_out(
-                request,
-                {
-                    "stage": "verifying",
-                    "status": "violation",
-                    "message": "found a counterexample",
-                    "trace": NON_EMPTY_TRACE,
-                },
-            )
-            return ProcessResult(returncode=1, stdout="", stderr="")
-        _write_json_out(request, {"stage": "verifying", "status": "ok"})
-        return ProcessResult(returncode=0, stdout="", stderr="")
-
-    runtime, _dl, _runner, _ports = _make_runtime(
-        tmp_path,
-        process_runner=_VerifyFakeRunner(handle, server_handler=start_server),
-    )
-    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
-
-    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
-    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "HELD instance:witness_probe_deadline" in res.stdout
-    assert "HELD canary:witness_probe_deadline:canary_moves" in res.stdout
-    assert "TOOL_ERROR witness:witness_probe_deadline:reached_three" in res.stderr
-    assert "timed out" in res.stderr
-    assert "2 held, 0 violated, 1 tool error(s)" in res.stderr
-
-
 def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_tears_down(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1190,7 +1098,10 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
         "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
         "sock.bind(('127.0.0.1', port))\n"
         "sock.listen(5)\n"
-        f"pathlib.Path({str(server_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        # Publish the PID atomically: smolquint may SIGKILL the server mid-write.
+        f"pathlib.Path({str(server_pid_file)!r} + '.tmp').write_text(str(os.getpid()), "
+        "encoding='utf-8')\n"
+        f"os.replace({str(server_pid_file)!r} + '.tmp', {str(server_pid_file)!r})\n"
         "time.sleep(60)\n"
     ).encode()
 
@@ -1204,8 +1115,9 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
         "time.sleep(60)'\n"
         "    child = subprocess.Popen([sys.executable, '-I', '-c', desc], "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"    pathlib.Path({str(quint_desc_pid_file)!r}).write_text("
+        f"    pathlib.Path({str(quint_desc_pid_file)!r} + '.tmp').write_text("
         "str(child.pid), encoding='utf-8')\n"
+        f"    os.replace({str(quint_desc_pid_file)!r} + '.tmp', {str(quint_desc_pid_file)!r})\n"
         f"    os.kill({parent_pid}, signal.SIGTERM)\n"
         "    time.sleep(60)\n"
         "inv = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--invariant='))\n"
@@ -1316,11 +1228,12 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
             probe.bind(("127.0.0.1", 0))
             free_ports.append(probe.getsockname()[1])
 
+    monkeypatch.setattr(verify_module, "_SERVER_POLL_INTERVAL_SECONDS", 0.005)
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "sig-cache",
         downloader=downloader,
-        process_runner=SubprocessRunner(terminate_grace_seconds=0.15),
+        process_runner=AnyioProcessRunner(terminate_grace_seconds=0.04),
         pins=pins,
         port_allocator=FakePortAllocator(free_ports),
     )
@@ -1331,35 +1244,4 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert "SIGTERM" in res.stderr
     assert "witness:counter_sig:reached_three" in res.stderr
-    for pid_path in (server_pid_file, quint_desc_pid_file):
-        assert pid_path.is_file()
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
-
-
-def test_cancellation_check_context_preserves_check_id_across_defer_and_worker_thread() -> None:
-    """Deferred cancellation keeps the active check id and non-main threads treat it as no-op."""
-    with cancellation_scope():
-        with (
-            pytest.raises(CancellationError) as exc_info,
-            cancellation_check_context("canary:counter:canary_moves"),
-            defer_cancellation(),
-        ):
-            os.kill(os.getpid(), signal.SIGHUP)
-        assert exc_info.value.signal_name == "SIGHUP"
-        assert exc_info.value.check_id == "canary:counter:canary_moves"
-        assert "SIGHUP" in str(exc_info.value)
-        assert "canary:counter:canary_moves" in str(exc_info.value)
-
-    worker_ran = False
-
-    def _worker() -> None:
-        nonlocal worker_ran
-        with cancellation_check_context("witness:counter:reached_three"):
-            worker_ran = True
-
-    thread = threading.Thread(target=_worker)
-    thread.start()
-    thread.join(timeout=5)
-    assert worker_ran
+    assert_all_gone_sync(server_pid_file, quint_desc_pid_file)

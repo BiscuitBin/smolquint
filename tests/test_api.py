@@ -3,11 +3,12 @@
 
 import importlib.metadata
 import json
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 
 # Probe runs in a fresh, isolated interpreter (`python -I`) so imports from the
 # pytest process cannot affect `sys.modules`.
@@ -34,20 +35,18 @@ CLI_ONLY = frozenset({"typer", "rich", "click"})
 
 
 @pytest.fixture(scope="module")
-def imported() -> dict[str, object]:
+async def imported() -> dict[str, object]:
     """Inspect `import smolquint` inside a fresh isolated Python process."""
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", PROBE],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = await AnyioProcessRunner().run(
+        ProcessRequest(argv=(sys.executable, "-I", "-c", PROBE))
     )
     assert result.returncode == 0, result.stderr
     report: dict[str, object] = json.loads(result.stdout)
     return report
 
 
-def test_import_smolquint_does_not_load_cli_stack(imported: dict[str, object]) -> None:
+@pytest.mark.anyio
+async def test_import_smolquint_does_not_load_cli_stack(imported: dict[str, object]) -> None:
     """`import smolquint` does not eagerly import typer, rich, or click."""
     modules = imported["modules"]
     assert isinstance(modules, list)
@@ -55,20 +54,23 @@ def test_import_smolquint_does_not_load_cli_stack(imported: dict[str, object]) -
     assert loaded == []
 
 
-def test_public_api_exports_only_version(imported: dict[str, object]) -> None:
+@pytest.mark.anyio
+async def test_public_api_exports_only_version(imported: dict[str, object]) -> None:
     """`smolquint.__all__` lists only `__version__`."""
     assert imported["all"] == ["__version__"]
     assert imported["all_type"] == "list"
 
 
-def test_version_matches_installed_metadata(imported: dict[str, object]) -> None:
+@pytest.mark.anyio
+async def test_version_matches_installed_metadata(imported: dict[str, object]) -> None:
     """`smolquint.__version__` comes from installed package metadata."""
     expected = importlib.metadata.version("smolquint")
     assert imported["version"] == imported["metadata_version"]
     assert imported["version"] == expected
 
 
-def test_package_ships_py_typed_marker(imported: dict[str, object]) -> None:
+@pytest.mark.anyio
+async def test_package_ships_py_typed_marker(imported: dict[str, object]) -> None:
     """The installed package includes a PEP 561 `py.typed` marker."""
     assert imported["has_py_typed"] is True
 

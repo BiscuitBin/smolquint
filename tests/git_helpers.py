@@ -3,8 +3,9 @@
 
 import os
 import shutil
-import subprocess
 from pathlib import Path
+
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 _ISOLATED_GIT_ENV: dict[str, str] = {
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -46,22 +47,20 @@ def isolated_git_env(
     return env
 
 
-def run_git(
+async def run_git(
     cwd: Path,
     *args: str,
     check_ok: bool = True,
     extra_env: dict[str, str] | None = None,
     strip_virtual_env: bool = False,
-) -> subprocess.CompletedProcess[str]:
+) -> ProcessResult:
     """Run Git in `cwd` with isolated config, non-interactive editor, and closed stdin."""
-    proc = subprocess.run(
-        [git_bin(), *args],
-        cwd=cwd,
-        env=isolated_git_env(extra_env, strip_virtual_env=strip_virtual_env),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(git_bin(), *args),
+            cwd=cwd,
+            env=isolated_git_env(extra_env, strip_virtual_env=strip_virtual_env),
+        )
     )
     if check_ok:
         assert proc.returncode == 0, f"git {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}"

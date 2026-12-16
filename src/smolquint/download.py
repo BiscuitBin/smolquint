@@ -1,94 +1,70 @@
 # Copyright 2026 Steven Cutting
-"""HTTPS-only downloader seam (decision 0015)."""
+"""HTTPS-only downloader seam on `httpx2` (decisions 0015, 0025)."""
 
 import ssl
-import urllib.error
-import urllib.request
-from http.client import HTTPMessage
 from pathlib import Path
-from typing import IO, Protocol
-from urllib.parse import urlparse
+from typing import Protocol
+
+import httpx2
 
 import smolquint
 from smolquint.errors import DownloadError
 
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
-DEFAULT_CHUNK_SIZE = 65_536
+MAX_REDIRECTS = 10
 
 
 class Downloader(Protocol):
     """Seam for downloading a pinned tool artifact to a local staging path."""
 
-    def download(self, url: str, destination: Path) -> None:
+    async def download(self, url: str, destination: Path) -> None:
         """Download `url` and write its raw bytes to `destination`."""
 
 
-def _require_https(url: str) -> None:
-    """Reject any URL whose scheme is not `https`."""
-    parsed = urlparse(url)
-    if parsed.scheme != "https":
-        msg = f"Refusing non-HTTPS download URL: {url!r}"
+async def _require_https(request: httpx2.Request) -> None:
+    """Refuse to send a request over anything but HTTPS; httpx2 calls this for every redirect."""
+    if request.url.scheme != "https":
+        msg = f"Refusing non-HTTPS download URL: {str(request.url)!r}"
         raise DownloadError(msg)
 
 
-class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that rejects downgrades to non-HTTPS URLs."""
-
-    def redirect_request(  # noqa: PLR0913, PLR0917  Overrides stdlib HTTPRedirectHandler.redirect_request.
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        """Ensure redirect targets remain HTTPS before delegating to stdlib."""
-        _require_https(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+def _describe_error(exc: Exception) -> str:
+    """Return a one-line description; timeouts carry no message, so fall back to the type."""
+    if isinstance(exc, httpx2.HTTPStatusError):
+        return f"HTTP {exc.response.status_code} {exc.response.reason_phrase}".rstrip()
+    return str(exc) or type(exc).__name__
 
 
-def _build_default_opener() -> urllib.request.OpenerDirector:
-    """Build an HTTPS-only urllib opener enforcing TLS 1.2 or newer."""
-    context = ssl.create_default_context()
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    return urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context),
-        HttpsOnlyRedirectHandler(),
-    )
+class HttpxDownloader:
+    """Production downloader: certificate-checked HTTPS, honouring the system's proxy settings."""
 
-
-class UrllibDownloader:
-    """Production downloader using Python stdlib HTTPS streaming with TLS 1.2+."""
-
-    def __init__(
-        self,
-        *,
-        timeout_seconds: float = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
-        chunk_size: int = DEFAULT_CHUNK_SIZE,
-        opener: urllib.request.OpenerDirector | None = None,
-    ) -> None:
-        """Configure download timeout, streaming chunk size, and optional opener."""
+    def __init__(self, *, timeout_seconds: float = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS) -> None:
+        """Configure how long any single connect, read, or write may stall."""
         self._timeout_seconds = timeout_seconds
-        self._chunk_size = chunk_size
-        self._opener = _build_default_opener() if opener is None else opener
 
-    def download(self, url: str, destination: Path) -> None:
-        """Stream `url` over HTTPS into `destination`, wrapping failures in DownloadError."""
-        _require_https(url)
-        request = urllib.request.Request(  # noqa: S310  Scheme validated as https immediately above.
-            url,
-            headers={"User-Agent": f"smolquint/{smolquint.__version__}"},
-        )
+    async def download(self, url: str, destination: Path) -> None:
+        """Stream `url` into `destination`, which callers must treat as partial on failure."""
         try:
-            with (
-                self._opener.open(request, timeout=self._timeout_seconds) as response,
-                destination.open("wb") as out_fh,
+            async with (
+                httpx2.AsyncClient(
+                    verify=ssl.create_default_context(),
+                    timeout=self._timeout_seconds,
+                    follow_redirects=True,
+                    max_redirects=MAX_REDIRECTS,
+                    event_hooks={"request": [_require_https]},
+                    headers={
+                        "User-Agent": f"smolquint/{smolquint.__version__}",
+                        # Checksums cover the published bytes, so never ask for an encoding.
+                        "Accept-Encoding": "identity",
+                    },
+                ) as client,
+                client.stream("GET", url) as response,
             ):
-                while chunk := response.read(self._chunk_size):
-                    out_fh.write(chunk)
-        except DownloadError:
-            raise
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            msg = f"Failed to download {url}: {exc}"
+                response.raise_for_status()
+                with destination.open("wb") as file:
+                    async for chunk in response.aiter_raw():
+                        file.write(chunk)
+        # httpx2 raises ImportError for a SOCKS proxy and ValueError for an unknown proxy scheme.
+        except (httpx2.HTTPError, httpx2.InvalidURL, ImportError, ValueError, OSError) as exc:
+            msg = f"Failed to download {url}: {_describe_error(exc)}"
             raise DownloadError(msg) from exc

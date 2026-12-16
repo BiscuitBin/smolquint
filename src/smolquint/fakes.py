@@ -1,14 +1,23 @@
 # Copyright 2026 Steven Cutting
 """In-memory fakes for Downloader, ProcessRunner, and PortAllocator seams (decision 0015)."""
 
+import contextlib
+import inspect
 import signal
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import anyio
+import anyio.lowlevel
+
 from smolquint.capabilities import VirtualizationStatus
 from smolquint.errors import DownloadError
-from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
+from smolquint.process import (
+    ManagedProcess,
+    ProcessRequest,
+    ProcessResult,
+)
 
 
 @dataclass(frozen=True)
@@ -20,72 +29,36 @@ class DownloadCall:
 
 
 class FakeDownloader:
-    """In-memory Downloader fake backed by URL payloads and optional scripted errors."""
+    """In-memory async Downloader fake backed by URL payloads and optional scripted errors."""
 
     def __init__(
         self,
         payloads: Mapping[str, bytes] | None = None,
         *,
         errors: Mapping[str, Exception] | None = None,
+        handler: Callable[[str, Path], Awaitable[None] | None] | None = None,
     ) -> None:
-        """Configure canned URL payloads and optional exceptions per URL."""
+        """Configure canned URL payloads, optional errors per URL, or an async/sync handler."""
         self._payloads: dict[str, bytes] = {} if payloads is None else dict(payloads)
         self._errors: dict[str, Exception] = {} if errors is None else dict(errors)
+        self._handler = handler
         self.calls: list[DownloadCall] = []
 
-    def download(self, url: str, destination: Path) -> None:
+    async def download(self, url: str, destination: Path) -> None:
         """Record the call and write the canned payload or raise the configured error."""
+        await anyio.lowlevel.checkpoint()
         self.calls.append(DownloadCall(url=url, destination=destination))
+        if self._handler is not None:
+            result = self._handler(url, destination)
+            if inspect.isawaitable(result):
+                await result
+            return
         if url in self._errors:
             raise self._errors[url]
         if url not in self._payloads:
             msg = f"Unexpected download URL in FakeDownloader: {url}"
             raise DownloadError(msg)
-        destination.write_bytes(self._payloads[url])
-
-
-class FakeManagedProcess:
-    """In-memory ManagedProcess fake simulating owned TCP ports and teardown."""
-
-    def __init__(
-        self,
-        *,
-        owned_ports: set[int] | None = None,
-        exit_result: ProcessResult | None = None,
-        pid: int = 10_000,
-    ) -> None:
-        """Configure owned listener ports, optional immediate exit result, and synthetic PID."""
-        self._owned_ports: set[int] = set() if owned_ports is None else set(owned_ports)
-        self._exit_result = exit_result
-        self._pid = pid
-        self.terminated = False
-
-    @property
-    def pid(self) -> int:
-        """Return the synthetic PID for this fake managed process."""
-        return self._pid
-
-    def poll(self) -> int | None:
-        """Return the exit code once exited or terminated, otherwise None."""
-        if self._exit_result is not None:
-            return self._exit_result.returncode
-        if self.terminated:
-            return -signal.SIGTERM
-        return None
-
-    def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
-        """Return True iff this live fake process owns `port`."""
-        del timeout_seconds
-        if self.terminated or self._exit_result is not None:
-            return False
-        return port in self._owned_ports
-
-    def terminate(self) -> ProcessResult:
-        """Mark the fake process terminated and return its exit result."""
-        self.terminated = True
-        if self._exit_result is not None:
-            return self._exit_result
-        return ProcessResult(returncode=-signal.SIGTERM, stdout="", stderr="")
+        destination.write_bytes(self._payloads[url])  # noqa: ASYNC240  In-memory test fake bytes.
 
 
 def _extract_port_flag(argv: tuple[str, ...]) -> set[int]:
@@ -98,34 +71,118 @@ def _extract_port_flag(argv: tuple[str, ...]) -> set[int]:
     return set()
 
 
-class FakeProcessRunner:
-    """In-memory ProcessRunner fake that records requests and delegates to handlers."""
+class FakeManagedProcess:
+    """In-memory ManagedProcess fake with owned ports and a scripted or awaited exit."""
 
     def __init__(
         self,
-        handler: Callable[[ProcessRequest], ProcessResult] | None = None,
+        *,
+        owned_ports: set[int] | None = None,
+        exit_result: ProcessResult | None = None,
+        pid: int = 10_000,
+        wait_handler: Callable[["FakeManagedProcess"], Awaitable[ProcessResult]] | None = None,
+    ) -> None:
+        """Configure owned listener ports, an optional exit result or wait hook, and the PID."""
+        self._owned_ports: set[int] = set() if owned_ports is None else set(owned_ports)
+        self._exit_result = exit_result
+        self._pid = pid
+        self._wait_handler = wait_handler
+        self._exited = anyio.Event()
+        self.terminated = False
+        self.signals: list[int] = []
+
+    @property
+    def pid(self) -> int:
+        """Return the synthetic PID for this fake managed process."""
+        return self._pid
+
+    @property
+    def returncode(self) -> int | None:
+        """Return the exit code once exited or terminated, otherwise None."""
+        return None if self._exit_result is None else self._exit_result.returncode
+
+    def finish(self, result: ProcessResult) -> None:
+        """Exit with `result`, unless this fake process has already exited."""
+        if self._exit_result is None:
+            self._exit_result = result
+        self._exited.set()
+
+    async def wait(self) -> int:
+        """Wait until this fake process exits and return its exit code."""
+        await anyio.lowlevel.checkpoint()
+        if self._exit_result is None and self._wait_handler is not None:
+            self.finish(await self._wait_handler(self))
+        if self._exit_result is None:
+            await self._exited.wait()
+        assert self._exit_result is not None  # noqa: S101  `finish` sets it before the event.
+        return self._exit_result.returncode
+
+    def send_signal(self, sig: signal.Signals | int) -> None:
+        """Record `sig` if this fake process is still running."""
+        if self._exit_result is None:
+            self.signals.append(int(sig))
+
+    async def owns_tcp_port(self, port: int) -> bool:
+        """Return True iff this fake process is running and owns `port`."""
+        await anyio.lowlevel.checkpoint()
+        return self._exit_result is None and port in self._owned_ports
+
+    async def terminate(self) -> ProcessResult:
+        """Stop the fake process if it is still running and return its exit result."""
+        await anyio.lowlevel.checkpoint()
+        self.terminated = True
+        self.finish(ProcessResult(returncode=-signal.SIGTERM, stdout="", stderr=""))
+        assert self._exit_result is not None  # noqa: S101  Set by `finish`.
+        return self._exit_result
+
+
+class FakeProcessRunner:
+    """In-memory ProcessRunner fake recording calls and terminating processes on scope exit."""
+
+    def __init__(
+        self,
+        handler: (
+            Callable[[ProcessRequest], ProcessResult | Awaitable[ProcessResult]] | None
+        ) = None,
         *,
         start_handler: Callable[[ProcessRequest], ManagedProcess] | None = None,
     ) -> None:
-        """Configure optional run/start handlers; defaults succeed and own `--port=<N>`."""
+        """Configure optional handlers producing `run` results and `start` processes."""
         self._handler = handler
         self._start_handler = start_handler
         self.calls: list[ProcessRequest] = []
         self.started_calls: list[ProcessRequest] = []
+        self.started_processes: list[ManagedProcess] = []
 
-    def run(self, request: ProcessRequest) -> ProcessResult:
-        """Record `request` and return the handler's ProcessResult."""
+    async def run(self, request: ProcessRequest) -> ProcessResult:
+        """Record `request` and return the handler's result, timing out an async handler."""
+        await anyio.lowlevel.checkpoint()
         self.calls.append(request)
         if self._handler is None:
             return ProcessResult(returncode=0, stdout="", stderr="")
-        return self._handler(request)
+        outcome = self._handler(request)
+        if not inspect.isawaitable(outcome):
+            return outcome
+        with anyio.move_on_after(request.timeout_seconds):
+            return await outcome
+        return ProcessResult(returncode=-signal.SIGTERM, stdout="", stderr="", timed_out=True)
 
-    def start(self, request: ProcessRequest) -> ManagedProcess:
-        """Record `request` and return a ManagedProcess handle."""
+    @contextlib.asynccontextmanager
+    async def start(self, request: ProcessRequest) -> AsyncIterator[ManagedProcess]:
+        """Record `request` and yield a fake process that is terminated on scope exit."""
+        await anyio.lowlevel.checkpoint()
         self.started_calls.append(request)
-        if self._start_handler is not None:
-            return self._start_handler(request)
-        return FakeManagedProcess(owned_ports=_extract_port_flag(request.argv))
+        proc: ManagedProcess = (
+            FakeManagedProcess(owned_ports=_extract_port_flag(request.argv))
+            if self._start_handler is None
+            else self._start_handler(request)
+        )
+        self.started_processes.append(proc)
+        try:
+            yield proc
+        finally:
+            with anyio.CancelScope(shield=True):
+                await proc.terminate()
 
 
 class FakePortAllocator:
@@ -173,8 +230,9 @@ class FakeVirtualizationProbe:
         )
         self.calls: list[str] = []
 
-    def probe(self, *, system: str) -> VirtualizationStatus:
+    async def probe(self, *, system: str) -> VirtualizationStatus:
         """Record the probed OS name and return the scripted VirtualizationStatus."""
+        await anyio.lowlevel.checkpoint()
         self.calls.append(system)
         return VirtualizationStatus(available=self._available, detail=self._detail)
 

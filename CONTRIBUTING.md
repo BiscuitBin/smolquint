@@ -95,6 +95,10 @@ git worktree remove ../smolquint-<name>
 - **Releases:** Versioning, PyPI publishing, and failure recovery are documented in [docs/releasing.md](docs/releasing.md) and tracked in [CHANGELOG.md](CHANGELOG.md).
 - **Agent instructions:** Coding-agent rules live in [AGENTS.md](AGENTS.md).
 
+### Structured concurrency
+
+Processes, signals, waiting, locks, and downloads run on AnyIO, following [decision 0024](docs/decisions/0024-structured-concurrency-on-anyio.md) and [decision 0025](docs/decisions/0025-httpx2-downloader-and-async-cache.md). Ruff rejects APIs that bypass it, such as `subprocess`, `asyncio`, and `threading`. Tests that need a real process or a real `smolquint` command use [tests/process_helpers.py](tests/process_helpers.py).
+
 ## License
 
 Contributions are licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).

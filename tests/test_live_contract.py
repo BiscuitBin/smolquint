@@ -3,8 +3,8 @@
 
 import json
 import re
-import subprocess
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
@@ -176,6 +176,16 @@ def test_live_verify_fixture_has_holding_and_violated_instances() -> None:
     assert cfg.verify.instances[0].witnesses
 
 
+@dataclass(frozen=True)
+class _FakeCompletedProcess:
+    """Minimal CompletedProcess stand-in returned by `_FakeLiveSmokeRunner`."""
+
+    args: list[str]
+    returncode: int
+    stdout: str
+    stderr: str
+
+
 class _FakeLiveSmokeRunner:
     """Fake `subprocess.run` driving `scripts/live_smoke.py` completely offline."""
 
@@ -197,8 +207,8 @@ class _FakeLiveSmokeRunner:
         returncode: int = 0,
         stdout: str = "",
         stderr: str = "",
-    ) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
+    ) -> _FakeCompletedProcess:
+        return _FakeCompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
 
     def __call__(
         self,
@@ -207,7 +217,7 @@ class _FakeLiveSmokeRunner:
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
         **_kwargs: object,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> _FakeCompletedProcess:
         exe_name = Path(cmd[0]).name
         if exe_name == "pgrep":
             return self._completed(cmd, returncode=1)
@@ -246,7 +256,7 @@ class _FakeLiveSmokeRunner:
         *,
         cwd: Path,
         env: dict[str, str],
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> _FakeCompletedProcess:
         subcommand = subargs[0]
         if subcommand == "init":
             return self._handle_init(cmd, cwd)
@@ -267,7 +277,7 @@ class _FakeLiveSmokeRunner:
         msg = f"unexpected smolquint subcommand: {subargs!r}"
         raise AssertionError(msg)
 
-    def _handle_init(self, cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    def _handle_init(self, cmd: list[str], cwd: Path) -> _FakeCompletedProcess:
         config_path = cwd / "smolquint.toml"
         if config_path.exists():
             return self._completed(cmd, returncode=1, stderr="smolquint.toml already exists\n")
@@ -292,7 +302,7 @@ class _FakeLiveSmokeRunner:
         cmd: list[str],
         cwd: Path,
         env: dict[str, str],
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> _FakeCompletedProcess:
         cache_dir = Path(env["SMOLQUINT_CACHE_DIR"])
         has_quint = any(cache_dir.rglob("quint"))
         offline = env.get("HTTP_PROXY") == "http://127.0.0.1:1"
@@ -328,7 +338,7 @@ class _FakeLiveSmokeRunner:
         self,
         cmd: list[str],
         quint_args: list[str],
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> _FakeCompletedProcess:
         if quint_args == ["--version"]:
             return self._completed(cmd, stdout="0.35.0\n")
         if quint_args[0] == "test":
@@ -342,7 +352,7 @@ class _FakeLiveSmokeRunner:
         self,
         cmd: list[str],
         verify_args: list[str],
-    ) -> subprocess.CompletedProcess[str] | None:
+    ) -> _FakeCompletedProcess | None:
         if verify_args and verify_args[0] == "join":
             receipts = verify_args[1:]
             self.verify_join_calls.append(len(receipts))
@@ -375,7 +385,7 @@ class _FakeLiveSmokeRunner:
         verify_args: list[str],
         cwd: Path,
         env: dict[str, str],
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> _FakeCompletedProcess:
         split_result = self._handle_verify_split_or_join(cmd, verify_args)
         if split_result is not None:
             return split_result
