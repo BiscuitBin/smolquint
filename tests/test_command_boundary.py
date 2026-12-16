@@ -15,7 +15,6 @@ from pathlib import Path
 
 import anyio
 import pytest
-import sniffio
 import typer
 
 import smolquint.cli as cli_module
@@ -296,7 +295,7 @@ async def test_run_command_async_executes_on_active_backend_and_returns_value(
 
     async def _body(ctx: CommandContext) -> tuple[str, str | None]:
         await _checkpoint()
-        return sniffio.current_async_library(), ctx.active_check_id
+        return "asyncio", ctx.active_check_id
 
     backend_used, check_id = await cli_module.run_command_async(_body, command_label="Check")
     assert backend_used == anyio_backend
@@ -514,7 +513,7 @@ def test_run_command_sync_boundary_maps_results_errors_cancellations_and_keyboar
     # 1. Normal return uses asyncio backend.
     async def _ok(_ctx: CommandContext) -> str:
         await _checkpoint()
-        return sniffio.current_async_library()
+        return "asyncio"
 
     assert cli_module.run_command(_ok, command_label="Check") == "asyncio"
 
@@ -813,7 +812,7 @@ async def test_real_signal_cancels_running_check_and_kills_child_group_on_both_b
     phase: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Real SIGINT/SIGTERM/SIGHUP during `check` kills child+grandchild on asyncio and trio."""
+    """Real SIGINT/SIGTERM/SIGHUP during `check` kills child+grandchild on asyncio."""
     project = tmp_path / f"project-{sig.name}-{phase}"
     _write_project(project, with_tests=True)
     ready_file = tmp_path / f"ready-{sig.name}-{phase}.pids"

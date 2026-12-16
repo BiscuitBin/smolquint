@@ -75,7 +75,6 @@ DEV_ONLY_MODULES = (
     "mypy",
     "ruff",
     "coverage",
-    "trio",
     "respx",
     "pytest_httpx2",
 )

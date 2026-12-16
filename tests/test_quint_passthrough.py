@@ -399,7 +399,7 @@ async def test_real_signal_forwarded_to_untrapped_child_group_exits_128_plus_sig
     tmp_path: Path,
     sig: signal.Signals,
 ) -> None:
-    """Real SIGINT/SIGTERM/SIGHUP forwards to child group and returns 128+sig on asyncio/trio."""
+    """Real SIGINT/SIGTERM/SIGHUP forwards to child group and returns 128+sig."""
     project = tmp_path / f"sig-untrapped-{sig.name}"
     project.mkdir()
     ready_file = tmp_path / f"ready-untrapped-{sig.name}.pids"

@@ -419,7 +419,7 @@ async def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
 @pytest.mark.parametrize(
     ("injected_req", "expected_name"),
     [
-        ("trio>=0.35.0", "trio"),
+        ("respx>=0.23.1", "respx"),
         ("pytest-httpx2==1.0.0", "pytest-httpx2"),
     ],
 )
