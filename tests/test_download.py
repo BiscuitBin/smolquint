@@ -1,480 +1,275 @@
 # Copyright 2026 Steven Cutting
-"""Offline tests for the async `httpx2` downloader seam and async `FakeDownloader`."""
+"""Tests for the HTTPS-only downloader and its in-memory fake."""
 
-import contextlib
-import math
 import os
-import select
+import signal
 import ssl
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
+import anyio.abc
+import anyio.lowlevel
 import httpx2
 import pytest
 import respx
+from anyio.streams.tls import TLSListener
 
 import smolquint
-from smolquint.download import HttpxDownloader, _require_https_request, build_ssl_context
+from process_helpers import cli_request, wait_for_file
+from smolquint.download import MAX_REDIRECTS, HttpxDownloader
 from smolquint.errors import DownloadError
 from smolquint.fakes import DownloadCall, FakeDownloader
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 
-EXPECTED_REDIRECT_CALLS = 2
-SMALL_CHUNK_SIZE = 16
+pytestmark = pytest.mark.anyio
 
-
-async def _checkpoint() -> None:
-    """Yield one cancellation checkpoint without importing forbidden `anyio.lowlevel`."""
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
+URL = "https://downloads.example/tool"
+PAYLOAD = b"tool-bytes"
 
 
-def _dir_names(path: Path) -> list[str]:
-    """Return sorted directory entry names synchronously."""
-    return sorted(entry.name for entry in path.iterdir())
-
-
-def _write_bytes(path: Path, data: bytes) -> None:
-    """Write small test fixture bytes synchronously."""
-    path.write_bytes(data)
-
-
-def _open_fd_count() -> int:
-    """Return the number of currently open file descriptors in this process (Linux/macOS)."""
-    for fd_dir in (Path("/proc/self/fd"), Path("/dev/fd")):
-        if fd_dir.is_dir():
-            return len(list(fd_dir.iterdir()))
-    msg = "Neither /proc/self/fd nor /dev/fd exists on this platform"
-    raise RuntimeError(msg)
-
-
-def _wait_fd_byte(fd: int, timeout_seconds: float = 5.0) -> None:
-    ready, _, _ = select.select([fd], [], [], timeout_seconds)
-    if not ready:
-        msg = f"Timed out waiting for readiness byte on fd {fd}"
-        raise TimeoutError(msg)
-    os.read(fd, 1)
-
-
-def test_build_ssl_context_enforces_tls_1_2_and_certificate_verification() -> None:
-    """The downloader SSL context requires TLS 1.2 or newer and strict certificate checks."""
-    ctx = build_ssl_context()
-    assert isinstance(ctx, ssl.SSLContext)
-    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
-    assert ctx.verify_mode == ssl.CERT_REQUIRED
-    assert ctx.check_hostname is True
+@pytest.fixture(autouse=True)
+def _no_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's proxy variables out of these tests."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"timeout_seconds": 0}, "timeout_seconds"),
-        ({"timeout_seconds": -1.0}, "timeout_seconds"),
-        ({"timeout_seconds": math.inf}, "timeout_seconds"),
-        ({"timeout_seconds": math.nan}, "timeout_seconds"),
-        ({"timeout_seconds": True}, "timeout_seconds"),
-        ({"chunk_size": 0}, "chunk_size"),
-        ({"chunk_size": -8}, "chunk_size"),
-        ({"chunk_size": True}, "chunk_size"),
-        ({"thread_limiter_tokens": 0}, "thread_limiter_tokens"),
-        ({"thread_limiter_tokens": False}, "thread_limiter_tokens"),
-    ],
+    "url", ["http://downloads.example/tool", "file:///etc/passwd", "ftp://x.example/a", "/tool"]
 )
-def test_httpx_downloader_rejects_invalid_configuration(
-    kwargs: dict[str, object],
-    match: str,
+async def test_non_https_urls_are_refused(
+    tmp_path: Path, httpx2_mock: respx.Router, url: str
 ) -> None:
-    """Invalid timeout, chunk size, or limiter token counts raise ValueError."""
-    with pytest.raises(ValueError, match=match):
-        HttpxDownloader(**kwargs)  # type: ignore[arg-type]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "bad_url",
-    [
-        "http://example.invalid/tool",
-        "file:///etc/passwd",
-        "ftp://example.invalid/tool",
-        "/relative/path",
-        "",
-    ],
-)
-async def test_httpx_downloader_rejects_non_https_urls(
-    tmp_path: Path,
-    httpx2_mock: respx.Router,
-    bad_url: str,
-) -> None:
-    """`HttpxDownloader` refuses any URL whose scheme is not `https` without network I/O."""
-    dest = tmp_path / "out.bin"
-    downloader = HttpxDownloader()
-
-    with pytest.raises(DownloadError, match="HTTPS"):
-        await downloader.download(bad_url, dest)
-
-    assert not dest.exists()
-    assert _dir_names(tmp_path) == []
+    """Nothing is sent for a URL that is not HTTPS."""
+    with pytest.raises(DownloadError, match="Refusing non-HTTPS"):
+        await HttpxDownloader().download(url, tmp_path / "out")
     assert len(httpx2_mock.calls) == 0
 
 
-@pytest.mark.anyio
-async def test_require_https_request_hook_rejects_non_https_and_allows_https() -> None:
-    """The outbound request event hook refuses non-HTTPS requests as defense in depth."""
-    await _require_https_request(httpx2.Request("GET", "https://downloads.example.invalid/ok"))
-    with pytest.raises(DownloadError, match="HTTPS"):
-        await _require_https_request(httpx2.Request("GET", "http://downloads.example.invalid/bad"))
-
-
-@pytest.mark.anyio
-async def test_httpx_downloader_streams_chunks_and_sets_user_agent(
-    tmp_path: Path,
-    httpx2_mock: respx.Router,
+@pytest.mark.parametrize(
+    "location", ["http://plain.example/tool", "ftp://plain.example/tool", "file:///etc/passwd"]
+)
+async def test_redirects_away_from_https_are_refused(
+    tmp_path: Path, httpx2_mock: respx.Router, location: str
 ) -> None:
-    """`HttpxDownloader` streams chunks to a temp file, publishes atomically, and sets UA."""
-    chunks = [b"chunk-one-0123456789", b"", b"chunk-two-abcdefghij", b"tail"]
-    expected = b"".join(chunks)
+    """A downgrade is refused on any hop, before the insecure target is contacted."""
+    hop = "https://hop.example/tool"
+    httpx2_mock.get(URL).respond(302, headers={"Location": hop})
+    httpx2_mock.get(hop).respond(302, headers={"Location": location})
+    with pytest.raises(DownloadError, match="Refusing non-HTTPS"):
+        await HttpxDownloader().download(URL, tmp_path / "out")
+    assert [str(call.request.url) for call in httpx2_mock.calls] == [URL, hop]
+    assert not (tmp_path / "out").exists()
+
+
+async def test_published_bytes_are_saved_unchanged_after_a_redirect(
+    tmp_path: Path, httpx2_mock: respx.Router
+) -> None:
+    """HTTPS redirects are followed, and a `Content-Encoding` never alters the saved bytes."""
 
     async def _body() -> AsyncIterator[bytes]:
-        for piece in chunks:
-            await _checkpoint()
-            yield piece
+        await anyio.lowlevel.checkpoint()
+        yield PAYLOAD
 
-    route = httpx2_mock.get("https://downloads.example.invalid/tool.bin").respond(
-        200,
-        content=_body(),
+    httpx2_mock.get(URL).respond(302, headers={"Location": "/moved"})
+    moved = httpx2_mock.get("https://downloads.example/moved").respond(
+        200, headers={"Content-Encoding": "gzip"}, content=_body()
     )
-
-    dest = tmp_path / "tool.bin"
-    downloader = HttpxDownloader(chunk_size=SMALL_CHUNK_SIZE)
-    await downloader.download("https://downloads.example.invalid/tool.bin", dest)
-
-    assert route.called
-    assert len(route.calls) == 1
-    sent_ua = route.calls[0].request.headers["user-agent"]
-    assert sent_ua == f"smolquint/{smolquint.__version__}"
-    assert dest.read_bytes() == expected
-    assert _dir_names(tmp_path) == ["tool.bin"]
-
-    # Empty 200 payload publishes an empty regular file cleanly with no leftover temp file.
-    httpx2_mock.get("https://downloads.example.invalid/empty.bin").respond(200, content=b"")
-    empty_dest = tmp_path / "empty.bin"
-    await downloader.download("https://downloads.example.invalid/empty.bin", empty_dest)
-    assert empty_dest.read_bytes() == b""
-    assert _dir_names(tmp_path) == ["empty.bin", "tool.bin"]
+    await HttpxDownloader().download(URL, tmp_path / "out")
+    assert (tmp_path / "out").read_bytes() == PAYLOAD
+    headers = moved.calls[0].request.headers
+    assert headers["User-Agent"] == f"smolquint/{smolquint.__version__}"
+    assert headers["Accept-Encoding"] == "identity"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("location", "final_url"),
+    ("failure", "detail"),
     [
-        (
-            "https://cdn.example.invalid/assets/tool.bin",
-            "https://cdn.example.invalid/assets/tool.bin",
-        ),
-        ("/assets/tool.bin", "https://downloads.example.invalid/assets/tool.bin"),
-        ("//cdn.example.invalid/assets/tool.bin", "https://cdn.example.invalid/assets/tool.bin"),
+        ((404, ""), "HTTP 404 Not Found"),
+        (httpx2.ConnectError("network unreachable"), "network unreachable"),
+        (httpx2.ReadTimeout(""), "ReadTimeout"),
+        ((302, URL), "redirects"),
+        ((302, "https://[::1"), "location"),
     ],
 )
-async def test_httpx_downloader_follows_https_redirects(
+async def test_failures_become_download_errors(
     tmp_path: Path,
     httpx2_mock: respx.Router,
-    location: str,
-    final_url: str,
+    failure: tuple[int, str] | httpx2.HTTPError,
+    detail: str,
 ) -> None:
-    """HTTPS-to-HTTPS (absolute, relative, and protocol-relative) redirects are followed."""
-    payload = b"redirected-binary-bytes"
-    start_route = httpx2_mock.get("https://downloads.example.invalid/start").respond(
-        302,
-        headers={"Location": location},
+    """HTTP, network, timeout, and redirect failures name the URL and the cause on one line."""
+    route = httpx2_mock.get(URL)
+    if isinstance(failure, tuple):
+        status, location = failure
+        route.respond(status, headers={"Location": location})
+    else:
+        route.mock(side_effect=failure)
+    with pytest.raises(DownloadError, match=detail) as caught:
+        await HttpxDownloader().download(URL, tmp_path / "out")
+    assert str(caught.value).startswith(f"Failed to download {URL}: ")
+    assert "\n" not in str(caught.value)
+    assert len(httpx2_mock.calls) <= MAX_REDIRECTS + 1
+
+
+async def test_unwritable_destination_is_a_download_error(
+    tmp_path: Path, httpx2_mock: respx.Router
+) -> None:
+    """A filesystem failure is reported like any other failed download."""
+    httpx2_mock.get(URL).respond(200, content=PAYLOAD)
+    with pytest.raises(DownloadError, match="No such file"):
+        await HttpxDownloader().download(URL, tmp_path / "missing" / "out")
+
+
+def _port(listener: anyio.TypedAttributeProvider) -> int:
+    """Return the port a loopback listener is bound to."""
+    port: int = listener.extra(anyio.abc.SocketAttribute.local_port)  # noqa: S610  Not Django.
+    return port
+
+
+@asynccontextmanager
+async def _https_server(directory: Path) -> AsyncIterator[tuple[str, Path]]:
+    """Serve PAYLOAD on loopback with a fresh self-signed certificate; yield its URL and CA."""
+    cert, key, config = (directory / name for name in ("cert.pem", "key.pem", "openssl.cnf"))
+    config.write_text(
+        "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = extensions\n"
+        "[name]\nCN = localhost\n"
+        "[extensions]\nsubjectAltName = IP:127.0.0.1\nbasicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,digitalSignature,keyCertSign\n"
     )
-    final_route = httpx2_mock.get(final_url).respond(200, content=payload)
-
-    dest = tmp_path / "redirected.bin"
-    downloader = HttpxDownloader()
-    await downloader.download("https://downloads.example.invalid/start", dest)
-
-    assert start_route.called
-    assert final_route.called
-    assert len(httpx2_mock.calls) == EXPECTED_REDIRECT_CALLS
-    assert dest.read_bytes() == payload
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "bad_location",
-    [
-        "http://insecure.example.invalid/tool.bin",
-        "HTTP://insecure.example.invalid/tool.bin",
-        "ftp://files.example.invalid/tool.bin",
-        "file:///etc/passwd",
-        "http:///no-host-downgrade",
-    ],
-)
-async def test_httpx_downloader_rejects_non_https_redirects_before_connecting(
-    tmp_path: Path,
-    httpx2_mock: respx.Router,
-    bad_location: str,
-) -> None:
-    """Redirects targeting non-HTTPS URLs raise DownloadError without contacting target."""
-    httpx2_mock.get("https://downloads.example.invalid/start").respond(
-        302,
-        headers={"Location": bad_location},
+    command = "openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1"
+    created = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(
+                *command.split(),
+                *("-config", str(config), "-keyout", str(key), "-out", str(cert)),
+            )
+        )
     )
+    assert created.returncode == 0, created.stderr
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
 
-    dest = tmp_path / "blocked.bin"
-    downloader = HttpxDownloader()
-    with pytest.raises(DownloadError, match="HTTPS"):
-        await downloader.download("https://downloads.example.invalid/start", dest)
+    async def _respond(stream: anyio.abc.ByteStream) -> None:
+        async with stream:
+            await stream.receive()
+            await stream.send(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s"
+                % (len(PAYLOAD), PAYLOAD)
+            )
 
-    assert len(httpx2_mock.calls) == 1
-    assert str(httpx2_mock.calls[0].request.url) == "https://downloads.example.invalid/start"
-    assert not dest.exists()
-    assert _dir_names(tmp_path) == []
+    listener = await anyio.create_tcp_listener(local_host="127.0.0.1")
+    port = _port(listener)
+    # `standard_compatible=False`: the client may close without a TLS shutdown.
+    tls_listener = TLSListener(listener, context, standard_compatible=False)
+    async with tls_listener, anyio.create_task_group() as tg:
+        tg.start_soon(tls_listener.serve, _respond)
+        yield f"https://127.0.0.1:{port}/tool", cert
+        tg.cancel_scope.cancel()
 
 
-@pytest.mark.anyio
-async def test_httpx_downloader_wraps_http_status_network_redirect_and_os_errors(
-    tmp_path: Path,
-    httpx2_mock: respx.Router,
+async def test_server_certificates_are_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """HTTP errors, transport errors, bad locations, and filesystem OSErrors -> DownloadError."""
-    downloader = HttpxDownloader()
-
-    # 1. HTTP 404 status error.
-    httpx2_mock.get("https://downloads.example.invalid/missing").respond(404, text="not found")
-    with pytest.raises(DownloadError, match="404"):
-        await downloader.download(
-            "https://downloads.example.invalid/missing",
-            tmp_path / "missing.bin",
-        )
-
-    # 2. Transport connect error.
-    httpx2_mock.get("https://downloads.example.invalid/offline").mock(
-        side_effect=httpx2.ConnectError("network unreachable")
-    )
-    with pytest.raises(DownloadError, match="network unreachable"):
-        await downloader.download(
-            "https://downloads.example.invalid/offline",
-            tmp_path / "offline.bin",
-        )
-
-    # 3. Invalid redirect Location header.
-    httpx2_mock.get("https://downloads.example.invalid/bad-loc").respond(
-        302,
-        headers={"Location": "https://[::1"},
-    )
-    with pytest.raises(DownloadError, match="Invalid redirect URL"):
-        await downloader.download(
-            "https://downloads.example.invalid/bad-loc",
-            tmp_path / "badloc.bin",
-        )
-
-    # 4. Unwritable destination parent (mkstemp OSError).
-    httpx2_mock.get("https://downloads.example.invalid/ok").respond(200, content=b"ok-bytes")
-    with pytest.raises(DownloadError, match="Failed to download"):
-        await downloader.download(
-            "https://downloads.example.invalid/ok",
-            tmp_path / "no-such-parent" / "out.bin",
-        )
-
-    # 5. Atomic replace failure (destination is an existing directory) cleans up temp file.
-    dir_dest = tmp_path / "existing-dir"
-    dir_dest.mkdir()
-    httpx2_mock.get("https://downloads.example.invalid/dir-collide").respond(200, content=b"data")
-    with pytest.raises(DownloadError, match="Failed to download"):
-        await downloader.download(
-            "https://downloads.example.invalid/dir-collide",
-            dir_dest,
-        )
-
-    assert _dir_names(tmp_path) == ["existing-dir"]
+    """A certificate is accepted only if `SSL_CERT_FILE` or the system trusts it."""
+    async with _https_server(tmp_path) as (url, ca_file):
+        with pytest.raises(DownloadError, match="CERTIFICATE_VERIFY_FAILED"):
+            await HttpxDownloader().download(url, tmp_path / "out")
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+        await HttpxDownloader().download(url, tmp_path / "out")
+    assert (tmp_path / "out").read_bytes() == PAYLOAD
 
 
-@pytest.mark.anyio
-async def test_httpx_downloader_cancel_mid_download_closes_stream_and_leaves_no_partial_file(
-    tmp_path: Path,
-    httpx2_mock: respx.Router,
+async def test_proxy_variables_are_honoured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cancelling mid-download closes stream and temp FD and leaves zero files behind."""
-    first_chunk_written = anyio.Event()
-    stream_closed = False
+    """`HTTPS_PROXY` routes downloads, `NO_PROXY` exempts hosts, and SOCKS is refused clearly."""
+    requests: list[bytes] = []
 
-    async def _slow_stream() -> AsyncIterator[bytes]:
-        nonlocal stream_closed
-        try:
-            yield b"A" * SMALL_CHUNK_SIZE
-            first_chunk_written.set()
-            await anyio.sleep(60)
-            yield b"B" * SMALL_CHUNK_SIZE
-        finally:
-            stream_closed = True
+    async def _refuse(stream: anyio.abc.SocketStream) -> None:
+        async with stream:
+            requests.append(await stream.receive())
+            await stream.send(b"HTTP/1.1 403 Proxy Says No\r\n\r\n")
 
-    httpx2_mock.get("https://downloads.example.invalid/slow.bin").respond(
-        200,
-        content=_slow_stream(),
-    )
+    async with (
+        await anyio.create_tcp_listener(local_host="127.0.0.1") as proxy,
+        anyio.create_task_group() as tg,
+    ):
+        tg.start_soon(proxy.serve, _refuse)
+        port = _port(proxy)
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
+        with pytest.raises(DownloadError, match="Proxy Says No"):
+            await HttpxDownloader().download(URL, tmp_path / "out")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        with pytest.raises(DownloadError):
+            await HttpxDownloader().download("https://127.0.0.1:1/tool", tmp_path / "out")
+        tg.cancel_scope.cancel()
+    assert [request.split(b"\r\n")[0] for request in requests] == [
+        b"CONNECT downloads.example:443 HTTP/1.1"
+    ]
 
-    dest = tmp_path / "slow.bin"
-    downloader = HttpxDownloader(chunk_size=SMALL_CHUNK_SIZE)
-    fds_before = _open_fd_count()
-    cancelled = False
-
-    async def _download_task() -> None:
-        nonlocal cancelled
-        try:
-            await downloader.download("https://downloads.example.invalid/slow.bin", dest)
-        except anyio.get_cancelled_exc_class():
-            cancelled = True
-            raise
-
-    async with anyio.create_task_group() as tg:
-        with anyio.CancelScope() as dl_scope:
-
-            async def _cancel_after_first_chunk() -> None:
-                await first_chunk_written.wait()
-                await anyio.sleep(0.01)
-                dl_scope.cancel()
-
-            tg.start_soon(_cancel_after_first_chunk)
-            await _download_task()
-
-    assert cancelled is True
-    assert stream_closed is True
-    assert not dest.exists()
-    assert _dir_names(tmp_path) == []
-    assert downloader.thread_limiter().borrowed_tokens == 0
-    assert _open_fd_count() == fds_before
+    monkeypatch.setenv("HTTPS_PROXY", "socks5://127.0.0.1:1")
+    with pytest.raises(DownloadError, match="SOCKS"):
+        await HttpxDownloader().download(URL, tmp_path / "out")
 
 
-@pytest.mark.anyio
-async def test_httpx_downloader_passes_tls_1_2_context_and_hooks_to_async_client(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    httpx2_mock: respx.Router,
-) -> None:
-    """`HttpxDownloader` configures `AsyncClient` with TLS 1.2+ transport, trust_env=False, cap."""
-    captured: list[dict[str, object]] = []
-    real_async_client = httpx2.AsyncClient
+async def test_one_ctrl_c_stops_a_stalled_download(tmp_path: Path) -> None:
+    """`smolquint check` stuck on a silent server exits on the first SIGINT, leaving no files."""
+    project = tmp_path / "project"
+    (project / "specs").mkdir(parents=True)
+    (project / "specs" / "a.qnt").write_text("module a {}\n")
+    (project / "smolquint.toml").write_text('specs = ["specs/a.qnt"]\n')
+    connected = tmp_path / "connected"
 
-    def _recording_client(*args: object, **kwargs: object) -> httpx2.AsyncClient:
-        captured.append(dict(kwargs))
-        return real_async_client(*args, **kwargs)  # type: ignore[arg-type]
+    async def _stall(stream: anyio.abc.SocketStream) -> None:
+        async with stream:
+            await stream.receive()
+            connected.touch()
+            await anyio.sleep_forever()
 
-    monkeypatch.setattr(httpx2, "AsyncClient", _recording_client)
-    httpx2_mock.get("https://downloads.example.invalid/tls-check").respond(200, content=b"tls-ok")
+    async with (
+        await anyio.create_tcp_listener(local_host="127.0.0.1") as proxy,
+        anyio.create_task_group() as tg,
+    ):
+        tg.start_soon(proxy.serve, _stall)
+        port = _port(proxy)
+        request = cli_request(
+            "check",
+            project=project,
+            quint=b"#!/bin/sh\n",
+            setup=f"""
+import dataclasses, os
+from smolquint.download import HttpxDownloader
+os.environ["HTTPS_PROXY"] = "http://127.0.0.1:{port}"
+runtime = dataclasses.replace(runtime, downloader=HttpxDownloader())
+""",
+        )
+        async with AnyioProcessRunner().start(request) as cli:
+            await wait_for_file(connected)
+            os.kill(cli.pid, signal.SIGINT)
+            with anyio.fail_after(5):
+                assert await cli.wait() == 128 + signal.SIGINT
+            result = await cli.terminate()
+        tg.cancel_scope.cancel()
+    assert result.stderr == "Error: Check interrupted by SIGINT.\n"
+    assert not any((tmp_path / "tools" / "cache" / "staging").iterdir())
 
-    dest = tmp_path / "tls.bin"
-    await HttpxDownloader().download("https://downloads.example.invalid/tls-check", dest)
 
-    assert dest.read_bytes() == b"tls-ok"
-    assert len(captured) == 1
-    transport = captured[0]["transport"]
-    ctx = getattr(transport, "ssl_context", None)
-    assert isinstance(ctx, ssl.SSLContext)
-    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
-    assert ctx.verify_mode == ssl.CERT_REQUIRED
-    assert ctx.check_hostname is True
-    assert captured[0]["follow_redirects"] is True
-    assert captured[0]["trust_env"] is False
-    expected_max_redirects = 10
-    assert captured[0]["max_redirects"] == expected_max_redirects
-
-
-@pytest.mark.anyio
-async def test_fake_downloader_is_async_and_records_calls_errors_and_handlers(
-    tmp_path: Path,
-) -> None:
-    """`FakeDownloader` is async, records calls, supports handlers, and respects cancellation."""
-    downloader = FakeDownloader({"https://example.invalid/ok": b"abc"})
-    dest = tmp_path / "ok.bin"
-    await downloader.download("https://example.invalid/ok", dest)
-    assert dest.read_bytes() == b"abc"
-    assert downloader.calls == [DownloadCall(url="https://example.invalid/ok", destination=dest)]
-
+async def test_fake_downloader_serves_payloads_errors_and_handlers(tmp_path: Path) -> None:
+    """`FakeDownloader` records calls and either writes a payload, raises, or runs a handler."""
+    out = tmp_path / "out"
+    fake = FakeDownloader({URL: PAYLOAD}, errors={"https://bad.example/": DownloadError("bad")})
+    await fake.download(URL, out)
+    assert out.read_bytes() == PAYLOAD
+    assert fake.calls == [DownloadCall(url=URL, destination=out)]
+    with pytest.raises(DownloadError, match="bad"):
+        await fake.download("https://bad.example/", out)
     with pytest.raises(DownloadError, match="Unexpected download URL"):
-        await downloader.download("https://example.invalid/unknown", tmp_path / "missing.bin")
+        await fake.download("https://unknown.example/", out)
 
     seen: list[str] = []
-
-    async def _async_handler(url: str, destination: Path) -> None:
-        await _checkpoint()
-        seen.append(url)
-        _write_bytes(destination, b"from-handler")
-
-    custom = FakeDownloader(handler=_async_handler)
-    dest2 = tmp_path / "custom.bin"
-    await custom.download("https://example.invalid/custom", dest2)
-    assert seen == ["https://example.invalid/custom"]
-    assert dest2.read_bytes() == b"from-handler"
-
-    sync_seen: list[str] = []
-
-    def _sync_handler(url: str, destination: Path) -> None:
-        sync_seen.append(url)
-        _write_bytes(destination, b"from-sync-handler")
-
-    sync_custom = FakeDownloader(handler=_sync_handler)
-    dest_sync = tmp_path / "sync-custom.bin"
-    await sync_custom.download("https://example.invalid/sync", dest_sync)
-    assert sync_seen == ["https://example.invalid/sync"]
-    assert dest_sync.read_bytes() == b"from-sync-handler"
-
-    # Pre-cancelled scope never writes or records a call.
-    precancelled = FakeDownloader({"https://example.invalid/never": b"nope"})
-    dest3 = tmp_path / "never.bin"
-    with anyio.CancelScope() as scope:
-        scope.cancel()
-        await precancelled.download("https://example.invalid/never", dest3)
-    assert scope.cancelled_caught is True
-    assert precancelled.calls == []
-    assert not dest3.exists()
-
-
-def test_decision_0025_exists_and_is_indexed() -> None:
-    """Decision 0025 exists and is listed in docs/decisions/README.md."""
-    repo_root = Path(__file__).resolve().parent.parent
-    decision = repo_root / "docs" / "decisions" / "0025-httpx2-downloader-and-async-cache.md"
-    index = repo_root / "docs" / "decisions" / "README.md"
-    assert decision.is_file()
-    assert "0025-httpx2-downloader-and-async-cache.md" in index.read_text(encoding="utf-8")
-
-
-@pytest.mark.anyio
-async def test_httpx_downloader_respects_custom_thread_limiter_and_never_abandons_write(
-    tmp_path: Path,
-    httpx2_mock: respx.Router,
-) -> None:
-    """`HttpxDownloader` uses its `CapacityLimiter` for chunk writes and never abandons them."""
-    httpx2_mock.get("https://downloads.example.invalid/limited").respond(200, content=b"12345678")
-    limiter = anyio.CapacityLimiter(1)
-    downloader = HttpxDownloader(chunk_size=4, thread_limiter=limiter)
-    assert downloader.thread_limiter() is limiter
-
-    dest = tmp_path / "limited.bin"
-    started = anyio.Event()
-    finished = anyio.Event()
-
-    async def _run_dl() -> None:
-        started.set()
-        await downloader.download("https://downloads.example.invalid/limited", dest)
-        finished.set()
-
-    async with anyio.create_task_group() as tg:
-        async with limiter:
-            tg.start_soon(_run_dl)
-            await started.wait()
-            await anyio.sleep(0.02)
-            assert not finished.is_set()
-        await finished.wait()
-
-    assert dest.read_bytes() == b"12345678"
-    assert limiter.borrowed_tokens == 0
-
-    # Confirm helper pipe wait utility stays clean on quick readiness check.
-    r_fd, w_fd = os.pipe()
-    try:
-        os.write(w_fd, b"1")
-        _wait_fd_byte(r_fd, timeout_seconds=1.0)
-    finally:
-        for fd in (r_fd, w_fd):
-            with contextlib.suppress(OSError):
-                os.close(fd)
+    await FakeDownloader(handler=lambda url, _out: seen.append(url)).download(URL, out)
+    assert seen == [URL]

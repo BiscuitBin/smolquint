@@ -1007,7 +1007,7 @@ async def test_ensure_binary_cancel_mid_download_leaves_no_partial_artifact(
     cache_dir = tmp_path / "cache"
     cache = ToolCache(
         cache_dir=cache_dir,
-        downloader=HttpxDownloader(chunk_size=SMALL_STREAM_CHUNK),
+        downloader=HttpxDownloader(),
     )
     fds_before = _open_fd_count()
     cancelled = False
@@ -1069,7 +1069,7 @@ async def test_ensure_archive_cancel_mid_download_leaves_no_partial_artifact(
     cache_dir = tmp_path / "cache"
     cache = ToolCache(
         cache_dir=cache_dir,
-        downloader=HttpxDownloader(chunk_size=SMALL_STREAM_CHUNK),
+        downloader=HttpxDownloader(),
     )
     fds_before = _open_fd_count()
     cancelled = False
