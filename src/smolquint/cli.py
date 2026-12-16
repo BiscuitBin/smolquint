@@ -267,7 +267,7 @@ def run_command(  # noqa: PLR0913  Explicit command-boundary options avoid confi
 ) -> _T:
     """Single CLI AnyIO boundary running `body` on `asyncio` with signal and error mapping."""
     try:
-        return anyio.run(
+        return anyio.run(  # noqa: TID251  The one event-loop entry point.
             functools.partial(run_command_async, body, command_label=command_label),
             backend="asyncio",
         )

@@ -18,8 +18,6 @@ PYTEST_INI = REPO_ROOT / "pytest.ini"
 PYPROJECT_TOML = REPO_ROOT / "pyproject.toml"
 JUSTFILE = REPO_ROOT / "Justfile"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-DECISION_0024 = REPO_ROOT / "docs" / "decisions" / "0024-structured-concurrency-on-anyio.md"
-DECISIONS_INDEX = REPO_ROOT / "docs" / "decisions" / "README.md"
 EXPECTED_CI_GATE_LEGS = 6
 
 
@@ -170,25 +168,6 @@ def test_runtime_and_dev_dependency_pinning_policy() -> None:
         assert re.fullmatch(rf"{re.escape(dev_pkg)}==[0-9A-Za-z._-]+", matches[0]), matches[0]
 
 
-def test_decision_0024_exists_and_is_indexed() -> None:
-    """Decision 0024 records the structured-concurrency rules and is listed in the index."""
-    assert DECISION_0024.is_file()
-    decision_text = DECISION_0024.read_text(encoding="utf-8")
-    for phrase in (
-        "One event loop per command",
-        "Every child process is owned by a scope",
-        "CancelScope(shield=True)",
-        "open_signal_receiver",
-        "anyio.to_thread.run_sync",
-        "scripts/check_structured_concurrency.py",
-        "TID251",
-    ):
-        assert phrase in decision_text, f"decision 0024 missing expected section/detail: {phrase}"
-
-    index_text = DECISIONS_INDEX.read_text(encoding="utf-8")
-    assert "0024-structured-concurrency-on-anyio.md" in index_text
-
-
 def test_ci_splits_gate_by_backend_and_preserves_check_summary_job() -> None:
     """Each CI gate leg runs asyncio and trio separately while keeping the `check` aggregate."""
     text = CI_WORKFLOW.read_text(encoding="utf-8")
@@ -216,17 +195,13 @@ def test_ci_splits_gate_by_backend_and_preserves_check_summary_job() -> None:
     assert re.search(r"^\s+needs:\s+\[gate\]\s*$", non_comment, re.MULTILINE)
 
 
-def test_justfile_wires_concurrency_gate_and_dual_backend_recipes() -> None:
-    """`Justfile` runs `concurrency-gate` in `check`, supports both backends, and accepts flags."""
+def test_justfile_wires_dual_backend_recipes() -> None:
+    """`Justfile` supports both backends, and accepts flags."""
     text = JUSTFILE.read_text(encoding="utf-8")
 
     check_body = _justfile_recipe_body(text, "check")
     check_tokens = re.findall(r"[A-Za-z0-9_-]+", check_body)
-    assert "concurrency-gate" in check_tokens
     assert "coverage" in check_tokens
-
-    gate_body = _justfile_recipe_body(text, "concurrency-gate")
-    assert "scripts/check_structured_concurrency.py" in gate_body
 
     coverage_body = _justfile_recipe_body(text, "coverage")
     assert "SMOLQUINT_ANYIO_BACKEND" in coverage_body

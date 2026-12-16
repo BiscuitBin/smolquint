@@ -27,6 +27,8 @@ ban-relative-imports = "all"
 "os.fork".msg = "Use the async process seam on anyio instead of os.fork (decision 0024)."
 "os.system".msg = "Use the async process seam on anyio instead of os.system (decision 0024)."
 "os.popen".msg = "Use the async process seam on anyio instead of os.popen (decision 0024)."
+"anyio.run".msg = "Enter the event loop only through smolquint.cli.run_command (decision 0024)."
+"anyio.from_thread".msg = "Keep worker threads free of event-loop callbacks (decision 0024)."
 "urllib.request".msg = "Use httpx2.AsyncClient behind the downloader seam instead of urllib.request (decision 0024)."
 
 [lint.per-file-ignores]

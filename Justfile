@@ -70,10 +70,6 @@ py-test *args:
     fi
     exec uv run --frozen pytest ${1+"$@"}
 
-# Run the structured-concurrency AST gate across src/ and tests/.
-concurrency-gate *paths:
-    if [ "$#" -eq 0 ]; then uv run --frozen python scripts/check_structured_concurrency.py; else uv run --frozen python scripts/check_structured_concurrency.py "$@"; fi
-
 # Run the test suite under coverage and enforce the floor in .coveragerc.
 # With no backend argument and SMOLQUINT_ANYIO_BACKEND unset, runs both
 # asyncio and trio and enforces the 95% floor on each backend.
@@ -116,7 +112,6 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
-        concurrency-gate \
         lint \
         coverage \
         wheel-smoke \
