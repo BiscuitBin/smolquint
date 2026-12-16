@@ -8,7 +8,7 @@ Accepted — replaces the synchronous process and deferred-signal mechanisms des
 
 `smolquint` runs external tools, reacts to signals, and waits on servers, locks, and downloads. Doing that with `subprocess`, polling loops, and process-global signal handlers made cleanup easy to get wrong.
 
-AnyIO provides cancellation, deadlines, and task groups, but two things about our tools are unusual. Quint runs its Rust evaluator as a separate process, and Apalache runs under a JVM started by a shell script. Stopping only the process we started leaves the others running.
+AnyIO provides cancellation, deadlines, and task groups, but it signals only the process it started. Quint runs its Rust evaluator as a separate process, which would be left running.
 
 A first version of this migration also tried to close every timing window around signals and teardown. That cost far more code and tests than a command-line development tool needs, so this record states the few rules worth keeping.
 
