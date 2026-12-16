@@ -2,11 +2,9 @@
 """Read-only `smolquint doctor` diagnostics and report formatting (decision 0018)."""
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-
-import anyio
 
 import smolquint
 from smolquint.cache import ToolCache, resolve_cache_dir
@@ -19,14 +17,8 @@ from smolquint.capabilities import (
 from smolquint.download import HttpxDownloader
 from smolquint.errors import SmolquintError
 from smolquint.pins import SHIPPED_PINS, ArtifactPin, HostPlatform, PinSet, detect_host_platform
-from smolquint.process import AnyioProcessRunner, ProcessRunner
 
 DOCTOR_SCHEMA_VERSION = 1
-
-
-async def _cancel_checkpoint() -> None:
-    """Yield one cancellation checkpoint without importing forbidden `anyio.lowlevel`."""
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
 
 
 class ToolState(StrEnum):
@@ -40,14 +32,13 @@ class ToolState(StrEnum):
 
 @dataclass(frozen=True)
 class DoctorRuntime:
-    """Injected host, cache, virtualization probe, pin set, and process runner seams."""
+    """Injected host, cache, virtualization probe, and pin set seams."""
 
     host: HostPlatform
     cache_dir: Path | None
     virtualization_probe: VirtualizationProbe
     pins: PinSet = SHIPPED_PINS
     cache_error: str | None = None
-    process_runner: ProcessRunner = field(default_factory=AnyioProcessRunner)
 
 
 def default_doctor_runtime() -> DoctorRuntime:
@@ -62,14 +53,12 @@ def default_doctor_runtime() -> DoctorRuntime:
         cache_dir = None
         cache_error = f"Failed to resolve tool cache directory: {exc}"
 
-    runner = AnyioProcessRunner()
     return DoctorRuntime(
         host=host,
         cache_dir=cache_dir,
-        virtualization_probe=SystemVirtualizationProbe(process_runner=runner),
+        virtualization_probe=SystemVirtualizationProbe(),
         pins=SHIPPED_PINS,
         cache_error=cache_error,
-        process_runner=runner,
     )
 
 
@@ -155,11 +144,7 @@ class DoctorReport:
         }
 
 
-def _open_cache_best_effort(
-    runtime: DoctorRuntime,
-    *,
-    thread_limiter: anyio.CapacityLimiter | None = None,
-) -> tuple[ToolCache | None, str | None]:
+def _open_cache_best_effort(runtime: DoctorRuntime) -> tuple[ToolCache | None, str | None]:
     """Construct a ToolCache if possible, returning `(None, reason)` on cache-dir errors."""
     if runtime.cache_error is not None:
         return None, runtime.cache_error
@@ -170,7 +155,6 @@ def _open_cache_best_effort(
             ToolCache(
                 cache_dir=runtime.cache_dir,
                 downloader=HttpxDownloader(),
-                thread_limiter=thread_limiter,
             ),
             None,
         )
@@ -198,7 +182,6 @@ async def _inspect_pin(
     try:
         inspection = await cache.inspect(pin)
     except (OSError, SmolquintError) as exc:
-        await _cancel_checkpoint()
         return ToolReport(
             name=pin.name,
             pinned_version=pin.version,
@@ -225,8 +208,7 @@ async def run_doctor(runtime: DoctorRuntime) -> DoctorReport:
         host=runtime.host,
         virtualization_probe=runtime.virtualization_probe,
     )
-    limiter = runtime.process_runner.thread_limiter()
-    cache, cache_error = _open_cache_best_effort(runtime, thread_limiter=limiter)
+    cache, cache_error = _open_cache_best_effort(runtime)
 
     tools: tuple[ToolReport, ...]
     if runtime.host.platform is not None:

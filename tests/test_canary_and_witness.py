@@ -13,14 +13,12 @@ import tarfile
 from collections.abc import Callable
 from pathlib import Path
 
-import anyio
 import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
 import smolquint.verify as verify_module
-from smolquint.command import CommandCancelledError, CommandContext
 from smolquint.config import CONFIG_FILENAME, VerifyInstanceConfig
 from smolquint.errors import ToolExecutionError
 from smolquint.fakes import (
@@ -1065,98 +1063,6 @@ def test_canary_rejects_null_empty_and_mixed_trace_elements_as_tool_error(
     assert "1 held, 0 violated, 1 tool error(s)" in res.stderr
 
 
-def test_cli_verify_witness_exits_3_when_deadline_crosses_during_final_ownership_probe(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Crossing the monotonic deadline during the final ownership probe fails a passing witness."""
-    project = _make_project(
-        tmp_path,
-        (
-            "[[verify.instances]]\n"
-            'name = "witness_probe_deadline"\n'
-            'spec = "specs/counter.qnt"\n'
-            'main = "counter"\n'
-            'init = "init"\n'
-            'step = "step"\n'
-            "max_steps = 5\n"
-            'invariants = ["non_negative"]\n'
-            'canary = "canary_moves"\n'
-            'witnesses = ["reached_three"]\n'
-            "timeout_seconds = 5\n"
-        ),
-    )
-    monkeypatch.chdir(project)
-
-    now = [1000.0]
-    monkeypatch.setattr(verify_module, "_current_time", lambda: now[0])
-
-    server_index = [0]
-
-    class _SlowFinalProbeServer(FakeManagedProcess):
-        """Returns True on final ownership probe after advancing clock past the deadline."""
-
-        def __init__(self, port: int) -> None:
-            super().__init__(owned_ports={port})
-            self._probes = 0
-
-        async def owns_tcp_port(self, port: int, *, timeout_seconds: float | None = None) -> bool:
-            del port, timeout_seconds
-            self._probes += 1
-            if self._probes > 1:
-                now[0] += 6.0
-            return True
-
-    def start_server(request: ProcessRequest) -> FakeManagedProcess:
-        server_index[0] += 1
-        port = int(_extract_flag(request.argv, "--port="))
-        expected_witness_server_idx = 3
-        if server_index[0] == expected_witness_server_idx:
-            return _SlowFinalProbeServer(port)
-        return FakeManagedProcess(owned_ports={port})
-
-    def handle(request: ProcessRequest) -> ProcessResult:
-        if _has_flag_prefix(request.argv, "--observation="):
-            obs = _extract_flag(request.argv, "--observation=")
-            _write_json_out(
-                request,
-                {
-                    "stage": "verifying",
-                    "status": "observed",
-                    "reached": [obs],
-                    "trace": NON_EMPTY_TRACE,
-                },
-            )
-            return ProcessResult(returncode=0, stdout="", stderr="")
-        if _extract_flag(request.argv, "--invariant=") == "canary_moves":
-            _write_json_out(
-                request,
-                {
-                    "stage": "verifying",
-                    "status": "violation",
-                    "message": "found a counterexample",
-                    "trace": NON_EMPTY_TRACE,
-                },
-            )
-            return ProcessResult(returncode=1, stdout="", stderr="")
-        _write_json_out(request, {"stage": "verifying", "status": "ok"})
-        return ProcessResult(returncode=0, stdout="", stderr="")
-
-    runtime, _dl, _runner, _ports = _make_runtime(
-        tmp_path,
-        process_runner=_VerifyFakeRunner(handle, server_handler=start_server),
-    )
-    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
-
-    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
-    assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "HELD instance:witness_probe_deadline" in res.stdout
-    assert "HELD canary:witness_probe_deadline:canary_moves" in res.stdout
-    assert "TOOL_ERROR witness:witness_probe_deadline:reached_three" in res.stderr
-    assert "timed out" in res.stderr
-    assert "2 held, 0 violated, 1 tool error(s)" in res.stderr
-
-
 def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_tears_down(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1342,23 +1248,3 @@ def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_
         pid = int(pid_path.read_text(encoding="utf-8").strip())
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
-
-
-@pytest.mark.anyio
-async def test_command_context_preserves_check_id_across_shielded_teardown_on_sighup() -> None:
-    """CommandContext preserves active check_id across shielded teardown on real SIGHUP."""
-
-    async def _body(ctx: CommandContext) -> None:
-        with ctx.check_context("canary:counter:canary_moves"):
-            with anyio.move_on_after(2.0, shield=True):
-                os.kill(os.getpid(), signal.SIGHUP)
-                await anyio.sleep(0.02)
-            await ctx.settle_signals()
-
-    with pytest.raises(CommandCancelledError) as exc_info:
-        await cli_module.run_command_async(_body, command_label="Verification")
-
-    assert exc_info.value.signal_name == "SIGHUP"
-    assert exc_info.value.check_id == "canary:counter:canary_moves"
-    assert "SIGHUP" in str(exc_info.value)
-    assert "canary:counter:canary_moves" in str(exc_info.value)

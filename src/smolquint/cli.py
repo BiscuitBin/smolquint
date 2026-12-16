@@ -3,14 +3,11 @@
 
 import functools
 import signal
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from types import FrameType
-from typing import Annotated, NoReturn, TypeVar
+from typing import Annotated, TypeVar
 
 import anyio
-import anyio.abc
 import typer
 
 import smolquint
@@ -52,10 +49,6 @@ from smolquint.workflows import (
 )
 
 _T = TypeVar("_T")
-_SignalHandler = Callable[[int, FrameType | None], object] | int | None
-_SIGNAL_DRAIN_IDLE_TURNS = 5
-_MAX_SIGNAL_DRAIN_TURNS = 64
-_SIGNAL_DRAIN_TIMEOUT_SECONDS = 0.2
 
 app = typer.Typer(name="smolquint", no_args_is_help=True, add_completion=False)
 verify_app = typer.Typer(
@@ -91,181 +84,64 @@ def _build_pin_set() -> PinSet:
     return SHIPPED_PINS
 
 
-async def _cancel_checkpoint() -> None:
-    """Yield one cancellation checkpoint without importing forbidden `anyio.lowlevel`."""
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
-
-
-async def _drain_pending_signals(get_seen_count: Callable[[], int]) -> None:
-    """Drain already-delivered signals from the watcher task without blocking."""
-    idle_turns = 0
-    last_seen = get_seen_count()
-    with anyio.move_on_after(_SIGNAL_DRAIN_TIMEOUT_SECONDS, shield=True):
-        for _ in range(_MAX_SIGNAL_DRAIN_TURNS):
-            await _cancel_checkpoint()
-            current_seen = get_seen_count()
-            if current_seen != last_seen:
-                last_seen = current_seen
-                idle_turns = 0
-            else:
-                idle_turns += 1
-                if idle_turns >= _SIGNAL_DRAIN_IDLE_TURNS:
-                    break
-
-
-def _active_signal_dispositions() -> dict[signal.Signals, _SignalHandler]:
-    """Return prior handlers for handled signals that are not currently `SIG_IGN`."""
-    active: dict[signal.Signals, _SignalHandler] = {}
-    for sig in HANDLED_SIGNALS:
-        handler = signal.getsignal(sig)
-        if handler != signal.SIG_IGN:
-            active[sig] = handler
-    return active
-
-
-def _restore_signal_dispositions(prior: Mapping[signal.Signals, _SignalHandler]) -> None:
-    """Restore host dispositions after anyio's asyncio receiver; not used for cancellation."""
-    for sig, handler in prior.items():
-        if handler is None:
-            continue
-        signal.signal(sig, handler)  # noqa: TID251  Restore host dispositions; not cancel.
-
-
-def _run_on_cancel(on_cancel: Callable[[], None] | None) -> Exception | None:
-    """Invoke `on_cancel` without letting cleanup errors hide the primary interruption."""
-    if on_cancel is None:
-        return None
-    try:
-        on_cancel()
-    except Exception as exc:  # noqa: BLE001  Cleanup errors must not mask the interrupt.
-        return exc
-    return None
-
-
-def _finalize_command_outcome(
-    *,
-    command_label: str,
-    received_signal: signal.Signals | None,
-    cancelled_check_id: str | None,
-    body_error: BaseException | None,
-    body_result: list[_T],
-) -> _T:
-    """Return the body result or raise `CommandCancelledError` / unwrapped `body_error`."""
-    if received_signal is not None:
-        cancel_exc = CommandCancelledError(
-            received_signal,
-            command_label=command_label,
-            check_id=cancelled_check_id,
-        )
-        if body_error is not None:
-            raise cancel_exc from body_error
-        raise cancel_exc
-    if body_error is not None:
-        raise body_error
-    return body_result[0]
-
-
 async def run_command_async(
     body: Callable[[CommandContext], Awaitable[_T]],
     *,
     command_label: str,
 ) -> _T:
-    """Run an async CLI command body alongside one `open_signal_receiver` task (decision 0024).
+    """Run a command body that SIGINT, SIGTERM, or SIGHUP cancels (decision 0024).
 
-    Inherited `SIG_IGN` dispositions are skipped so background/`nohup` semantics stay intact,
-    pending deliveries are drained non-blockingly before closing the receiver (leaving nothing
-    dropped on asyncio or re-delivered on Trio), and prior host dispositions are restored on exit.
+    The first signal is recorded and cancels the body. The receiver keeps consuming signals until
+    the body has cleaned up, so a second Ctrl-C cannot interrupt process teardown. A signal that
+    arrives too late to stop the body is ignored and the completed result is returned.
     """
-    active_prior = _active_signal_dispositions()
-    if not active_prior:
-        return await body(CommandContext())
+    ctx = CommandContext()
+    # Signals the parent chose to ignore stay ignored, so `nohup smolquint ...` keeps working.
+    handled = [sig for sig in HANDLED_SIGNALS if signal.getsignal(sig) is not signal.SIG_IGN]
+    if not handled:
+        return await body(ctx)
 
-    received_signal: signal.Signals | None = None
-    cancelled_check_id: str | None = None
-    seen_signals = 0
-    body_result: list[_T] = []
-    body_error: BaseException | None = None
-    command_scope_box: list[anyio.CancelScope] = []
-    scope_ready = anyio.Event()
+    interruption: CommandCancelledError | None = None
+    error: Exception | None = None
+    results: list[_T] = []
 
-    async def _drain() -> None:
-        await _drain_pending_signals(lambda: seen_signals)
+    with anyio.open_signal_receiver(*handled) as signals:
+        async with anyio.create_task_group() as tg:
+            with anyio.CancelScope() as body_scope:
 
-    ctx = CommandContext(signal_drainer=_drain)
-
-    try:
-        with anyio.open_signal_receiver(*active_prior) as signals:
-            async with anyio.create_task_group() as tg:
-
-                async def _watch_signals(
-                    *,
-                    task_status: anyio.abc.TaskStatus[None] = anyio.TASK_STATUS_IGNORED,
-                ) -> None:
-                    nonlocal received_signal, cancelled_check_id, seen_signals
-                    task_status.started()
+                async def _watch_signals() -> None:
+                    nonlocal interruption
                     async for sig in signals:
-                        seen_signals += 1
-                        if received_signal is not None or ctx.forward_signal(sig):
+                        if ctx.forward_signal(sig) or interruption is not None:
                             continue
-                        received_signal = sig
-                        cancelled_check_id = ctx.active_check_id
-                        if not command_scope_box:
-                            await scope_ready.wait()
-                        command_scope_box[0].cancel()
+                        interruption = CommandCancelledError(
+                            sig, command_label=command_label, check_id=ctx.active_check_id
+                        )
+                        body_scope.cancel()
 
-                await tg.start(_watch_signals)
+                tg.start_soon(_watch_signals)
                 try:
-                    with anyio.CancelScope() as command_scope:
-                        command_scope_box.append(command_scope)
-                        if received_signal is not None:
-                            command_scope.cancel()
-                        scope_ready.set()
-                        body_result.append(await body(ctx))
-                except BaseException as exc:
-                    if isinstance(exc, anyio.get_cancelled_exc_class()):
-                        raise
-                    body_error = exc
-                finally:
-                    await _drain()
-                tg.cancel_scope.cancel()
-    finally:
-        _restore_signal_dispositions(active_prior)
+                    results.append(await body(ctx))
+                except Exception as exc:  # noqa: BLE001  Re-raised below, outside the task group.
+                    error = exc
+            tg.cancel_scope.cancel()
 
-    await _cancel_checkpoint()
-    return _finalize_command_outcome(
-        command_label=command_label,
-        received_signal=received_signal,
-        cancelled_check_id=cancelled_check_id,
-        body_error=body_error,
-        body_result=body_result,
-    )
+    if results:
+        return results[0]
+    if interruption is not None:
+        raise interruption from error
+    assert error is not None  # noqa: S101  The body returned, was cancelled, or raised.
+    raise error
 
 
-def handle_command_cancelled(
-    exc: CommandCancelledError,
-    *,
-    cancel_exit_code: int | None = None,
-    on_cancel: Callable[[], None] | None = None,
-) -> NoReturn:
-    """Map a signal-driven `CommandCancelledError` to its CLI stderr message and `typer.Exit`."""
-    cleanup_error = _run_on_cancel(on_cancel)
-    typer.echo(f"Error: {exc}", err=True)
-    if cleanup_error is not None:
-        typer.echo(f"Error: Cleanup after interruption failed: {cleanup_error}", err=True)
-    exit_code = SIGNAL_EXIT_OFFSET + int(exc.sig) if cancel_exit_code is None else cancel_exit_code
-    raise typer.Exit(code=exit_code) from exc
-
-
-def run_command(  # noqa: PLR0913  Explicit command-boundary options avoid config indirection.
+def run_command(
     body: Callable[[CommandContext], Awaitable[_T]],
     *,
     command_label: str,
     error_exit_code: int = 1,
     cancel_exit_code: int | None = None,
-    on_cancel: Callable[[], None] | None = None,
-    keyboard_interrupt_label: str | None = None,
 ) -> _T:
-    """Single CLI AnyIO boundary running `body` on `asyncio` with signal and error mapping."""
+    """Run `body` in the command's one event loop, mapping errors and signals to exit codes."""
     try:
         return anyio.run(  # noqa: TID251  The one event-loop entry point.
             functools.partial(run_command_async, body, command_label=command_label),
@@ -274,24 +150,19 @@ def run_command(  # noqa: PLR0913  Explicit command-boundary options avoid confi
     except SmolquintError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=error_exit_code) from exc
-    except CommandCancelledError as exc:
-        handle_command_cancelled(
-            exc,
-            cancel_exit_code=cancel_exit_code,
-            on_cancel=on_cancel,
+    except (CommandCancelledError, KeyboardInterrupt) as exc:
+        # KeyboardInterrupt covers Ctrl-C in the moments before the signal receiver opens.
+        interruption = (
+            exc
+            if isinstance(exc, CommandCancelledError)
+            else CommandCancelledError(signal.SIGINT, command_label=command_label)
         )
-    except KeyboardInterrupt as exc:
-        cleanup_error = _run_on_cancel(on_cancel)
-        label = command_label if keyboard_interrupt_label is None else keyboard_interrupt_label
-        typer.echo(f"Error: {label} interrupted.", err=True)
-        if cleanup_error is not None:
-            typer.echo(f"Error: Cleanup after interruption failed: {cleanup_error}", err=True)
-        exit_code = (
-            SIGNAL_EXIT_OFFSET + int(signal.SIGINT)
+        typer.echo(f"Error: {interruption}", err=True)
+        raise typer.Exit(
+            code=SIGNAL_EXIT_OFFSET + int(interruption.sig)
             if cancel_exit_code is None
             else cancel_exit_code
-        )
-        raise typer.Exit(code=exit_code) from exc
+        ) from exc
 
 
 def _print_version(*, requested: bool) -> None:
@@ -331,14 +202,9 @@ def _format_verify_details(result: VerifyCheckResult) -> str:
     return "\n".join(parts)
 
 
-async def _emit_verify_checks(
-    checks: Sequence[VerifyCheckResult],
-    *,
-    ctx: CommandContext,
-) -> None:
-    """Print per-check verify results one item at a time, settling signals between lines."""
+def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
+    """Print one line per check, plus indented details for checks that did not hold."""
     for item in checks:
-        await ctx.settle_signals()
         label = f"{item.check_id} ({item.spec.as_posix()} :: {item.main})"
         if item.outcome is VerifyOutcome.HELD:
             typer.echo(f"HELD {label}")
@@ -348,24 +214,20 @@ async def _emit_verify_checks(
             details = _format_verify_details(item)
             if details:
                 for line in details.splitlines():
-                    await ctx.settle_signals()
                     typer.echo(f"  {line}", err=True)
 
 
-async def _emit_verify_report(
+def _emit_verify_report(
     report: VerifyReport,
     *,
-    ctx: CommandContext,
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
 ) -> None:
-    """Print per-check verify results and summary, settling signals between outputs."""
-    await _emit_verify_checks(report.checks, ctx=ctx)
+    """Print per-check verify results and the summary, exiting with the report's code."""
+    _emit_verify_checks(report.checks)
     if receipt_path is not None:
-        await ctx.settle_signals()
         typer.echo(f"Wrote receipt {receipt_path}")
 
-    await ctx.settle_signals()
     if part is None:
         summary = (
             f"Verified {len(report.checks)} check(s): "
@@ -387,18 +249,12 @@ async def _emit_verify_report(
     raise typer.Exit(code=exit_code)
 
 
-async def _emit_verify_join_report(
-    report: VerifyJoinReport,
-    *,
-    ctx: CommandContext,
-) -> None:
-    """Print joined verify check results, join errors, and summary, settling between outputs."""
-    await _emit_verify_checks(report.checks, ctx=ctx)
+def _emit_verify_join_report(report: VerifyJoinReport) -> None:
+    """Print joined check results, join errors, and the summary, exiting with the report's code."""
+    _emit_verify_checks(report.checks)
     for issue in report.issues:
-        await ctx.settle_signals()
         typer.echo(f"JOIN_ERROR {issue}", err=True)
 
-    await ctx.settle_signals()
     summary = (
         f"Joined {len(report.receipts)} receipt(s), "
         f"{len(report.checks)}/{report.expected_check_count} check(s): "
@@ -455,20 +311,11 @@ def quint_command(ctx: typer.Context) -> None:
     """Run the pinned Quint binary with isolated QUINT_HOME and arguments passed through."""
     cwd = Path.cwd()
     args = list(ctx.args)
-    command_ctx_box: list[CommandContext] = []
 
     async def _run(command_ctx: CommandContext) -> int:
-        command_ctx_box.append(command_ctx)
-        runtime = _build_runtime()
-        exit_code = await run_quint(cwd, args, runtime, command_context=command_ctx)
-        await command_ctx.settle_signals()
-        if command_ctx.post_exit_signal is not None:
-            return SIGNAL_EXIT_OFFSET + int(command_ctx.post_exit_signal)
-        return exit_code
+        return await run_quint(cwd, args, _build_runtime(), command_context=command_ctx)
 
     exit_code = run_command(_run, command_label="Quint")
-    if command_ctx_box and command_ctx_box[0].post_exit_signal is not None:
-        exit_code = SIGNAL_EXIT_OFFSET + int(command_ctx_box[0].post_exit_signal)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
 
@@ -534,60 +381,10 @@ def check_command() -> None:
     """Install pinned Quint tools, typecheck configured specs, and run configured spec tests."""
     cwd = Path.cwd()
 
-    async def _run(ctx: CommandContext) -> None:
-        runtime = _build_runtime()
-        report = await run_check(cwd, runtime)
-        await ctx.settle_signals()
-        _emit_check_report(report)
+    async def _run(_ctx: CommandContext) -> CheckReport:
+        return await run_check(cwd, _build_runtime())
 
-    run_command(_run, command_label="Check")
-
-
-@dataclass
-class _VerifyReceiptState:
-    """Tracks whether this `smolquint verify` run wrote a receipt to unlink on cancellation."""
-
-    written_path: Path | None = None
-
-
-def _cleanup_cancelled_receipt(receipt_path: Path | None) -> None:
-    """Directly unlink a receipt written by this interrupted verify run without re-reading it."""
-    if receipt_path is not None:
-        receipt_path.unlink(missing_ok=True)
-
-
-async def _verify_command_body(
-    cmd_ctx: CommandContext,
-    *,
-    cwd: Path,
-    parsed_part: VerifyPart | None,
-    receipt: Path | None,
-    receipt_state: _VerifyReceiptState,
-) -> None:
-    """Execute `smolquint verify`, track any written receipt, and render with signal checks."""
-    if receipt is not None:
-        prepare_receipt_output_path(receipt)
-    runtime = _build_runtime()
-    report = await run_verify(
-        cwd,
-        runtime,
-        part=parsed_part,
-        receipt_path=receipt,
-        command_ctx=cmd_ctx,
-    )
-    receipt_state.written_path = receipt
-    await _emit_verify_report(report, ctx=cmd_ctx, part=parsed_part, receipt_path=receipt)
-
-
-async def _verify_join_command_body(
-    cmd_ctx: CommandContext,
-    *,
-    cwd: Path,
-    receipts: Sequence[Path],
-) -> None:
-    """Execute `smolquint verify join` and render the report with per-line signal settling."""
-    report = await run_verify_join(cwd, receipts, pins=_build_pin_set())
-    await _emit_verify_join_report(report, ctx=cmd_ctx)
+    _emit_check_report(run_command(_run, command_label="Check"))
 
 
 @verify_app.callback(invoke_without_command=True)
@@ -627,21 +424,25 @@ def verify_command(
             raise typer.BadParameter(msg, param_hint="'--receipt'")
 
     cwd = Path.cwd()
-    receipt_state = _VerifyReceiptState()
 
-    run_command(
-        functools.partial(
-            _verify_command_body,
-            cwd=cwd,
-            parsed_part=parsed_part,
-            receipt=receipt,
-            receipt_state=receipt_state,
-        ),
+    async def _run(command_ctx: CommandContext) -> VerifyReport:
+        if receipt is not None:
+            prepare_receipt_output_path(receipt)
+        return await run_verify(
+            cwd,
+            _build_runtime(),
+            part=parsed_part,
+            receipt_path=receipt,
+            command_ctx=command_ctx,
+        )
+
+    report = run_command(
+        _run,
         command_label="Verification",
         error_exit_code=VERIFY_EXIT_TOOL_ERROR,
         cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
-        on_cancel=lambda: _cleanup_cancelled_receipt(receipt_state.written_path),
     )
+    _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
 
 
 @verify_app.command("join")
@@ -656,13 +457,16 @@ def verify_join_command(
     """Validate and join split-verify receipts offline against the current config and pin set."""
     cwd = Path.cwd()
 
-    run_command(
-        functools.partial(_verify_join_command_body, cwd=cwd, receipts=receipts),
+    async def _run(_ctx: CommandContext) -> VerifyJoinReport:
+        return await run_verify_join(cwd, receipts, pins=_build_pin_set())
+
+    report = run_command(
+        _run,
         command_label="Verification",
         error_exit_code=VERIFY_EXIT_TOOL_ERROR,
         cancel_exit_code=VERIFY_EXIT_TOOL_ERROR,
-        keyboard_interrupt_label="Verification join",
     )
+    _emit_verify_join_report(report)
 
 
 def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> None:
@@ -673,14 +477,6 @@ def _emit_doctor_report(report: DoctorReport, *, json_output: bool) -> None:
         typer.echo(format_doctor_human(report))
     if report.has_errors:
         raise typer.Exit(code=1)
-
-
-async def _doctor_command_body(ctx: CommandContext, *, json_output: bool) -> None:
-    """Execute `smolquint doctor`, settle pending signals, and render the report."""
-    runtime = _build_doctor_runtime()
-    report = await run_doctor(runtime)
-    await ctx.settle_signals()
-    _emit_doctor_report(report, json_output=json_output)
 
 
 @app.command("doctor")
@@ -695,7 +491,8 @@ def doctor_command(
     ] = False,
 ) -> None:
     """Inspect host platform, virtualization, pinned tool cache, and runnable features."""
-    run_command(
-        functools.partial(_doctor_command_body, json_output=json_output),
-        command_label="Doctor",
-    )
+
+    async def _run(_ctx: CommandContext) -> DoctorReport:
+        return await run_doctor(_build_doctor_runtime())
+
+    _emit_doctor_report(run_command(_run, command_label="Doctor"), json_output=json_output)

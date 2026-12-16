@@ -5,18 +5,14 @@ import json
 import os
 import signal
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
-
-import anyio
 
 from smolquint.command import CommandContext
 from smolquint.config import SpecTestTarget
 from smolquint.errors import ToolExecutionError
 from smolquint.process import (
-    ManagedProcess,
     ProcessRequest,
     ProcessResult,
     ProcessRunner,
@@ -335,8 +331,8 @@ async def typecheck_spec(
             spec=spec_relpath,
             passed=False,
             returncode=result.returncode,
-            stdout=result.stdout if result.drain_completed else "",
-            stderr=result.stderr if result.drain_completed else "",
+            stdout=result.stdout,
+            stderr=result.stderr,
             error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
             tool_error=True,
         )
@@ -401,8 +397,8 @@ async def run_spec_test(
                 returncode=result.returncode,
                 passed_tests=(),
                 failed_tests=(),
-                stdout=result.stdout if result.drain_completed else "",
-                stderr=result.stderr if result.drain_completed else "",
+                stdout=result.stdout,
+                stderr=result.stderr,
                 error=f"tool error: quint test timed out after {timeout_seconds:g}s",
                 tool_error=True,
             )
@@ -430,7 +426,6 @@ def _build_passthrough_request(
     cwd: Path,
     args: Sequence[str],
     scratch: str,
-    timeout_seconds: float | None,
 ) -> ProcessRequest:
     """Create isolated scratch dirs and build the inherited-stdio passthrough ProcessRequest."""
     scratch_root = Path(scratch)
@@ -449,181 +444,29 @@ def _build_passthrough_request(
         argv=(normalize_path(toolchain.binary), *args),
         cwd=cwd.resolve(),
         env=env,
-        timeout_seconds=timeout_seconds,
         stdio=StdioMode.INHERIT,
     )
 
 
-class _ForwarderState(StrEnum):
-    """Lifecycle state of the passthrough signal forwarder."""
-
-    BUFFERING = "buffering"
-    FORWARDING = "forwarding"
-    TEARDOWN = "teardown"
-    FINISHED = "finished"
-
-
-class _PassthroughSignalForwarder:
-    """State machine forwarding post-decision signals to a passthrough child group.
-
-    States:
-    - `BUFFERING`: installed synchronously at the spawn decision point before `runner.start()`,
-        buffering signals until `start()` yields the handle.
-    - `FORWARDING`: replays buffered signals to `proc.send_signal()` and forwards live signals.
-    - `TEARDOWN`: entered when a live process group requires teardown after `proc.wait()` returns;
-        records the first signal received during active teardown for `128 + signal` exit-code
-        parity while forwarding to the group.
-    - `FINISHED`: post-exit state once the child group is gone; remains installed on
-        `CommandContext` until `run_command_async` closes its signal receiver, absorbing signals
-        without cancelling or emitting wrapper stderr and recording the first absorbed signal so
-        the command exits `128 + signal`.
-    """
-
-    def __init__(self, command_context: CommandContext | None = None) -> None:
-        self._command_context = command_context
-        self._state = _ForwarderState.BUFFERING
-        self._buffered: list[signal.Signals] = []
-        self._proc: ManagedProcess | None = None
-        self.interrupt_signal: signal.Signals | None = None
-
-    def _record_interrupt(self, sig: signal.Signals) -> None:
-        if self.interrupt_signal is None:
-            self.interrupt_signal = sig
-        if self._command_context is not None:
-            self._command_context.record_post_exit_signal(sig)
-
-    def __call__(self, sig: signal.Signals) -> None:
-        if self._state is _ForwarderState.BUFFERING:
-            self._buffered.append(sig)
-            return
-        if self._state is _ForwarderState.FORWARDING:
-            if self._proc is not None:
-                self._proc.send_signal(sig)
-            return
-        if self._state is _ForwarderState.TEARDOWN:
-            self._record_interrupt(sig)
-            if self._proc is not None:
-                self._proc.send_signal(sig)
-            return
-        self._record_interrupt(sig)
-
-    def attach_process(self, proc: ManagedProcess) -> None:
-        """Bind `proc`, switch to live forwarding, and replay any buffered signals in order."""
-        self._proc = proc
-        self._state = _ForwarderState.FORWARDING
-        buffered = self._buffered
-        self._buffered = []
-        for sig in buffered:
-            proc.send_signal(sig)
-
-    def enter_teardown(self) -> None:
-        """Record signals arriving during active descendant teardown for `128+sig` exit."""
-        self._state = _ForwarderState.TEARDOWN
-
-    def mark_finished(self) -> None:
-        """Switch to post-exit recording mode once the child process group is gone."""
-        self._state = _ForwarderState.FINISHED
-        self._proc = None
-        self._buffered.clear()
-
-
-async def _wait_for_passthrough_process(
-    proc: ManagedProcess,
-    *,
-    timeout_seconds: float | None,
-) -> tuple[int, bool]:
-    """Wait for `proc` to exit up to `timeout_seconds`, returning `(returncode, timed_out)`."""
-    if timeout_seconds is None:
-        return await proc.wait(), False
-    returncode = -1
-    with anyio.move_on_after(timeout_seconds) as wait_scope:
-        returncode = await proc.wait()
-    return returncode, wait_scope.cancelled_caught
-
-
-def _resolve_passthrough_exit_code(
-    *,
-    returncode: int,
-    timed_out: bool,
-    timeout_seconds: float | None,
-    interrupt_signal: signal.Signals | None,
-) -> int:
-    """Map passthrough child exit, wait timeout, or teardown/post-exit signal to the exit code."""
-    if interrupt_signal is not None:
-        return SIGNAL_EXIT_OFFSET + int(interrupt_signal)
-    if timed_out:
-        assert timeout_seconds is not None  # noqa: S101  `timed_out` is only set with a timeout.
-        msg = f"quint timed out after {timeout_seconds:g}s"
-        raise ToolExecutionError(msg)
-    if returncode < 0:
-        return SIGNAL_EXIT_OFFSET + (-returncode)
-    return returncode
-
-
-async def run_quint_passthrough(  # noqa: PLR0913  Explicit keyword seams match check helpers.
+async def run_quint_passthrough(
     *,
     toolchain: QuintToolchain,
     cwd: Path,
     args: Sequence[str],
     runner: ProcessRunner,
     command_context: CommandContext | None = None,
-    timeout_seconds: float | None = None,
 ) -> int:
-    """Run the pinned Quint binary with inherited stdio and isolated environment."""
-    forwarder = _PassthroughSignalForwarder(command_context)
-    previous_forwarder: Callable[[signal.Signals], None] | None = None
-    returncode = -1
-    timed_out = False
-    launched = False
-    needs_teardown = False
-
+    """Run the pinned Quint binary with inherited stdio, forwarding signals to it while it runs."""
+    ctx = CommandContext() if command_context is None else command_context
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
         request = _build_passthrough_request(
             toolchain=toolchain,
             cwd=cwd,
             args=args,
             scratch=scratch,
-            timeout_seconds=timeout_seconds,
         )
-        # Spawn decision point: settle any signal delivered before this point (cancelling without
-        # spawning Quint), then synchronously install the buffering forwarder before entering
-        # `runner.start()` so post-decision signals are forwarded, never turned into a teardown.
-        if command_context is not None:
-            await command_context.settle_signals()
-            previous_forwarder = command_context.set_signal_forwarder(forwarder)
+        async with runner.start(request) as proc:
+            with ctx.forward_signals_to(proc.send_signal):
+                returncode = await proc.wait()
 
-        try:
-            async with runner.start(request) as proc:
-                launched = True
-                forwarder.attach_process(proc)
-                returncode, timed_out = await _wait_for_passthrough_process(
-                    proc,
-                    timeout_seconds=timeout_seconds,
-                )
-                needs_teardown = timed_out or proc.process_group_alive()
-                if needs_teardown:
-                    forwarder.enter_teardown()
-                else:
-                    if command_context is not None:
-                        await command_context.settle_signals()
-                    forwarder.mark_finished()
-
-            if needs_teardown and command_context is not None:
-                await command_context.settle_signals()
-        except BaseException:
-            if not launched and command_context is not None:
-                command_context.set_signal_forwarder(previous_forwarder)
-            raise
-        finally:
-            if launched:
-                forwarder.mark_finished()
-
-    if command_context is not None:
-        await command_context.settle_signals()
-
-    return _resolve_passthrough_exit_code(
-        returncode=returncode,
-        timed_out=timed_out,
-        timeout_seconds=timeout_seconds,
-        interrupt_signal=forwarder.interrupt_signal,
-    )
+    return SIGNAL_EXIT_OFFSET - returncode if returncode < 0 else returncode

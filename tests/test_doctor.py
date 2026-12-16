@@ -7,17 +7,20 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import sys
 import tarfile
 from pathlib import Path
 
+import anyio
 import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint
 import smolquint.cli as cli_module
+from process_helpers import STUBBORN_GROUP, assert_all_gone, python_tool, wait_for_file
 from smolquint.cache import CacheInspection, CacheState, ToolCache
 from smolquint.capabilities import (
     Feature,
@@ -27,6 +30,7 @@ from smolquint.capabilities import (
     check_studio_capability,
     require_studio_capability,
 )
+from smolquint.command import CommandCancelledError
 from smolquint.doctor import DoctorRuntime, ToolState, run_doctor
 from smolquint.errors import SmolquintError, StudioUnavailableError, ToolExecutionError
 from smolquint.fakes import FakeDownloader, FakeProcessRunner, FakeVirtualizationProbe
@@ -295,6 +299,38 @@ async def test_system_virtualization_probe_darwin_handles_launch_error() -> None
 
     assert status.available is False
     assert "No such file" in status.detail
+
+
+@pytest.mark.anyio
+async def test_signal_during_a_hanging_probe_stops_it_and_prints_no_report(
+    tmp_path: Path,
+) -> None:
+    """Interrupting `doctor` while `sysctl` hangs kills the probe's whole process group."""
+    ready = tmp_path / "pids"
+    sysctl = tmp_path / "sysctl"
+    sysctl.write_bytes(python_tool(STUBBORN_GROUP, ready=ready))
+    sysctl.chmod(0o755)
+    runtime = DoctorRuntime(
+        host=HostPlatform.from_platform(Platform.DARWIN_ARM64),
+        cache_dir=tmp_path / "cache",
+        virtualization_probe=SystemVirtualizationProbe(
+            process_runner=AnyioProcessRunner(terminate_grace_seconds=0.1),
+            sysctl_bin=str(sysctl),
+        ),
+        pins=_test_pin_set(),
+    )
+
+    async def _signal_when_ready() -> None:
+        await wait_for_file(ready)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_signal_when_ready)
+        with pytest.raises(CommandCancelledError, match=r"^Doctor interrupted by SIGINT\.$"):
+            await cli_module.run_command_async(
+                lambda _ctx: run_doctor(runtime), command_label="Doctor"
+            )
+    await assert_all_gone(ready)
 
 
 @pytest.mark.anyio
@@ -1346,7 +1382,6 @@ def test_default_doctor_runtime_uses_cache_override_and_host_detection(
     assert runtime.cache_error is None
     assert runtime.host.system
     assert runtime.host.machine
-    assert isinstance(runtime.process_runner, AnyioProcessRunner)
 
 
 @pytest.mark.anyio

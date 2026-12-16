@@ -1,12 +1,9 @@
 # Copyright 2026 Steven Cutting
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
-import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import anyio
 
 from smolquint.cache import ToolCache, ensure_cache_outside_project, resolve_cache_dir
 from smolquint.command import CommandContext
@@ -128,7 +125,6 @@ async def _prepare_quint_toolchain(
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
-        thread_limiter=runtime.process_runner.thread_limiter(),
     )
     quint_binary = await cache.ensure_binary(runtime.pins.quint_for(runtime.platform))
     quint_home = await cache.ensure_project_quint_home(
@@ -243,7 +239,6 @@ async def _prepare_verify_toolchain(project_root: Path, runtime: Runtime) -> Ver
         cache_dir=runtime.cache_dir,
         downloader=runtime.downloader,
         project_root=project_root,
-        thread_limiter=runtime.process_runner.thread_limiter(),
     )
     quint_pin = runtime.pins.quint_for(runtime.platform)
     evaluator_pin = runtime.pins.evaluator_for(runtime.platform)
@@ -338,36 +333,6 @@ async def _run_planned_verify_check(
     )
 
 
-async def _emit_verify_receipt_if_requested(
-    *,
-    receipt_target: tuple[Path, ReceiptIdentity] | None,
-    platform: Platform,
-    effective_part: VerifyPart,
-    report: VerifyReport,
-    command_ctx: CommandContext | None,
-) -> None:
-    """Settle signals before writing the receipt and remove it if cancelled during write."""
-    if receipt_target is None:
-        return
-    target_path, identity = receipt_target
-    receipt = build_verify_receipt(
-        identity=identity,
-        platform=platform,
-        part=effective_part,
-        report=report,
-    )
-    if command_ctx is not None:
-        await command_ctx.settle_signals()
-    write_verify_receipt(target_path, receipt)
-    if command_ctx is not None:
-        try:
-            await command_ctx.settle_signals()
-        except BaseException:
-            with contextlib.suppress(OSError):
-                target_path.unlink(missing_ok=True)
-            raise
-
-
 async def run_verify(
     project_dir: Path,
     runtime: Runtime,
@@ -391,9 +356,6 @@ async def run_verify(
             receipt_path,
             ReceiptIdentity.capture(config, pins=runtime.pins),
         )
-
-    if command_ctx is not None:
-        await command_ctx.settle_signals()
 
     if part is not None:
         planned = plan_verify_checks(config)
@@ -451,13 +413,18 @@ async def run_verify(
         report = VerifyReport(checks=(*instance_results, *mutant_results))
         effective_part = VerifyPart(index=1, total=1)
 
-    await _emit_verify_receipt_if_requested(
-        receipt_target=receipt_target,
-        platform=runtime.platform,
-        effective_part=effective_part,
-        report=report,
-        command_ctx=command_ctx,
-    )
+    # No await may follow this write: a cancelled run must not leave a receipt behind.
+    if receipt_target is not None:
+        target_path, identity = receipt_target
+        write_verify_receipt(
+            target_path,
+            build_verify_receipt(
+                identity=identity,
+                platform=runtime.platform,
+                part=effective_part,
+                report=report,
+            ),
+        )
     return report
 
 
@@ -468,5 +435,4 @@ async def run_verify_join(
     pins: PinSet = SHIPPED_PINS,
 ) -> VerifyJoinReport:
     """Validate and join verification receipts against the current config and pin set offline."""
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
     return join_verify_receipts(project_dir, receipt_paths, pins=pins)

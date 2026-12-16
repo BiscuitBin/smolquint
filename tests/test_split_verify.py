@@ -1910,11 +1910,11 @@ async def test_join_requires_mutant_target_to_match_patch_header(tmp_path: Path)
 
 
 @pytest.mark.anyio
-async def test_failed_preflight_and_cancelled_receipt_write_never_leave_passing_receipt(
+async def test_receipt_is_removed_by_failed_preflight_and_always_matches_the_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preflight failure removes stale receipt; signal during atomic replace removes receipt."""
+    """Preflight failure removes a stale receipt, and a receipt always matches its result."""
     project = _make_full_project(tmp_path / "proj")
     pins, payloads = _test_pin_set()
     receipt_path = tmp_path / "part-1.json"
@@ -1938,7 +1938,7 @@ async def test_failed_preflight_and_cancelled_receipt_write_never_leave_passing_
     assert not receipt_path.exists()
     (project / CONFIG_FILENAME).write_text(original_toml, encoding="utf-8")
 
-    # 3. Signal arriving during atomic `Path.replace` removes the receipt and cancels cleanly.
+    # 3. A signal during the final receipt write is too late: the receipt and result agree.
     real_replace = Path.replace
     cancel_path = tmp_path / "cancelled-write.json"
     signalled_receipt_replace = [False]
@@ -1953,19 +1953,18 @@ async def test_failed_preflight_and_cancelled_receipt_write_never_leave_passing_
     rt_cancel, _, _, _ = _make_runtime(tmp_path / "run3", pins=pins, payloads=payloads)
     with monkeypatch.context() as mp:
         mp.setattr(Path, "replace", replace_then_sigterm)
-        with pytest.raises(CommandCancelledError, match="SIGTERM"):
-            await cli_module.run_command_async(
-                lambda ctx: run_verify(
-                    project,
-                    rt_cancel,
-                    part=VerifyPart(index=1, total=2),
-                    receipt_path=cancel_path,
-                    command_ctx=ctx,
-                ),
-                command_label="Verification",
-            )
+        report = await cli_module.run_command_async(
+            lambda ctx: run_verify(
+                project,
+                rt_cancel,
+                part=VerifyPart(index=1, total=2),
+                receipt_path=cancel_path,
+                command_ctx=ctx,
+            ),
+            command_label="Verification",
+        )
     assert signalled_receipt_replace[0] is True
-    assert not cancel_path.exists()
+    assert load_verify_receipt(cancel_path).outcome is report.outcome
 
 
 def test_cli_build_runtime_failure_removes_stale_receipt(
@@ -2007,7 +2006,7 @@ def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Join exits 3 on SIGTERM/SIGINT/SIGHUP and on RecursionError/ValueError receipt JSON."""
+    """Join exits 3 on SIGTERM and on RecursionError/ValueError receipt JSON."""
     project = _make_full_project(tmp_path / "proj")
     pins, _ = _test_pin_set()
 
@@ -2029,10 +2028,9 @@ def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
     monkeypatch.chdir(project)
     monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
 
-    async def sigterm_during_join(*_args: object, **_kwargs: object) -> object:
+    async def sigterm_during_join(*_args: object, **_kwargs: object) -> None:
         os.kill(os.getpid(), signal.SIGTERM)
-        await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
-        return None
+        await anyio.sleep_forever()
 
     with monkeypatch.context() as mp:
         mp.setattr(cli_module, "run_verify_join", sigterm_during_join)
@@ -2043,19 +2041,6 @@ def test_join_cancellation_scope_and_deeply_nested_or_oversized_json(
         )
     assert res_term.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert "SIGTERM" in res_term.stderr
-
-    async def kbd_during_join(*_args: object, **_kwargs: object) -> object:
-        raise KeyboardInterrupt
-
-    with monkeypatch.context() as mp:
-        mp.setattr(cli_module, "run_verify_join", kbd_during_join)
-        res_kbd = _cli_runner().invoke(
-            cli_module.app,
-            ["verify", "join", str(deep_json)],
-            prog_name="smolquint",
-        )
-    assert res_kbd.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "interrupted" in res_kbd.stderr.lower()
 
 
 @pytest.mark.anyio

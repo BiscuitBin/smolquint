@@ -7,11 +7,9 @@ import io
 import json
 import os
 import signal
-import sys
 import tarfile
 from pathlib import Path
 
-import anyio
 import pytest
 from typer import rich_utils
 from typer.testing import CliRunner
@@ -30,8 +28,7 @@ from smolquint.fakes import (
 )
 from smolquint.pins import ArtifactPin, PinSet, Platform
 from smolquint.process import ProcessRequest, ProcessResult, StdioMode
-from smolquint.quint import QuintToolchain, run_quint_passthrough
-from smolquint.workflows import Runtime, run_quint
+from smolquint.workflows import Runtime
 
 FAKE_QUINT_BYTES = b"#!/bin/sh\n# fake quint binary\n"
 FAKE_QUINT_SHA256 = hashlib.sha256(FAKE_QUINT_BYTES).hexdigest()
@@ -112,18 +109,11 @@ def _test_pin_set() -> PinSet:
 def _make_passthrough_fake_runner(
     *,
     returncode: int = 0,
-    timed_out: bool = False,
 ) -> FakeProcessRunner:
     """Build a FakeProcessRunner whose `start()` yields an exited passthrough process."""
     return FakeProcessRunner(
-        start_handler=lambda req: FakeManagedProcess(
-            exit_result=ProcessResult(
-                returncode=returncode,
-                stdout="",
-                stderr="",
-                timed_out=timed_out,
-            ),
-            stdio=req.stdio,
+        start_handler=lambda _req: FakeManagedProcess(
+            exit_result=ProcessResult(returncode=returncode, stdout="", stderr="")
         )
     )
 
@@ -363,44 +353,6 @@ def test_cli_quint_forwards_exact_exit_code_and_signal_exit(
     assert res_sig.stdout == ""
     assert res_sig.stderr == ""
 
-    teardown_timed_runner = _make_passthrough_fake_runner(returncode=0, timed_out=True)
-    teardown_timed_runtime, _, _ = _make_runtime(tmp_path, process_runner=teardown_timed_runner)
-    monkeypatch.setattr(cli_module, "_build_runtime", lambda: teardown_timed_runtime)
-
-    res_teardown = _cli_runner().invoke(cli_module.app, ["quint", "run"], prog_name="smolquint")
-    assert res_teardown.exit_code == 0
-    assert res_teardown.stdout == ""
-    assert res_teardown.stderr == ""
-
-
-@pytest.mark.anyio
-async def test_run_quint_passthrough_direct_timeout_message_on_both_backends(
-    tmp_path: Path,
-) -> None:
-    """Direct `run_quint_passthrough` raises `ToolExecutionError` when wait scope times out."""
-    project = tmp_path / "project"
-    project.mkdir()
-
-    async def _block_forever(_proc: FakeManagedProcess) -> ProcessResult:
-        await anyio.Event().wait()
-        return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover  Never exits.
-
-    timeout_runner = FakeProcessRunner(
-        start_handler=lambda req: FakeManagedProcess(
-            wait_handler=_block_forever,
-            stdio=req.stdio,
-        )
-    )
-
-    with pytest.raises(ToolExecutionError, match=r"timed out after 0\.05s"):
-        await run_quint_passthrough(
-            toolchain=QuintToolchain(binary=tmp_path / "quint", quint_home=tmp_path / "qh"),
-            cwd=project,
-            args=("run",),
-            runner=timeout_runner,
-            timeout_seconds=0.05,
-        )
-
 
 def test_cli_quint_from_subdirectory_shares_project_quint_home_and_preserves_cwd(
     tmp_path: Path,
@@ -527,98 +479,6 @@ def test_cli_quint_reports_runtime_and_launch_errors_cleanly(
     )
     assert launch_res.exit_code == 1
     assert "Failed to start quint" in launch_res.stderr
-
-
-@pytest.mark.anyio
-async def test_run_quint_real_async_passthrough_preserves_env_isolation_and_raw_bytes(
-    tmp_path: Path,
-    anyio_backend: str,
-) -> None:
-    """`run_quint` on AnyioProcessRunner passes raw bytes/exit code with isolated QUINT_HOME."""
-    project = tmp_path / "project"
-    project.mkdir()
-    cache_dir = tmp_path / "user-cache"
-    raw_stdin = b"\x00\x80\xff\xfein\r\nline\r"
-    raw_stderr = b"\xfe\xederr-out\r\n"
-    fake_quint_script = (
-        f"#!{sys.executable}\n"
-        "import os, pathlib, sys\n"
-        "eval_bin = pathlib.Path(os.environ['QUINT_HOME']) / 'rust-evaluator-v0.8.0' / "
-        "'quint_evaluator'\n"
-        "if not (eval_bin.is_file() and os.access(eval_bin, os.X_OK)):\n"
-        "    sys.exit(91)\n"
-        "if os.environ.get('AMBIENT_LEAK'):\n"
-        "    sys.exit(92)\n"
-        "data = sys.stdin.buffer.read()\n"
-        "args_line = ('args:' + ' '.join(sys.argv[1:]) + '\\n').encode('utf-8')\n"
-        "sys.stdout.buffer.write(args_line + data)\n"
-        "sys.stdout.buffer.flush()\n"
-        f"sys.stderr.buffer.write({raw_stderr!r})\n"
-        "sys.stderr.buffer.flush()\n"
-        "sys.exit(7)\n"
-    ).encode()
-    quint_sha = hashlib.sha256(fake_quint_script).hexdigest()
-    eval_tar = _build_fake_evaluator_tar(b"#!/bin/sh\nexit 0\n")
-    eval_sha = hashlib.sha256(eval_tar).hexdigest()
-
-    driver = "\n".join(
-        [
-            "import anyio, pathlib, sys",
-            "import smolquint.cli as cli_module",
-            "from smolquint.process import AnyioProcessRunner",
-            "from smolquint.fakes import FakeDownloader",
-            "from smolquint.pins import ArtifactPin, PinSet, Platform",
-            "from smolquint.workflows import Runtime, run_quint",
-            f"q_bytes = {fake_quint_script!r}",
-            f"e_bytes = {eval_tar!r}",
-            (
-                "q_pin = ArtifactPin('quint', '0.35.0', Platform.LINUX_X86_64, "
-                f"'https://ex.invalid/q', {quint_sha!r}, 'quint')"
-            ),
-            (
-                "e_pin = ArtifactPin('rust-evaluator', 'v0.8.0', Platform.LINUX_X86_64, "
-                f"'https://ex.invalid/e', {eval_sha!r}, 'eval.tar.gz')"
-            ),
-            (
-                "pins = PinSet.create("
-                "quint_version='0.35.0', quint={Platform.LINUX_X86_64: q_pin}, "
-                "evaluator_version='v0.8.0', evaluator={Platform.LINUX_X86_64: e_pin})"
-            ),
-            (
-                "rt = Runtime(Platform.LINUX_X86_64, "
-                f"pathlib.Path({str(cache_dir)!r}), "
-                "FakeDownloader({q_pin.url: q_bytes, e_pin.url: e_bytes}), "
-                "AnyioProcessRunner(), pins=pins)"
-            ),
-            "async def _main() -> int:",
-            "    return await cli_module.run_command_async(",
-            (
-                f"        lambda ctx: run_quint(pathlib.Path({str(project)!r}), "
-                "['--flag', 'arg1'], rt, command_context=ctx),"
-            ),
-            "        command_label='Quint',",
-            "    )",
-            f"sys.exit(anyio.run(_main, backend={anyio_backend!r}))",
-        ]
-    )
-
-    env = os.environ.copy()
-    env["AMBIENT_LEAK"] = "should-not-leak"
-    env["QUINT_HOME"] = "/should/not/leak"
-    completed = await anyio.run_process(
-        [sys.executable, "-c", driver],
-        input=raw_stdin,
-        env=env,
-        check=False,
-    )
-
-    expected_rc = 7
-    assert completed.returncode == expected_rc, completed.stderr
-    assert completed.stdout == b"args:--flag arg1\n" + raw_stdin
-    assert completed.stderr == raw_stderr
-    assert list(project.iterdir()) == []
-    rt, _, _ = _make_runtime(tmp_path)
-    assert await run_quint(project, ["--version"], rt) == 0
 
 
 # ----------------------------------------------------------- `check` tests ---

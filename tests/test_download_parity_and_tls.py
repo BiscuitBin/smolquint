@@ -34,7 +34,7 @@ from smolquint.download import (
     _resolve_proxy_for_url,
 )
 from smolquint.errors import DownloadError
-from smolquint.fakes import FakeDownloader, FakeProcessRunner
+from smolquint.fakes import FakeProcessRunner
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import AnyioProcessRunner, ProcessRequest
 from smolquint.verify import VERIFY_EXIT_TOOL_ERROR
@@ -657,200 +657,6 @@ async def test_httpx_downloader_allows_10_https_redirects_and_rejects_11(
 # ---------------------------------------------------------------------------
 
 
-def _install_blocking_remove_corrupt(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    limiter: anyio.CapacityLimiter,
-    started_w: int,
-    release_r: int,
-) -> dict[str, object]:
-    """Patch `smolquint.cache._remove_corrupt_entry` to block on a pipe and record state."""
-    import smolquint.cache as cache_module  # noqa: PLC0415  Patch internal delete helper.
-
-    real_remove = cache_module._remove_corrupt_entry  # noqa: SLF001
-    state: dict[str, object] = {"started": False, "finished": False, "borrowed": 0}
-
-    def blocking_remove(target: Path) -> None:
-        state["started"] = True
-        state["borrowed"] = limiter.borrowed_tokens
-        _write_byte_quietly(started_w)
-        _wait_fd_byte(release_r, timeout_seconds=5.0)
-        real_remove(target)
-        state["finished"] = True
-
-    monkeypatch.setattr(cache_module, "_remove_corrupt_entry", blocking_remove)
-    return state
-
-
-@pytest.mark.anyio
-async def test_remove_corrupt_entry_runs_in_limited_worker_never_abandoned(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`_remove_corrupt_entry` offloads onto `cache.thread_limiter()` without blocking the loop."""
-    archive_bytes = _build_deterministic_tgz({"quint_evaluator": (b"#!/bin/sh\nexit 0\n", 0o755)})
-    pin = ArtifactPin(
-        name="rust-evaluator",
-        version="v0.8.0",
-        platform=Platform.LINUX_X86_64,
-        url="https://downloads.example.invalid/eval.tgz",
-        sha256=hashlib.sha256(archive_bytes).hexdigest(),
-        filename="eval.tgz",
-        kind=ArtifactKind.ARCHIVE,
-        required_executables=(Path("quint_evaluator"),),
-    )
-    limiter = anyio.CapacityLimiter(1)
-    cache = ToolCache(
-        cache_dir=tmp_path / "cache",
-        downloader=FakeDownloader({pin.url: archive_bytes}),
-        thread_limiter=limiter,
-    )
-    corrupt_dir = cache.archive_dir(pin)
-    corrupt_dir.mkdir(parents=True)
-    (corrupt_dir / "corrupt.txt").write_text("bad\n", encoding="utf-8")
-
-    r_s, w_s = os.pipe()
-    r_g, w_g = os.pipe()
-    state = _install_blocking_remove_corrupt(
-        monkeypatch, limiter=limiter, started_w=w_s, release_r=r_g
-    )
-    wait_limiter = anyio.CapacityLimiter(1)
-    ticks = 0
-    stop_hb = anyio.Event()
-    cancelled = False
-    exited_before_finish = False
-
-    async def _hb() -> None:
-        nonlocal ticks
-        while not stop_hb.is_set():
-            ticks += 1
-            await anyio.sleep(0.005)
-
-    try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(_hb)
-            try:
-                with anyio.CancelScope() as scope:
-
-                    async def _cancel() -> None:
-                        await anyio.to_thread.run_sync(_wait_fd_byte, r_s, limiter=wait_limiter)
-                        ticks_before = ticks
-                        await anyio.sleep(0.025)
-                        assert ticks > ticks_before
-                        scope.cancel()
-                        await anyio.sleep(0.025)
-                        assert state["finished"] is False
-                        _write_byte_quietly(w_g)
-
-                    tg.start_soon(_cancel)
-                    try:
-                        await cache.ensure_archive(
-                            pin, required_executables=pin.required_executables
-                        )
-                    except anyio.get_cancelled_exc_class():
-                        cancelled = True
-                        exited_before_finish = not state["finished"]
-                        raise
-            finally:
-                stop_hb.set()
-    finally:
-        _write_byte_quietly(w_g)
-        _close_fds((r_s, w_s, r_g, w_g))
-
-    assert (
-        state,
-        cancelled,
-        exited_before_finish,
-        limiter.borrowed_tokens,
-        corrupt_dir.exists(),
-    ) == (
-        {"started": True, "finished": True, "borrowed": 1},
-        True,
-        False,
-        0,
-        False,
-    )
-
-
-@pytest.mark.anyio
-async def test_ensure_archive_staging_rmtree_runs_in_shielded_limited_worker_on_cancel(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Staging `rmtree` in `ensure_archive`'s `finally` runs on limiter inside a shielded scope."""
-    import smolquint.cache as cache_module  # noqa: PLC0415  Patch internal staging cleanup.
-
-    archive_bytes = _build_deterministic_tgz({"quint_evaluator": (b"#!/bin/sh\nexit 0\n", 0o755)})
-    pin = ArtifactPin(
-        name="rust-evaluator",
-        version="v0.8.0",
-        platform=Platform.LINUX_X86_64,
-        url="https://downloads.example.invalid/eval.tgz",
-        sha256=hashlib.sha256(archive_bytes).hexdigest(),
-        filename="eval.tgz",
-        kind=ArtifactKind.ARCHIVE,
-        required_executables=(Path("quint_evaluator"),),
-    )
-    limiter = anyio.CapacityLimiter(1)
-    cache_dir = tmp_path / "cache"
-    r_s, w_s = os.pipe()
-    r_g, w_g = os.pipe()
-    real_remove_staging = cache_module._remove_staging_tree  # noqa: SLF001
-    state = {"started": False, "finished": False, "borrowed": 0}
-
-    def blocking_remove_staging(path: Path) -> None:
-        state["started"] = True
-        state["borrowed"] = limiter.borrowed_tokens
-        _write_byte_quietly(w_s)
-        _wait_fd_byte(r_g, timeout_seconds=5.0)
-        real_remove_staging(path)
-        state["finished"] = True
-
-    monkeypatch.setattr(cache_module, "_remove_staging_tree", blocking_remove_staging)
-    dl_entered = anyio.Event()
-
-    async def _slow_dl(_url: str, _dest: Path) -> None:
-        dl_entered.set()
-        await anyio.sleep(60)
-
-    cache = ToolCache(
-        cache_dir=cache_dir,
-        downloader=FakeDownloader(handler=_slow_dl),
-        thread_limiter=limiter,
-    )
-    wait_limiter = anyio.CapacityLimiter(1)
-    cancelled = False
-
-    try:
-        async with anyio.create_task_group() as tg:
-            with anyio.CancelScope() as scope:
-
-                async def _cancel_then_release() -> None:
-                    await dl_entered.wait()
-                    scope.cancel()
-                    await anyio.to_thread.run_sync(_wait_fd_byte, r_s, limiter=wait_limiter)
-                    await anyio.sleep(0.02)
-                    assert state["finished"] is False
-                    _write_byte_quietly(w_g)
-
-                tg.start_soon(_cancel_then_release)
-                try:
-                    await cache.ensure_archive(pin, required_executables=pin.required_executables)
-                except anyio.get_cancelled_exc_class():
-                    cancelled = True
-                    raise
-    finally:
-        _write_byte_quietly(w_g)
-        _close_fds((r_s, w_s, r_g, w_g))
-
-    assert (state, cancelled, limiter.borrowed_tokens) == (
-        {"started": True, "finished": True, "borrowed": 1},
-        True,
-        0,
-    )
-    assert _dir_entries(cache_dir / "staging") == []
-
-
 # ---------------------------------------------------------------------------
 # (5) Zero descriptor leak & zero ResourceWarning on cancel after ClientHello
 # ---------------------------------------------------------------------------
@@ -1095,7 +901,7 @@ async def test_two_real_installer_processes_serialize_and_download_once(
     child_env = {k: v for k, v in os.environ.items() if k not in excluded}
     child_env["SSL_CERT_FILE"] = str(tls.ca1_cert)
 
-    runner = AnyioProcessRunner(terminate_grace_seconds=0.3, drain_timeout_seconds=0.3)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.3)
     results: list[tuple[int, str, str]] = []
 
     async def _run_installer() -> None:

@@ -6,10 +6,10 @@ import fcntl
 import gzip
 import hashlib
 import io
-import math
 import os
 import select
 import shutil
+import signal
 import stat
 import sys
 import tarfile
@@ -20,8 +20,10 @@ import anyio
 import pytest
 import respx
 
+from process_helpers import cli_request, wait_for_file
 from smolquint.cache import (
     ARCHIVE_MANIFEST_NAME,
+    LOCK_RETRY_SECONDS,
     CacheInspection,
     CacheState,
     ToolCache,
@@ -42,8 +44,6 @@ from smolquint.process import AnyioProcessRunner, ProcessRequest
 
 EXPECTED_TWO_DOWNLOADS = 2
 NON_EXEC_FILE_MODE = 0o644
-FAST_LOCK_INITIAL_BACKOFF = 0.005
-FAST_LOCK_MAX_BACKOFF = 0.02
 SMALL_STREAM_CHUNK = 16
 
 
@@ -74,17 +74,6 @@ def _close_fds(fds: tuple[int, ...]) -> None:
     for fd in fds:
         with contextlib.suppress(OSError):
             os.close(fd)
-
-
-def _file_ready(path: Path) -> bool:
-    return path.is_file() and path.stat().st_size > 0
-
-
-async def _wait_for_file(path: Path, *, timeout_seconds: float = 5.0) -> None:
-    """Wait asynchronously until `path` exists and is non-empty."""
-    with anyio.fail_after(timeout_seconds):
-        while not _file_ready(path):  # noqa: ASYNC110  Polls child readiness file.
-            await anyio.sleep(0.01)
 
 
 def _sample_pin(payload: bytes) -> ArtifactPin:
@@ -169,32 +158,6 @@ def test_resolve_cache_dir_and_tool_cache_refuse_cache_inside_project(tmp_path: 
     assert resolved == sibling.resolve()
     cache = ToolCache(cache_dir=sibling, downloader=FakeDownloader(), project_root=project)
     assert cache.cache_dir == sibling.resolve()
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"thread_limiter_tokens": 0}, "thread_limiter_tokens"),
-        ({"thread_limiter_tokens": True}, "thread_limiter_tokens"),
-        ({"lock_initial_backoff_seconds": 0}, "lock_initial_backoff_seconds"),
-        ({"lock_initial_backoff_seconds": math.inf}, "lock_initial_backoff_seconds"),
-        ({"lock_initial_backoff_seconds": True}, "lock_initial_backoff_seconds"),
-        ({"lock_max_backoff_seconds": -0.1}, "lock_max_backoff_seconds"),
-        ({"lock_max_backoff_seconds": math.nan}, "lock_max_backoff_seconds"),
-        (
-            {"lock_initial_backoff_seconds": 0.1, "lock_max_backoff_seconds": 0.05},
-            "lock_max_backoff_seconds",
-        ),
-    ],
-)
-def test_tool_cache_rejects_invalid_tuning_parameters(
-    tmp_path: Path,
-    kwargs: dict[str, object],
-    match: str,
-) -> None:
-    """Invalid limiter token counts or lock back-off bounds raise ValueError."""
-    with pytest.raises(ValueError, match=match):
-        ToolCache(cache_dir=tmp_path / "cache", downloader=FakeDownloader(), **kwargs)  # type: ignore[arg-type]
 
 
 @pytest.mark.anyio
@@ -802,7 +765,7 @@ async def test_corrupted_cached_archive_recovers_by_removing_and_redownloading(
 
 @pytest.mark.anyio
 async def test_cache_flock_serializes_concurrent_ensure_binary(tmp_path: Path) -> None:
-    """`ensure_binary` polls non-blocking flock with anyio.sleep and re-checks validity."""
+    """A waiter reuses the binary that the lock holder published, without downloading."""
     bin_payload = b"#!/bin/sh\necho peer-bin\n"
     bin_pin = _sample_pin(bin_payload)
     cache_dir = tmp_path / "cache"
@@ -810,8 +773,6 @@ async def test_cache_flock_serializes_concurrent_ensure_binary(tmp_path: Path) -
     bin_cache = ToolCache(
         cache_dir=cache_dir,
         downloader=bin_downloader,
-        lock_initial_backoff_seconds=FAST_LOCK_INITIAL_BACKOFF,
-        lock_max_backoff_seconds=FAST_LOCK_MAX_BACKOFF,
     )
     bin_target = bin_cache.binary_path(bin_pin)
     bin_target.parent.mkdir(parents=True, exist_ok=True)
@@ -835,7 +796,7 @@ async def test_cache_flock_serializes_concurrent_ensure_binary(tmp_path: Path) -
             tg.start_soon(_wait_bin)
             await waiter_started.wait()
             # Let the waiter spin at least once against the held lock without completing.
-            await anyio.sleep(FAST_LOCK_INITIAL_BACKOFF * 3)
+            await anyio.sleep(LOCK_RETRY_SECONDS * 2)
             assert waiter_result == []
             # Peer publishes valid binary while holding lock; waiter must reuse without download.
             bin_target.write_bytes(bin_payload)
@@ -853,7 +814,7 @@ async def test_cache_flock_serializes_concurrent_ensure_binary(tmp_path: Path) -
 
 @pytest.mark.anyio
 async def test_cache_flock_serializes_concurrent_ensure_archive(tmp_path: Path) -> None:
-    """`ensure_archive` polls non-blocking flock with anyio.sleep and re-checks validity."""
+    """A waiter reuses the archive that the lock holder published, without downloading."""
     cache_dir = tmp_path / "cache"
     locks_dir = cache_dir / "locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
@@ -870,8 +831,6 @@ async def test_cache_flock_serializes_concurrent_ensure_archive(tmp_path: Path) 
     arch_cache = ToolCache(
         cache_dir=cache_dir,
         downloader=arch_downloader,
-        lock_initial_backoff_seconds=FAST_LOCK_INITIAL_BACKOFF,
-        lock_max_backoff_seconds=FAST_LOCK_MAX_BACKOFF,
     )
     arch_target = arch_cache.archive_dir(arch_pin)
     arch_lock_path = locks_dir / f"{arch_pin.name}-{arch_pin.sha256}"
@@ -891,7 +850,7 @@ async def test_cache_flock_serializes_concurrent_ensure_archive(tmp_path: Path) 
         async with anyio.create_task_group() as tg:
             tg.start_soon(_wait_arch)
             await waiter_started.wait()
-            await anyio.sleep(FAST_LOCK_INITIAL_BACKOFF * 3)
+            await anyio.sleep(LOCK_RETRY_SECONDS * 2)
             assert arch_result == []
             arch_target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(seeded_dir, arch_target)
@@ -931,10 +890,8 @@ async def test_artifact_lock_waiter_cancels_while_another_process_holds_lock(
     cache = ToolCache(
         cache_dir=cache_dir,
         downloader=downloader,
-        lock_initial_backoff_seconds=FAST_LOCK_INITIAL_BACKOFF,
-        lock_max_backoff_seconds=FAST_LOCK_MAX_BACKOFF,
     )
-    runner = AnyioProcessRunner(terminate_grace_seconds=0.2, drain_timeout_seconds=0.2)
+    runner = AnyioProcessRunner(terminate_grace_seconds=0.2)
 
     async with runner.start(
         ProcessRequest(
@@ -942,7 +899,7 @@ async def test_artifact_lock_waiter_cancels_while_another_process_holds_lock(
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
         )
     ):
-        await _wait_for_file(ready_file)
+        await wait_for_file(ready_file)
         fds_before = _open_fd_count()
         waiter_started = anyio.Event()
         waiter_cancelled = False
@@ -961,7 +918,7 @@ async def test_artifact_lock_waiter_cancels_while_another_process_holds_lock(
 
                 async def _cancel_waiter() -> None:
                     await waiter_started.wait()
-                    await anyio.sleep(FAST_LOCK_INITIAL_BACKOFF * 3)
+                    await anyio.sleep(LOCK_RETRY_SECONDS * 2)
                     wait_scope.cancel()
 
                 tg.start_soon(_cancel_waiter)
@@ -981,8 +938,47 @@ async def test_artifact_lock_waiter_cancels_while_another_process_holds_lock(
             os.close(probe_fd)
 
 
+@pytest.mark.anyio
+async def test_one_ctrl_c_stops_a_command_waiting_for_a_cache_lock(tmp_path: Path) -> None:
+    """`smolquint check` waiting on a lock held elsewhere exits on the first SIGINT."""
+    project = tmp_path / "project"
+    (project / "specs").mkdir(parents=True)
+    (project / "specs" / "a.qnt").write_text("module a {}\n", encoding="utf-8")
+    (project / "smolquint.toml").write_text('specs = ["specs/a.qnt"]\n', encoding="utf-8")
+    waiting = tmp_path / "waiting"
+    request = cli_request(
+        "check",
+        project=project,
+        quint=b"#!/bin/sh\n",
+        setup=f"""
+import fcntl, os
+import smolquint.cache as cache
+real_flock = fcntl.flock
+def flock(fd, op):
+    try:
+        real_flock(fd, op)
+    except BlockingIOError:
+        pathlib.Path({str(waiting)!r}).touch()
+        raise
+cache.fcntl.flock = flock
+pin = runtime.pins.quint_for(runtime.platform)
+locks = runtime.cache_dir / "locks"
+locks.mkdir(parents=True)
+holder = os.open(locks / f"{{pin.name}}-{{pin.sha256}}", os.O_CREAT | os.O_RDWR)
+real_flock(holder, fcntl.LOCK_EX)
+""",
+    )
+    async with AnyioProcessRunner().start(request) as cli:
+        await wait_for_file(waiting)
+        os.kill(cli.pid, signal.SIGINT)
+        with anyio.fail_after(5):
+            assert await cli.wait() == 128 + signal.SIGINT
+        result = await cli.terminate()
+    assert result.stderr == "Error: Check interrupted by SIGINT.\n"
+
+
 # ---------------------------------------------------------------------------
-# Mid-download cancellation & limited non-abandoned hashing/extraction threads
+# Cancellation during download and extraction
 # ---------------------------------------------------------------------------
 
 
@@ -1108,7 +1104,6 @@ async def test_ensure_archive_cancel_mid_download_leaves_no_partial_artifact(
 def _install_blocking_extract(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    limiter: anyio.CapacityLimiter,
     started_w: int,
     release_r: int,
 ) -> dict[str, object]:
@@ -1116,7 +1111,7 @@ def _install_blocking_extract(
     import smolquint.cache as cache_module  # noqa: PLC0415  Patch internal extraction worker.
 
     real_extract = cache_module._extract_archive_safely  # noqa: SLF001  Delegate after unblock.
-    observed: dict[str, object] = {"started": False, "finished": False, "borrowed": 0}
+    observed: dict[str, object] = {"started": False, "finished": False}
 
     def blocking_extract(
         archive_path: Path,
@@ -1126,7 +1121,6 @@ def _install_blocking_extract(
         required_executables: tuple[Path, ...],
     ) -> None:
         observed["started"] = True
-        observed["borrowed"] = limiter.borrowed_tokens
         _write_byte_quietly(started_w)
         _wait_fd_byte(release_r, timeout_seconds=5.0)
         real_extract(
@@ -1142,65 +1136,45 @@ def _install_blocking_extract(
 
 
 @pytest.mark.anyio
-async def test_archive_extraction_runs_in_limited_worker_thread_and_never_abandons_on_cancel(
+async def test_cancel_during_extraction_waits_for_the_worker_to_finish(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Archive extraction uses `ToolCache.thread_limiter()` and is never abandoned on cancel."""
+    """Cancelling mid-extraction never abandons the worker or publishes a partial archive."""
     archive_bytes = _evaluator_tar_bytes(b"#!/bin/sh\necho extract-worker\n")
     pin = _sample_archive_pin(archive_bytes)
-    limiter = anyio.CapacityLimiter(1)
     cache_dir = tmp_path / "cache"
     cache = ToolCache(
         cache_dir=cache_dir,
         downloader=FakeDownloader({pin.url: archive_bytes}),
-        thread_limiter=limiter,
     )
     started_r, started_w = os.pipe()
     release_r, release_w = os.pipe()
     observed = _install_blocking_extract(
         monkeypatch,
-        limiter=limiter,
         started_w=started_w,
         release_r=release_r,
     )
-    exited_before_finish = False
-    cancelled = False
-    wait_limiter = anyio.CapacityLimiter(1)
 
     try:
-
-        async def _run_ensure() -> None:
-            nonlocal cancelled, exited_before_finish
-            try:
-                await cache.ensure_archive(pin, required_executables=(Path("quint_evaluator"),))
-            except anyio.get_cancelled_exc_class():
-                cancelled = True
-                if not observed["finished"]:
-                    exited_before_finish = True
-                raise
-
         async with anyio.create_task_group() as tg:
             with anyio.CancelScope() as work_scope:
 
                 async def _cancel_and_release() -> None:
-                    await anyio.to_thread.run_sync(_wait_fd_byte, started_r, limiter=wait_limiter)
+                    await anyio.to_thread.run_sync(_wait_fd_byte, started_r)
                     work_scope.cancel()
                     await anyio.sleep(0.03)
                     assert observed["finished"] is False
                     _write_byte_quietly(release_w)
 
                 tg.start_soon(_cancel_and_release)
-                await _run_ensure()
+                await cache.ensure_archive(pin, required_executables=(Path("quint_evaluator"),))
     finally:
         _write_byte_quietly(release_w)
         _close_fds((started_r, started_w, release_r, release_w))
 
-    assert observed == {"started": True, "finished": True, "borrowed": 1}
-    assert cancelled is True
-    assert exited_before_finish is False
-    assert limiter.borrowed_tokens == 0
-    assert not cache.archive_dir(pin).exists()
+    assert observed == {"started": True, "finished": True}
+    assert await cache.inspect(pin) == CacheInspection(state=CacheState.VALID)
     assert list((cache_dir / "staging").iterdir()) == []
 
 

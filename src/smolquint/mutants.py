@@ -966,9 +966,6 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
                     detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
                 )
 
-            if command_ctx is not None:
-                await command_ctx.settle_signals()
-
             single_prop_instance = replace(
                 instance,
                 spec=snapshot.canonical_entry,
@@ -1044,7 +1041,7 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
         else contextlib.nullcontext()
     )
     with ctx_cm:
-        result = await _verify_mutant_body(
+        return await _verify_mutant_body(
             check_id=check_id,
             toolchain=toolchain,
             project_root=project_root,
@@ -1056,6 +1053,3 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
             configured_specs=configured_specs,
             command_ctx=command_ctx,
         )
-        if command_ctx is not None:
-            await command_ctx.settle_signals()
-        return result

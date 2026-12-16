@@ -1,7 +1,6 @@
 # Copyright 2026 Steven Cutting
 """Host virtualization probing and feature capability checks (decision 0018)."""
 
-import math
 import os
 import stat
 from collections.abc import Callable
@@ -9,8 +8,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
-
-import anyio
 
 from smolquint.errors import StudioUnavailableError, ToolExecutionError
 from smolquint.pins import HostPlatform, Platform, detect_host_platform
@@ -20,11 +17,6 @@ _SYSCTL_BINARY = "/usr/sbin/sysctl"
 _SYSCTL_TIMEOUT_SECONDS = 5.0
 _SYSCTL_ENV: dict[str, str] = {"PATH": "/usr/sbin:/usr/bin:/bin"}
 _DEFAULT_KVM_PATH = Path("/dev/kvm")
-
-
-async def _cancel_checkpoint() -> None:
-    """Yield one cancellation checkpoint without importing forbidden `anyio.lowlevel`."""
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
 
 
 @dataclass(frozen=True)
@@ -56,13 +48,6 @@ class SystemVirtualizationProbe:
         access_fn: Callable[[Path, int], bool] = os.access,
     ) -> None:
         """Configure the process runner seam, probe timeout, and Linux KVM hooks."""
-        if (
-            isinstance(timeout_seconds, bool)
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            msg = f"timeout_seconds must be a positive finite number, got {timeout_seconds!r}"
-            raise ValueError(msg)
         self._process_runner: ProcessRunner = (
             AnyioProcessRunner() if process_runner is None else process_runner
         )
@@ -74,7 +59,6 @@ class SystemVirtualizationProbe:
 
     async def probe(self, *, system: str) -> VirtualizationStatus:
         """Detect hardware virtualization availability for `system`."""
-        await _cancel_checkpoint()
         if system == "Darwin":
             return await self._probe_darwin()
         if system == "Linux":
@@ -94,13 +78,11 @@ class SystemVirtualizationProbe:
         try:
             result = await self._process_runner.run(request)
         except ToolExecutionError as exc:
-            await _cancel_checkpoint()
             return VirtualizationStatus(
                 available=False,
                 detail=f"Unable to probe macOS virtualization ({exc})",
             )
 
-        await _cancel_checkpoint()
         if result.timed_out:
             return VirtualizationStatus(
                 available=False,

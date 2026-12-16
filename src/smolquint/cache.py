@@ -2,12 +2,10 @@
 """Per-user tool cache keyed by tool, version, platform, and SHA-256 (decision 0013)."""
 
 import contextlib
-import errno
 import fcntl
 import functools
 import hashlib
 import json
-import math
 import os
 import platform as _platform
 import shutil
@@ -31,40 +29,25 @@ from smolquint.errors import (
     DownloadError,
 )
 from smolquint.pins import ArtifactKind, ArtifactPin
-from smolquint.process import DEFAULT_THREAD_LIMITER_TOKENS
 
 EXECUTABLE_MODE = 0o755
 REGULAR_FILE_MODE = 0o644
 STAGING_DIR_MODE = 0o700
 ARCHIVE_MANIFEST_NAME = ".smolquint-archive.json"
 PROJECT_ID_HEX_LEN = 16
-DEFAULT_LOCK_INITIAL_BACKOFF_SECONDS = 0.01
-DEFAULT_LOCK_MAX_BACKOFF_SECONDS = 0.1
-DEFAULT_CLEANUP_TIMEOUT_SECONDS = 30.0
+LOCK_RETRY_SECONDS = 0.05
 
 
-def _remove_staging_tree(path: Path) -> None:
-    """Remove an extracted staging directory tree if it still exists."""
-    if path.exists():
-        shutil.rmtree(path)
-
-
-async def _cancel_checkpoint() -> None:
-    """Yield one cancellation checkpoint without importing forbidden `anyio.lowlevel`."""
-    await anyio.sleep(0)  # noqa: ASYNC115  anyio.lowlevel is forbidden (decision 0024).
-
-
-def _is_lock_contended(exc: OSError) -> bool:
-    """Return True when non-blocking `flock` failed because another holder owns the lock."""
-    return isinstance(exc, BlockingIOError) or exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}
-
-
-def _validate_positive_finite(name: str, value: float) -> float:
-    """Ensure a numeric duration parameter is finite, positive, and not a bool."""
-    if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
-        msg = f"{name} must be a finite positive number, got {value!r}"
-        raise ValueError(msg)
-    return float(value)
+def _try_lock(lock_fd: int, lock_path: Path) -> bool:
+    """Take the exclusive lock on `lock_fd`, returning False while another process holds it."""
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError as exc:
+        msg = f"Failed to acquire cache lock {lock_path}: {exc}"
+        raise CacheError(msg) from exc
+    return True
 
 
 class CacheState(StrEnum):
@@ -715,57 +698,23 @@ def _validate_quint_home_entry_name(entry_name: str) -> None:
 class ToolCache:
     """Content- and version-addressed per-user cache for downloaded tool binaries and archives."""
 
-    def __init__(  # noqa: PLR0913  Explicit cache tuning keywords avoid extra config wrapper.
+    def __init__(
         self,
         *,
         cache_dir: Path,
         downloader: Downloader,
         project_root: Path | None = None,
-        thread_limiter: anyio.CapacityLimiter | None = None,
-        thread_limiter_tokens: int = DEFAULT_THREAD_LIMITER_TOKENS,
-        lock_initial_backoff_seconds: float = DEFAULT_LOCK_INITIAL_BACKOFF_SECONDS,
-        lock_max_backoff_seconds: float = DEFAULT_LOCK_MAX_BACKOFF_SECONDS,
     ) -> None:
         """Initialize the cache rooted at `cache_dir` using `downloader` on cache misses."""
-        if isinstance(thread_limiter_tokens, bool) or thread_limiter_tokens < 1:
-            msg = (
-                f"thread_limiter_tokens must be a positive integer, got {thread_limiter_tokens!r}"
-            )
-            raise ValueError(msg)
-        initial_backoff = _validate_positive_finite(
-            "lock_initial_backoff_seconds",
-            lock_initial_backoff_seconds,
-        )
-        max_backoff = _validate_positive_finite(
-            "lock_max_backoff_seconds",
-            lock_max_backoff_seconds,
-        )
-        if max_backoff < initial_backoff:
-            msg = (
-                "lock_max_backoff_seconds must be >= lock_initial_backoff_seconds, "
-                f"got {max_backoff!r} < {initial_backoff!r}"
-            )
-            raise ValueError(msg)
-
         self._cache_dir = _normalize_dir(cache_dir)
         if project_root is not None:
             ensure_cache_outside_project(self._cache_dir, project_root)
         self._downloader = downloader
-        self._thread_limiter = thread_limiter
-        self._thread_limiter_tokens = thread_limiter_tokens
-        self._lock_initial_backoff_seconds = initial_backoff
-        self._lock_max_backoff_seconds = max_backoff
 
     @property
     def cache_dir(self) -> Path:
         """Return the normalized root directory of this tool cache."""
         return self._cache_dir
-
-    def thread_limiter(self) -> anyio.CapacityLimiter:
-        """Return this cache's lazily created CapacityLimiter inside the active event loop."""
-        if self._thread_limiter is None:
-            self._thread_limiter = anyio.CapacityLimiter(self._thread_limiter_tokens)
-        return self._thread_limiter
 
     def binary_path(self, pin: ArtifactPin) -> Path:
         """Return the deterministic cache path for a pinned standalone executable."""
@@ -794,37 +743,25 @@ class ToolCache:
     async def inspect_binary(self, pin: ArtifactPin) -> CacheState:
         """Report whether standalone binary `pin` is missing, valid, or corrupt in the cache."""
         inspection = await anyio.to_thread.run_sync(
-            functools.partial(_inspect_binary_path, self.binary_path(pin), pin),
-            limiter=self.thread_limiter(),
+            _inspect_binary_path, self.binary_path(pin), pin
         )
-        await _cancel_checkpoint()
         return inspection.state
 
     async def inspect(self, pin: ArtifactPin) -> CacheInspection:
         """Read-only integrity inspection for any pinned tool artifact in the cache."""
-        limiter = self.thread_limiter()
         if pin.kind is ArtifactKind.ARCHIVE:
-            inspection = await anyio.to_thread.run_sync(
-                functools.partial(
-                    _inspect_archive_dir,
-                    self.archive_dir(pin),
-                    pin,
-                    pin.required_executables,
-                ),
-                limiter=limiter,
+            return await anyio.to_thread.run_sync(
+                _inspect_archive_dir, self.archive_dir(pin), pin, pin.required_executables
             )
-        else:
-            inspection = await anyio.to_thread.run_sync(
-                functools.partial(_inspect_binary_path, self.binary_path(pin), pin),
-                limiter=limiter,
-            )
-        await _cancel_checkpoint()
-        return inspection
+        return await anyio.to_thread.run_sync(_inspect_binary_path, self.binary_path(pin), pin)
 
     @contextlib.asynccontextmanager
     async def _artifact_lock(self, pin: ArtifactPin) -> AsyncIterator[None]:
-        """Serialize cache mutations for `pin` using cancellable non-blocking `fcntl.flock`."""
-        await _cancel_checkpoint()
+        """Serialize cache mutations for `pin` across processes with an exclusive `flock`.
+
+        A blocking `flock` in a worker thread could not be cancelled, so this polls instead and
+        one Ctrl-C ends the wait.
+        """
         locks_dir = self._cache_dir / "locks"
         lock_path = locks_dir / f"{pin.name}-{pin.sha256}"
         try:
@@ -833,26 +770,12 @@ class ToolCache:
         except OSError as exc:
             msg = f"Failed to open cache lock {lock_path}: {exc}"
             raise CacheError(msg) from exc
-
-        acquired = False
-        delay = self._lock_initial_backoff_seconds
+        # Closing the descriptor releases the lock.
         try:
-            while True:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                    break
-                except OSError as exc:
-                    if not _is_lock_contended(exc):
-                        msg = f"Failed to acquire cache lock {lock_path}: {exc}"
-                        raise CacheError(msg) from exc
-                await anyio.sleep(delay)
-                delay = min(delay * 2.0, self._lock_max_backoff_seconds)
+            while not _try_lock(lock_fd, lock_path):  # noqa: ASYNC110  `flock` has no event.
+                await anyio.sleep(LOCK_RETRY_SECONDS)
             yield
         finally:
-            if acquired:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
 
     def _create_staging_file(self, pin: ArtifactPin) -> Path:
@@ -888,28 +811,18 @@ class ToolCache:
     async def ensure_binary(self, pin: ArtifactPin) -> Path:
         """Return a verified executable path for `pin`, recovering corrupt entries via download."""
         target = self.binary_path(pin)
-        limiter = self.thread_limiter()
         async with self._artifact_lock(pin):
-            existing = await anyio.to_thread.run_sync(
-                functools.partial(_use_valid_existing, target, pin),
-                limiter=limiter,
-            )
-            await _cancel_checkpoint()
+            existing = await anyio.to_thread.run_sync(_use_valid_existing, target, pin)
             if existing is not None:
                 return existing
 
-            await anyio.to_thread.run_sync(_remove_corrupt_entry, target, limiter=limiter)
-            await _cancel_checkpoint()
+            await anyio.to_thread.run_sync(_remove_corrupt_entry, target)
             staging_path = self._create_staging_file(pin)
 
             try:
                 await self._downloader.download(pin.url, staging_path)
                 try:
-                    await anyio.to_thread.run_sync(
-                        functools.partial(_verify_digest, staging_path, pin),
-                        limiter=limiter,
-                    )
-                    await _cancel_checkpoint()
+                    await anyio.to_thread.run_sync(_verify_digest, staging_path, pin)
                     staging_path.chmod(EXECUTABLE_MODE)
                 except OSError as exc:
                     msg = f"Failed to prepare cached {pin.name} in staging: {exc}"
@@ -923,11 +836,7 @@ class ToolCache:
             except DownloadError:
                 with contextlib.suppress(OSError):
                     staging_path.unlink(missing_ok=True)
-                concurrent = await anyio.to_thread.run_sync(
-                    functools.partial(_use_valid_existing, target, pin),
-                    limiter=limiter,
-                )
-                await _cancel_checkpoint()
+                concurrent = await anyio.to_thread.run_sync(_use_valid_existing, target, pin)
                 if concurrent is not None:
                     return concurrent
                 raise
@@ -946,33 +855,25 @@ class ToolCache:
     ) -> Path:
         """Return a verified extracted archive directory for `pin`, downloading on miss."""
         target = self.archive_dir(pin)
-        limiter = self.thread_limiter()
         async with self._artifact_lock(pin):
             try:
                 inspection = await anyio.to_thread.run_sync(
-                    functools.partial(_inspect_archive_dir, target, pin, required_executables),
-                    limiter=limiter,
+                    _inspect_archive_dir, target, pin, required_executables
                 )
-                await _cancel_checkpoint()
             except OSError as exc:
                 msg = f"Failed to inspect cached {pin.name} at {target}: {exc}"
                 raise CacheError(msg) from exc
             if inspection.state is CacheState.VALID:
                 return target
 
-            await anyio.to_thread.run_sync(_remove_corrupt_entry, target, limiter=limiter)
-            await _cancel_checkpoint()
+            await anyio.to_thread.run_sync(_remove_corrupt_entry, target)
             staging_archive, staging_extract = self._create_archive_staging(pin)
             published = False
 
             try:
                 await self._downloader.download(pin.url, staging_archive)
                 try:
-                    await anyio.to_thread.run_sync(
-                        functools.partial(_verify_digest, staging_archive, pin),
-                        limiter=limiter,
-                    )
-                    await _cancel_checkpoint()
+                    await anyio.to_thread.run_sync(_verify_digest, staging_archive, pin)
                 except OSError as exc:
                     msg = f"Failed to read staged archive for {pin.name}: {exc}"
                     raise CacheError(msg) from exc
@@ -984,9 +885,7 @@ class ToolCache:
                         pin=pin,
                         required_executables=required_executables,
                     ),
-                    limiter=limiter,
                 )
-                await _cancel_checkpoint()
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     staging_extract.rename(target)
@@ -998,15 +897,7 @@ class ToolCache:
                 with contextlib.suppress(OSError):
                     staging_archive.unlink(missing_ok=True)
                 if not published:
-                    with (
-                        anyio.move_on_after(DEFAULT_CLEANUP_TIMEOUT_SECONDS, shield=True),
-                        contextlib.suppress(OSError),
-                    ):
-                        await anyio.to_thread.run_sync(
-                            _remove_staging_tree,
-                            staging_extract,
-                            limiter=limiter,
-                        )
+                    shutil.rmtree(staging_extract, ignore_errors=True)
 
         return target
 
