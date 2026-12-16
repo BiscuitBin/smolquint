@@ -6,7 +6,7 @@ Accepted — replaces the `UrllibDownloader` part of [decision 0015](0015-proces
 
 ## Context
 
-`urllib.request` and a blocking `flock` cannot be cancelled, so Ctrl-C during a slow download, or while another process held a cache lock, did nothing until the call returned. [Decision 0024](0024-structured-concurrency-on-anyio.md) requires one Ctrl-C to be enough.
+[Decision 0024](0024-structured-concurrency-on-anyio.md) runs every command on one AnyIO event loop and requires one Ctrl-C to be enough while downloading or waiting for a cache lock. The synchronous code already met that, because a signal handler could raise out of `urllib.request` or a blocking `flock`. AnyIO cannot cancel either call: on the event loop's thread it would block signal handling too, and in a worker thread it would run until it returned.
 
 ## Decision
 
