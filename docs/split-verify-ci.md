@@ -28,7 +28,7 @@ Large Quint specifications can accumulate many verification checks across `[[ver
    - `config_hash`: SHA-256 of the normalized effective verify configuration (`schema_version`, `specs`, `[verify]`, `[[verify.instances]]`, `[[verify.mutants]]`) **and** a mapping from every configured or discovered project-relative path (configured specs, instance specs and their transitive Quint imports, and mutant patches) to the SHA-256 of its file contents, captured before any check runs
    - `pin_set_hash` and `pin_set`: SHA-256 and tool versions (`quint_version`, `evaluator_version`, `jre_version`, `apalache_version`) of the full shipped pin set
    - `outcome` and every `checks` entry (`check_id`, `kind`, `instance`, `spec`, `main`, `outcome`, `raw_status`, `target`, `invariants`, `detail`, `returncode`, `port`, `attempts`, `has_trace`, `witness_reached`)
-4. **Offline join:** After all parts upload their receipts, the join job runs offline without downloading Quint, Java, or Apalache (inside the same signal cancellation scope as `verify`, so `SIGINT`/`SIGTERM`/`SIGHUP` exit `3`):
+4. **Offline join:** After all parts upload their receipts, the join job runs offline without downloading Quint, Java, or Apalache (`SIGINT`, `SIGTERM`, and `SIGHUP` exit `3`, as for `verify`):
 
    ```sh
    smolquint verify join /path/to/receipts/part-*.json

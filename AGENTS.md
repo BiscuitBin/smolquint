@@ -25,14 +25,13 @@ A change is done when `just check` passes. `just check` runs offline, stops at t
 
 ## Structured concurrency
 
-All async code and tests follow [decision 0024](docs/decisions/0024-structured-concurrency-on-anyio.md), [decision 0026](docs/decisions/0026-async-process-core.md), and [decision 0027](docs/decisions/0027-command-boundary-and-check.md) (and [decision 0025](docs/decisions/0025-httpx2-downloader-and-async-cache.md) for downloads and cache I/O), enforced by Ruff (`TID251` and `ASYNC`) and `just concurrency-gate` (`scripts/check_structured_concurrency.py`):
+Async code follows [decision 0024](docs/decisions/0024-structured-concurrency-on-anyio.md), with downloads in [decision 0025](docs/decisions/0025-httpx2-downloader-and-async-cache.md). Ruff rejects the APIs that would bypass it.
 
-- **One event loop per command:** Call `anyio.run(..., backend="asyncio")` only in `src/smolquint/cli.py`'s single `run_command` boundary.
-- **Scope-owned child processes:** Run external tools through `smolquint.process.ProcessRunner` (`await runner.run(...)` or `async with runner.start(...) as proc`) with session isolation and shielded `os.killpg` teardown; never use raw `subprocess`, `os.fork`, `os.system`, or `os.popen`.
-- **Structured signals and waiting:** Handle `SIGINT`/`SIGTERM`/`SIGHUP` via `run_command`'s `open_signal_receiver` (calling `await ctx.settle_signals()` before irreversible steps and report emission), and use task groups under finite deadline scopes (`move_on_after`/`fail_after`) instead of `time.sleep` or `signal.signal`.
-- **Bounded shielded teardown:** Every `CancelScope(shield=True)` must have a finite time limit on the same scope or an inner deadline scope covering the whole body; checkpoint outside shields so cancellation is never swallowed.
-- **Limited worker threads and async I/O:** Offload blocking disk work only via `anyio.to_thread.run_sync(..., limiter=...)` with a non-`None` `CapacityLimiter` and never `abandon_on_cancel=True`; use `httpx2.AsyncClient` behind `Downloader` (never `urllib.request`, `threading`, `asyncio`, `concurrent.futures`, `multiprocessing`, `anyio.from_thread`, or `anyio.lowlevel`).
-- **Keep pure logic synchronous and test both backends:** Keep config, parsing, receipts, and patch logic synchronous; async tests must pass on both `asyncio` and `trio` (`just check` runs both).
+- Enter the event loop only through `run_command` in `src/smolquint/cli.py`.
+- Run tools through `smolquint.process.ProcessRunner`, which stops the child's whole process group.
+- Give every shielded scope a time limit, and use deadlines and task groups for waiting.
+- Use `anyio.to_thread.run_sync` only for slow disk work, and keep pure logic synchronous.
+- Lean on AnyIO and `httpx2` as they come. Do not add code or tests for timing windows a user would not notice; decision 0024 lists the ones we accept.
 
 ## Authorization
 
