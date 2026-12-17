@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from git_helpers import isolated_git_env, run_git
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -61,13 +61,13 @@ def _prek_bin() -> Path:
     return candidate
 
 
-def _run_git(
+async def _run_git(
     cwd: Path,
     *args: str,
     check_ok: bool = True,
     extra_env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return run_git(
+) -> ProcessResult:
+    return await run_git(
         cwd,
         *args,
         check_ok=check_ok,
@@ -76,33 +76,37 @@ def _run_git(
     )
 
 
-def _provision_worktree_venv(worktree: Path) -> None:
+async def _provision_worktree_venv(worktree: Path) -> None:
     """Create a minimal per-worktree .venv containing prek without network access."""
-    proc = subprocess.run(
-        [
-            _require_bin("uv"),
-            "venv",
-            "--offline",
-            "--no-python-downloads",
-            "--quiet",
-            "--python",
-            sys.executable,
-            ".venv",
-        ],
-        cwd=worktree,
-        env=_clean_env(),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(
+                _require_bin("uv"),
+                "venv",
+                "--offline",
+                "--no-python-downloads",
+                "--quiet",
+                "--python",
+                sys.executable,
+                ".venv",
+            ),
+            cwd=worktree,
+            env=_clean_env(),
+        )
     )
     assert proc.returncode == 0, proc.stderr
     (worktree / ".venv" / "bin" / "prek").symlink_to(_prek_bin())
 
 
-def _init_hook_test_repo(repo: Path, config_yaml: str) -> Path:
-    """Initialize a temporary git repo suitable for offline prek hook tests."""
+def _prepare_repo_dir(repo: Path) -> None:
+    """Create `repo` directory before initializing git."""
     repo.mkdir(parents=True, exist_ok=True)
-    _run_git(repo, "init")
+
+
+async def _init_hook_test_repo(repo: Path, config_yaml: str) -> Path:
+    """Initialize a temporary git repo suitable for offline prek hook tests."""
+    _prepare_repo_dir(repo)
+    await _run_git(repo, "init")
     (repo / ".gitignore").write_text(".venv/\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text(
         '[project]\nname = "hook-test"\nversion = "0.0.0"\nrequires-python = ">=3.11"\n',
@@ -110,8 +114,10 @@ def _init_hook_test_repo(repo: Path, config_yaml: str) -> Path:
     )
     (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     (repo / ".pre-commit-config.yaml").write_text(config_yaml, encoding="utf-8")
-    _run_git(repo, "add", ".gitignore", "pyproject.toml", "uv.lock", ".pre-commit-config.yaml")
-    _run_git(repo, "commit", "-m", "initial")
+    await _run_git(
+        repo, "add", ".gitignore", "pyproject.toml", "uv.lock", ".pre-commit-config.yaml"
+    )
+    await _run_git(repo, "commit", "-m", "initial")
     return repo
 
 
@@ -193,7 +199,10 @@ def test_find_warmed_lychee_binary(tmp_path: Path) -> None:
     assert mod.find_warmed_lychee_binary(tmp_path, "0" * 40, version) is None
 
 
-def test_shared_hook_survives_worktree_deletion_and_blocks_bad_commits(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_shared_hook_survives_worktree_deletion_and_blocks_bad_commits(
+    tmp_path: Path,
+) -> None:
     """Hook installed from a secondary worktree works everywhere and survives its removal."""
     builtin_config = (
         "repos:\n"
@@ -203,23 +212,22 @@ def test_shared_hook_survives_worktree_deletion_and_blocks_bad_commits(tmp_path:
         "      - id: check-merge-conflict\n"
         "        args: [--assume-in-merge]\n"
     )
-    primary = _init_hook_test_repo(tmp_path / "primary", builtin_config)
+    primary = await _init_hook_test_repo(tmp_path / "primary", builtin_config)
     secondary_a = tmp_path / "secondary-a"
     secondary_b = tmp_path / "secondary-b"
-    _run_git(primary, "worktree", "add", "-b", "branch-a", str(secondary_a))
-    _run_git(primary, "worktree", "add", "-b", "branch-b", str(secondary_b))
+    await _run_git(primary, "worktree", "add", "-b", "branch-a", str(secondary_a))
+    await _run_git(primary, "worktree", "add", "-b", "branch-b", str(secondary_b))
 
     for worktree in (primary, secondary_a, secondary_b):
-        _provision_worktree_venv(worktree)
+        await _provision_worktree_venv(worktree)
 
     # Install the shared hook from secondary_a, which we will later delete.
-    install_proc = subprocess.run(
-        [sys.executable, str(INSTALL_HOOKS_SCRIPT), "--skip-prepare"],
-        cwd=secondary_a,
-        env=_clean_env(),
-        capture_output=True,
-        text=True,
-        check=False,
+    install_proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(sys.executable, str(INSTALL_HOOKS_SCRIPT), "--skip-prepare"),
+            cwd=secondary_a,
+            env=_clean_env(),
+        )
     )
     assert install_proc.returncode == 0, install_proc.stdout + install_proc.stderr
 
@@ -240,17 +248,17 @@ def test_shared_hook_survives_worktree_deletion_and_blocks_bad_commits(tmp_path:
     for worktree, label in ((primary, "primary-before"), (secondary_b, "secondary-before")):
         bad_yaml = worktree / f"{label}-bad.yaml"
         bad_yaml.write_text("key: [unclosed\n", encoding="utf-8")
-        _run_git(worktree, "add", bad_yaml.name)
-        blocked = _run_git(worktree, "commit", "-m", "should block", check_ok=False)
+        await _run_git(worktree, "add", bad_yaml.name)
+        blocked = await _run_git(worktree, "commit", "-m", "should block", check_ok=False)
         assert blocked.returncode != 0, f"expected hook to block in {label}"
 
         bad_yaml.write_text("key: valid\n", encoding="utf-8")
-        _run_git(worktree, "add", bad_yaml.name)
-        allowed = _run_git(worktree, "commit", "-m", f"good commit {label}")
+        await _run_git(worktree, "add", bad_yaml.name)
+        allowed = await _run_git(worktree, "commit", "-m", f"good commit {label}")
         assert allowed.returncode == 0
 
     # Delete the worktree that installed the hook (along with its .venv).
-    _run_git(primary, "worktree", "remove", "--force", str(secondary_a))
+    await _run_git(primary, "worktree", "remove", "--force", str(secondary_a))
     assert not secondary_a.exists()
 
     # After deletion: commits in primary and secondary_b still run the hook,
@@ -259,8 +267,8 @@ def test_shared_hook_survives_worktree_deletion_and_blocks_bad_commits(tmp_path:
     for worktree, label in ((primary, "primary-after"), (secondary_b, "secondary-after")):
         bad_yaml = worktree / f"{label}-bad.yaml"
         bad_yaml.write_text("key: [still-unclosed\n", encoding="utf-8")
-        _run_git(worktree, "add", bad_yaml.name)
-        blocked = _run_git(
+        await _run_git(worktree, "add", bad_yaml.name)
+        blocked = await _run_git(
             worktree,
             "commit",
             "-m",
@@ -271,8 +279,8 @@ def test_shared_hook_survives_worktree_deletion_and_blocks_bad_commits(tmp_path:
         assert blocked.returncode != 0, f"expected hook to block in {label} after worktree removal"
 
         bad_yaml.write_text("key: valid-after\n", encoding="utf-8")
-        _run_git(worktree, "add", bad_yaml.name)
-        allowed = _run_git(
+        await _run_git(worktree, "add", bad_yaml.name)
+        allowed = await _run_git(
             worktree,
             "commit",
             "-m",
@@ -282,26 +290,26 @@ def test_shared_hook_survives_worktree_deletion_and_blocks_bad_commits(tmp_path:
         assert allowed.returncode == 0
 
 
-def test_shim_hook_contains_no_worktree_venv_path(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_shim_hook_contains_no_worktree_venv_path(tmp_path: Path) -> None:
     """The legacy .git/hooks/pre-commit shim (Git < 2.54) never embeds a worktree .venv path."""
     builtin_config = "repos:\n  - repo: builtin\n    hooks:\n      - id: check-yaml\n"
-    repo = _init_hook_test_repo(tmp_path / "repo", builtin_config)
+    repo = await _init_hook_test_repo(tmp_path / "repo", builtin_config)
     shim_git_dir = tmp_path / "shim-git-dir"
     shim_git_dir.mkdir()
 
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(INSTALL_HOOKS_SCRIPT),
-            "--skip-prepare",
-            "--git-dir",
-            str(shim_git_dir),
-        ],
-        cwd=repo,
-        env=_clean_env(),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(
+                sys.executable,
+                str(INSTALL_HOOKS_SCRIPT),
+                "--skip-prepare",
+                "--git-dir",
+                str(shim_git_dir),
+            ),
+            cwd=repo,
+            env=_clean_env(),
+        )
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -314,9 +322,10 @@ def test_shim_hook_contains_no_worktree_venv_path(tmp_path: Path) -> None:
     assert str(repo) not in content
 
 
-def test_gitleaks_blocks_secret_without_printing_value(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_gitleaks_blocks_secret_without_printing_value(tmp_path: Path) -> None:
     """The gitleaks hook rejects a fake token and never prints the secret value."""
-    repo = _init_hook_test_repo(
+    repo = await _init_hook_test_repo(
         tmp_path / "secret-repo",
         (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
     )
@@ -327,13 +336,12 @@ def test_gitleaks_blocks_secret_without_printing_value(tmp_path: Path) -> None:
     candidate = repo / "leaked.txt"
     candidate.write_text(f'API_TOKEN = "{fake_token}"\n', encoding="utf-8")
 
-    proc = subprocess.run(
-        [str(_prek_bin()), "run", "gitleaks", "--files", candidate.name],
-        cwd=repo,
-        env=_clean_env({"UV_OFFLINE": "1"}),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(str(_prek_bin()), "run", "gitleaks", "--files", candidate.name),
+            cwd=repo,
+            env=_clean_env({"UV_OFFLINE": "1"}),
+        )
     )
     combined = proc.stdout + proc.stderr
     assert proc.returncode != 0, combined
@@ -342,9 +350,10 @@ def test_gitleaks_blocks_secret_without_printing_value(tmp_path: Path) -> None:
     assert token_body not in combined
 
 
-def test_detect_private_key_blocks_without_printing_body(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_detect_private_key_blocks_without_printing_body(tmp_path: Path) -> None:
     """The builtin detect-private-key hook rejects PEM keys without printing key contents."""
-    repo = _init_hook_test_repo(
+    repo = await _init_hook_test_repo(
         tmp_path / "key-repo",
         (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
     )
@@ -354,22 +363,22 @@ def test_detect_private_key_blocks_without_printing_body(tmp_path: Path) -> None
     candidate = repo / "key.txt"
     candidate.write_text(f"{header}\n{sentinel_body}\n{footer}\n", encoding="utf-8")
 
-    proc = subprocess.run(
-        [str(_prek_bin()), "run", "detect-private-key", "--files", candidate.name],
-        cwd=repo,
-        env=_clean_env({"UV_OFFLINE": "1"}),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(str(_prek_bin()), "run", "detect-private-key", "--files", candidate.name),
+            cwd=repo,
+            env=_clean_env({"UV_OFFLINE": "1"}),
+        )
     )
     combined = proc.stdout + proc.stderr
     assert proc.returncode != 0, combined
     assert sentinel_body not in combined
 
 
-def test_typos_reports_without_modifying_file(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_typos_reports_without_modifying_file(tmp_path: Path) -> None:
     """The typos hook reports spelling mistakes in read-only mode without rewriting files."""
-    repo = _init_hook_test_repo(
+    repo = await _init_hook_test_repo(
         tmp_path / "typos-repo",
         (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
     )
@@ -378,21 +387,21 @@ def test_typos_reports_without_modifying_file(tmp_path: Path) -> None:
     candidate = repo / "prose.txt"
     candidate.write_text(original, encoding="utf-8")
 
-    proc = subprocess.run(
-        [str(_prek_bin()), "run", "typos", "--files", candidate.name],
-        cwd=repo,
-        env=_clean_env({"UV_OFFLINE": "1"}),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(str(_prek_bin()), "run", "typos", "--files", candidate.name),
+            cwd=repo,
+            env=_clean_env({"UV_OFFLINE": "1"}),
+        )
     )
     assert proc.returncode != 0
     assert candidate.read_text(encoding="utf-8") == original
 
 
-def test_fix_config_repairs_text_hygiene(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_fix_config_repairs_text_hygiene(tmp_path: Path) -> None:
     """Running .pre-commit-fix.yaml repairs trailing whitespace, CRLF, and missing EOF newline."""
-    repo = _init_hook_test_repo(
+    repo = await _init_hook_test_repo(
         tmp_path / "fix-repo",
         (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
     )
@@ -403,25 +412,24 @@ def test_fix_config_repairs_text_hygiene(tmp_path: Path) -> None:
     )
     candidate = repo / "messy.txt"
     candidate.write_bytes(b"hello   \r\nworld")
-    _run_git(repo, "add", ".pre-commit-fix.yaml", candidate.name)
+    await _run_git(repo, "add", ".pre-commit-fix.yaml", candidate.name)
 
-    first = subprocess.run(
-        [str(_prek_bin()), "run", "--all-files", "--config", str(fix_config)],
-        cwd=repo,
-        env=_clean_env({"UV_OFFLINE": "1"}),
-        capture_output=True,
-        text=True,
-        check=False,
+    runner = AnyioProcessRunner()
+    first = await runner.run(
+        ProcessRequest(
+            argv=(str(_prek_bin()), "run", "--all-files", "--config", str(fix_config)),
+            cwd=repo,
+            env=_clean_env({"UV_OFFLINE": "1"}),
+        )
     )
     assert first.returncode != 0  # Fixed files in place on pass 1.
     assert candidate.read_bytes() == b"hello\nworld\n"
 
-    second = subprocess.run(
-        [str(_prek_bin()), "run", "--all-files", "--config", str(fix_config)],
-        cwd=repo,
-        env=_clean_env({"UV_OFFLINE": "1"}),
-        capture_output=True,
-        text=True,
-        check=False,
+    second = await runner.run(
+        ProcessRequest(
+            argv=(str(_prek_bin()), "run", "--all-files", "--config", str(fix_config)),
+            cwd=repo,
+            env=_clean_env({"UV_OFFLINE": "1"}),
+        )
     )
     assert second.returncode == 0, second.stdout + second.stderr

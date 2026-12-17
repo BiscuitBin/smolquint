@@ -6,10 +6,10 @@
 
 **Blocked by:** 07 (Verify one instance with Apalache)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Each instance has a canary run, and verify fails if the canary does not fail
-- [ ] Each configured witness has an observation run, and verify fails if it is not observed
-- [ ] The report says which canary or witness failed and why
-- [ ] A tool error in a canary or witness run is not counted as the expected result
-- [ ] The live recipe covers a vacuous instance that the canary catches and an unreachable witness
+- [x] Each instance has a canary run, and verify fails if the canary does not fail
+- [x] Each configured witness has an observation run, and verify fails if it is not observed
+- [x] The report says which canary or witness failed and why
+- [x] A tool error in a canary or witness run is not counted as the expected result
+- [x] The live recipe covers a vacuous instance that the canary catches and an unreachable witness

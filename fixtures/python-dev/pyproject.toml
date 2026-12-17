@@ -1,0 +1,11 @@
+[project]
+name = "fixture-python-dev"
+version = "0.1.0"
+description = "Minimal Python fixture project with smolquint as a dev dependency."
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "smolquint",
+]

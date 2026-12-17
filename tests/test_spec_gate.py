@@ -4,10 +4,13 @@
 import importlib.metadata
 import re
 import shutil
-import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import pytest
+
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SPECS_DIR = REPO_ROOT / "docs" / "specs"
@@ -22,14 +25,13 @@ def _alliumpy_bin() -> str:
     return script
 
 
-def _run_gate(*args: str) -> subprocess.CompletedProcess[str]:
+async def _run_gate(*args: str) -> ProcessResult:
     """Run `alliumpy gate` out of process without a shell."""
-    return subprocess.run(
-        [_alliumpy_bin(), "gate", *args],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
+    return await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(_alliumpy_bin(), "gate", *args),
+            cwd=REPO_ROOT,
+        )
     )
 
 
@@ -63,7 +65,8 @@ def test_root_spec_exists_and_no_vendored_allium_skills() -> None:
         assert not path.exists(), f"unexpected vendored Allium skill path: {path}"
 
 
-def test_spec_gate_passes_on_clean_spec(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_spec_gate_passes_on_clean_spec(tmp_path: Path) -> None:
     """`alliumpy gate` passes with exit 0 on a clean Allium v3 specification."""
     clean_spec = tmp_path / "ok.allium"
     clean_spec.write_text(
@@ -72,7 +75,7 @@ def test_spec_gate_passes_on_clean_spec(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    result = _run_gate(str(tmp_path))
+    result = await _run_gate(str(tmp_path))
 
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     assert result.stderr == ""
@@ -82,28 +85,31 @@ def test_spec_gate_passes_on_clean_spec(tmp_path: Path) -> None:
     )
 
 
-def test_spec_gate_fails_when_no_spec_files_found(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_spec_gate_fails_when_no_spec_files_found(tmp_path: Path) -> None:
     """The gate exits 2 when a directory contains no `.allium` files."""
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
     (empty_dir / "README.md").write_text("# Not a spec\n", encoding="utf-8")
 
-    result = _run_gate(str(empty_dir))
+    result = await _run_gate(str(empty_dir))
 
     assert result.returncode == NO_SPECS_EXIT_CODE
     assert "No .allium files found." in result.stderr
 
 
-def test_spec_gate_fails_when_path_is_missing(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_spec_gate_fails_when_path_is_missing(tmp_path: Path) -> None:
     """The gate exits non-zero when pointed at a non-existent path."""
     missing = tmp_path / "does-not-exist"
 
-    result = _run_gate(str(missing))
+    result = await _run_gate(str(missing))
 
     assert result.returncode != 0
 
 
-def test_spec_gate_fails_on_warning(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_spec_gate_fails_on_warning(tmp_path: Path) -> None:
     """The gate fails with exit code 1 on a spec that produces a warning."""
     warning_spec = tmp_path / "warning.allium"
     warning_spec.write_text(
@@ -111,7 +117,7 @@ def test_spec_gate_fails_on_warning(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    result = _run_gate(str(warning_spec))
+    result = await _run_gate(str(warning_spec))
 
     assert result.returncode == GATE_FAILED_EXIT_CODE
     assert ": warning: " in result.stdout
@@ -119,12 +125,13 @@ def test_spec_gate_fails_on_warning(tmp_path: Path) -> None:
     assert result.stdout.rstrip().endswith(": failed")
 
 
-def test_spec_gate_fails_on_syntax_error(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_spec_gate_fails_on_syntax_error(tmp_path: Path) -> None:
     """The gate fails with exit code 1 on a spec with a syntax error."""
     broken_spec = tmp_path / "broken.allium"
     broken_spec.write_text("-- allium: 3\n\nentity {\n", encoding="utf-8")
 
-    result = _run_gate(str(broken_spec))
+    result = await _run_gate(str(broken_spec))
 
     assert result.returncode == GATE_FAILED_EXIT_CODE
     assert ": error: " in result.stdout

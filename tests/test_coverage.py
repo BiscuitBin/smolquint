@@ -6,11 +6,13 @@ import configparser
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from git_helpers import run_git
+from smolquint.process import AnyioProcessRunner, ProcessRequest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COVERAGERC = REPO_ROOT / ".coveragerc"
@@ -51,6 +53,17 @@ def _function_body_lines(source_path: Path, function_name: str) -> set[int]:
     raise AssertionError(msg)
 
 
+def _find_cli_coverage_entry(
+    files: dict[str, dict[str, object]],
+) -> dict[str, object] | None:
+    """Locate the coverage JSON entry matching `CLI_SOURCE`."""
+    expected = CLI_SOURCE.resolve()
+    return next(
+        (data for name, data in files.items() if Path(name).resolve() == expected),
+        None,
+    )
+
+
 def test_coverage_floor_is_95_and_configured_in_one_place() -> None:
     """Combined line and branch coverage floor of 95% is set only in .coveragerc."""
     assert COVERAGERC.is_file(), f"missing {COVERAGERC}"
@@ -71,14 +84,16 @@ def test_coverage_floor_is_95_and_configured_in_one_place() -> None:
     assert not re.search(r"\bfail_under\b", pyproject_text)
 
 
-def test_gitignore_excludes_coverage_data_files() -> None:
+@pytest.mark.anyio
+async def test_gitignore_excludes_coverage_data_files() -> None:
     """Coverage data files are ignored by Git even if coverage is invoked directly."""
     for candidate in (".coverage", ".coverage.host.12345.abc"):
-        result = run_git(REPO_ROOT, "check-ignore", "--quiet", candidate, check_ok=False)
+        result = await run_git(REPO_ROOT, "check-ignore", "--quiet", candidate, check_ok=False)
         assert result.returncode == 0, f"{candidate!r} is not ignored by .gitignore"
 
 
-def test_subprocess_console_script_counts_towards_coverage(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_subprocess_console_script_counts_towards_coverage(tmp_path: Path) -> None:
     """Code executed only via the installed `smolquint` subprocess counts towards coverage."""
     subproc_test = tmp_path / "test_subproc_only.py"
     subproc_test.write_text(
@@ -99,41 +114,31 @@ def test_subprocess_console_script_counts_towards_coverage(tmp_path: Path) -> No
     env["GIT_DIR"] = str(REPO_ROOT / ".git")
     env["GIT_INDEX_FILE"] = str(REPO_ROOT / ".git" / "index")
 
-    run_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "coverage",
-            "run",
-            "-m",
-            "pytest",
-            str(subproc_test),
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    runner = AnyioProcessRunner()
+    run_proc = await runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-m", "coverage", "run", "-m", "pytest", str(subproc_test)),
+            cwd=REPO_ROOT,
+            env=env,
+        )
     )
     assert run_proc.returncode == 0, run_proc.stdout + run_proc.stderr
 
-    combine_proc = subprocess.run(
-        [sys.executable, "-m", "coverage", "combine", "--quiet"],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    combine_proc = await runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-m", "coverage", "combine", "--quiet"),
+            cwd=REPO_ROOT,
+            env=env,
+        )
     )
     assert combine_proc.returncode == 0, combine_proc.stdout + combine_proc.stderr
 
-    json_proc = subprocess.run(
-        [sys.executable, "-m", "coverage", "json", "-o", str(cov_json)],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    json_proc = await runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-m", "coverage", "json", "-o", str(cov_json)),
+            cwd=REPO_ROOT,
+            env=env,
+        )
     )
     # `coverage json` also applies fail_under=95 from .coveragerc, so a subset
     # invoking only `--version`/`version` may exit 2 once more commands exist.
@@ -142,10 +147,7 @@ def test_subprocess_console_script_counts_towards_coverage(tmp_path: Path) -> No
 
     report = json.loads(cov_json.read_text(encoding="utf-8"))
     files: dict[str, dict[str, object]] = report["files"]
-    cli_entry = next(
-        (data for name, data in files.items() if Path(name).resolve() == CLI_SOURCE.resolve()),
-        None,
-    )
+    cli_entry = _find_cli_coverage_entry(files)
     assert cli_entry is not None, f"cli.py missing from coverage report: {sorted(files)}"
 
     raw_executed = cli_entry["executed_lines"]
@@ -163,7 +165,8 @@ def test_subprocess_console_script_counts_towards_coverage(tmp_path: Path) -> No
     assert not data_files, f"coverage data files landed in worktree: {data_files}"
 
 
-def test_untested_branch_fails_combined_coverage_floor(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_untested_branch_fails_combined_coverage_floor(tmp_path: Path) -> None:
     """With 100% line coverage, an untested branch below 95% combined fails the floor."""
     pkg_dir = tmp_path / "sample_pkg"
     pkg_dir.mkdir()
@@ -186,41 +189,46 @@ def test_untested_branch_fails_combined_coverage_floor(tmp_path: Path) -> None:
     env = _clean_coverage_env(cov_file)
     env["PYTHONPATH"] = str(tmp_path)
 
-    run_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "coverage",
-            "run",
-            f"--rcfile={COVERAGERC}",
-            "--source=sample_pkg",
-            str(driver),
-        ],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    runner = AnyioProcessRunner()
+    run_proc = await runner.run(
+        ProcessRequest(
+            argv=(
+                sys.executable,
+                "-m",
+                "coverage",
+                "run",
+                f"--rcfile={COVERAGERC}",
+                "--source=sample_pkg",
+                str(driver),
+            ),
+            cwd=tmp_path,
+            env=env,
+        )
     )
     assert run_proc.returncode == 0, run_proc.stdout + run_proc.stderr
 
-    combine_proc = subprocess.run(
-        [sys.executable, "-m", "coverage", "combine", f"--rcfile={COVERAGERC}", "--quiet"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    combine_proc = await runner.run(
+        ProcessRequest(
+            argv=(
+                sys.executable,
+                "-m",
+                "coverage",
+                "combine",
+                f"--rcfile={COVERAGERC}",
+                "--quiet",
+            ),
+            cwd=tmp_path,
+            env=env,
+        )
     )
     assert combine_proc.returncode == 0, combine_proc.stdout + combine_proc.stderr
 
-    report_proc = subprocess.run(
-        [sys.executable, "-m", "coverage", "report", f"--rcfile={COVERAGERC}"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    report_proc = await runner.run(
+        ProcessRequest(
+            argv=(sys.executable, "-m", "coverage", "report", f"--rcfile={COVERAGERC}"),
+            cwd=tmp_path,
+            env=env,
+        )
     )
     assert report_proc.returncode != 0, report_proc.stdout + report_proc.stderr
     assert "fail-under=95" in (report_proc.stdout + report_proc.stderr)

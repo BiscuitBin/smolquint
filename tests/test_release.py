@@ -2,7 +2,6 @@
 """Tests for release verification rules and PyPI packaging metadata."""
 
 import re
-import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -10,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from git_helpers import isolated_git_env, run_git
+from smolquint.process import AnyioProcessRunner, ProcessRequest, ProcessResult
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_release.py"
@@ -17,8 +17,8 @@ VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_release.py"
 _MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 
-def _git(cwd: Path, *args: str) -> str:
-    return run_git(cwd, *args).stdout.strip()
+async def _git(cwd: Path, *args: str) -> str:
+    return (await run_git(cwd, *args)).stdout.strip()
 
 
 def _write_pyproject(repo: Path, version: str) -> None:
@@ -28,225 +28,238 @@ def _write_pyproject(repo: Path, version: str) -> None:
     )
 
 
-def _init_repo_with_origin(tmp_path: Path, *, version: str = "0.0.1") -> tuple[Path, Path]:
+async def _init_repo_with_origin(tmp_path: Path, *, version: str = "0.0.1") -> tuple[Path, Path]:
     """Create a bare origin remote and a local clone on `main` with `origin/main` fetched."""
     origin = tmp_path / "origin.git"
     origin.mkdir()
-    _git(origin, "init", "--bare")
-    _git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
+    await _git(origin, "init", "--bare")
+    await _git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
 
     work = tmp_path / "work"
     work.mkdir()
-    _git(work, "init")
-    _git(work, "symbolic-ref", "HEAD", "refs/heads/main")
-    _git(work, "remote", "add", "origin", str(origin))
+    await _git(work, "init")
+    await _git(work, "symbolic-ref", "HEAD", "refs/heads/main")
+    await _git(work, "remote", "add", "origin", str(origin))
 
     _write_pyproject(work, version)
-    _git(work, "add", "pyproject.toml")
-    _git(work, "commit", "-m", f"chore: set version {version}")
-    _git(work, "push", "-u", "origin", "main")
+    await _git(work, "add", "pyproject.toml")
+    await _git(work, "commit", "-m", f"chore: set version {version}")
+    await _git(work, "push", "-u", "origin", "main")
     return work, origin
 
 
-def _run_verify(
+async def _run_verify(
     repo: Path,
     *args: str,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-I", str(VERIFY_SCRIPT), "--repo-root", str(repo), *args],
-        cwd=repo,
-        env=isolated_git_env(),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
+) -> ProcessResult:
+    return await AnyioProcessRunner().run(
+        ProcessRequest(
+            argv=(sys.executable, "-I", str(VERIFY_SCRIPT), "--repo-root", str(repo), *args),
+            cwd=repo,
+            env=isolated_git_env(),
+        )
     )
 
 
-def test_annotated_tag_on_main_tip_passes(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_annotated_tag_on_main_tip_passes(tmp_path: Path) -> None:
     """An annotated tag matching [project].version on `origin/main` passes."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
-    _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
+    await _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
 
-    result = _run_verify(repo, "--tag", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1")
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "0.0.1" in result.stdout
 
 
-def test_lightweight_tag_on_main_tip_passes(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_lightweight_tag_on_main_tip_passes(tmp_path: Path) -> None:
     """A lightweight tag matching [project].version on `origin/main` also passes."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
-    _git(repo, "tag", "v0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
+    await _git(repo, "tag", "v0.0.1")
 
-    result = _run_verify(repo, "--tag", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1")
 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_tag_on_earlier_main_commit_passes(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_tag_on_earlier_main_commit_passes(tmp_path: Path) -> None:
     """A tag on an ancestor commit of `origin/main` passes even after `main` advances."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
-    tagged_sha = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
+    tagged_sha = await _git(repo, "rev-parse", "HEAD")
+    await _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
 
     (repo / "README.md").write_text("# later commit on main\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-m", "docs: later change on main")
-    _git(repo, "push", "origin", "main")
+    await _git(repo, "add", "README.md")
+    await _git(repo, "commit", "-m", "docs: later change on main")
+    await _git(repo, "push", "origin", "main")
 
-    _git(repo, "checkout", "--detach", "v0.0.1")
-    result = _run_verify(repo, "--tag", "v0.0.1", "--commit", tagged_sha)
+    await _git(repo, "checkout", "--detach", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1", "--commit", tagged_sha)
 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("version", ["0.1.0rc1", "0.1.0.post1", "1.2.3a0", "2.0.0b2"])
-def test_prerelease_and_postrelease_tags_pass(tmp_path: Path, version: str) -> None:
+async def test_prerelease_and_postrelease_tags_pass(tmp_path: Path, version: str) -> None:
     """Canonical PEP 440 pre-release and post-release versions pass when tag matches."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version=version)
+    repo, _origin = await _init_repo_with_origin(tmp_path, version=version)
     tag = f"v{version}"
-    _git(repo, "tag", "-a", tag, "-m", f"smolquint {version}")
+    await _git(repo, "tag", "-a", tag, "-m", f"smolquint {version}")
 
-    result = _run_verify(repo, "--tag", tag)
+    result = await _run_verify(repo, "--tag", tag)
 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_dry_run_without_tag_passes_even_off_main(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_dry_run_without_tag_passes_even_off_main(tmp_path: Path) -> None:
     """Manual/rehearsal runs without `--tag` validate pyproject.toml and succeed off main."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.0")
-    _git(repo, "checkout", "-b", "feature/rehearsal")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.0")
+    await _git(repo, "checkout", "-b", "feature/rehearsal")
     (repo / "note.txt").write_text("unmerged work\n", encoding="utf-8")
-    _git(repo, "add", "note.txt")
-    _git(repo, "commit", "-m", "feat: unmerged commit")
+    await _git(repo, "add", "note.txt")
+    await _git(repo, "commit", "-m", "feat: unmerged commit")
 
-    result = _run_verify(repo)
+    result = await _run_verify(repo)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "0.0.0" in result.stdout
 
 
-def test_mismatched_tag_version_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_mismatched_tag_version_fails(tmp_path: Path) -> None:
     """Tag differing from pyproject.toml [project].version fails."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
-    _git(repo, "tag", "-a", "v0.0.2", "-m", "wrong tag")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
+    await _git(repo, "tag", "-a", "v0.0.2", "-m", "wrong tag")
 
-    result = _run_verify(repo, "--tag", "v0.0.2")
+    result = await _run_verify(repo, "--tag", "v0.0.2")
 
     assert result.returncode != 0
     assert "v0.0.2" in result.stderr
     assert "0.0.1" in result.stderr
 
 
-def test_tag_without_v_prefix_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_tag_without_v_prefix_fails(tmp_path: Path) -> None:
     """A tag missing the leading `v` prefix fails even when the numbers match."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
-    _git(repo, "tag", "-a", "0.0.1", "-m", "missing v")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
+    await _git(repo, "tag", "-a", "0.0.1", "-m", "missing v")
 
-    result = _run_verify(repo, "--tag", "0.0.1")
+    result = await _run_verify(repo, "--tag", "0.0.1")
 
     assert result.returncode != 0
     assert "v0.0.1" in result.stderr
 
 
-def test_tagged_commit_on_unmerged_branch_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_tagged_commit_on_unmerged_branch_fails(tmp_path: Path) -> None:
     """A matching version tag on a commit not merged into `origin/main` fails."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.0")
-    _git(repo, "checkout", "-b", "release/v0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.0")
+    await _git(repo, "checkout", "-b", "release/v0.0.1")
     _write_pyproject(repo, "0.0.1")
-    _git(repo, "add", "pyproject.toml")
-    _git(repo, "commit", "-m", "chore: bump version to 0.0.1")
-    _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
+    await _git(repo, "add", "pyproject.toml")
+    await _git(repo, "commit", "-m", "chore: bump version to 0.0.1")
+    await _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
 
-    result = _run_verify(repo, "--tag", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1")
 
     assert result.returncode != 0
     assert "origin/main" in result.stderr
 
 
-def test_tagged_commit_on_orphan_branch_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_tagged_commit_on_orphan_branch_fails(tmp_path: Path) -> None:
     """A matching version tag on an orphan commit with no shared history fails."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.0")
-    _git(repo, "checkout", "--orphan", "orphan-release")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.0")
+    await _git(repo, "checkout", "--orphan", "orphan-release")
     _write_pyproject(repo, "0.0.1")
-    _git(repo, "add", "pyproject.toml")
-    _git(repo, "commit", "-m", "orphan commit")
-    _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
+    await _git(repo, "add", "pyproject.toml")
+    await _git(repo, "commit", "-m", "orphan commit")
+    await _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
 
-    result = _run_verify(repo, "--tag", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1")
 
     assert result.returncode != 0
     assert "origin/main" in result.stderr
 
 
-def test_missing_tag_ref_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_missing_tag_ref_fails(tmp_path: Path) -> None:
     """Passing a tag name that does not exist in git fails closed."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
 
-    result = _run_verify(repo, "--tag", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1")
 
     assert result.returncode != 0
     assert "refs/tags/v0.0.1" in result.stderr
 
 
-def test_tag_pointing_to_different_commit_than_head_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_tag_pointing_to_different_commit_than_head_fails(tmp_path: Path) -> None:
     """Tag pointing to a different commit than the checked-out commit fails."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
-    _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
+    await _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
 
     (repo / "extra.txt").write_text("moved head\n", encoding="utf-8")
-    _git(repo, "add", "extra.txt")
-    _git(repo, "commit", "-m", "chore: extra commit")
-    _git(repo, "push", "origin", "main")
+    await _git(repo, "add", "extra.txt")
+    await _git(repo, "commit", "-m", "chore: extra commit")
+    await _git(repo, "push", "origin", "main")
 
-    result = _run_verify(repo, "--tag", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1")
 
     assert result.returncode != 0
     assert "not checked-out commit" in result.stderr
 
 
-def test_missing_main_ref_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_missing_main_ref_fails_closed(tmp_path: Path) -> None:
     """A repository missing `origin/main` fails closed instead of skipping ancestry."""
     repo = tmp_path / "no-origin"
     repo.mkdir()
-    _git(repo, "init")
-    _git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
+    await _git(repo, "init")
+    await _git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
     _write_pyproject(repo, "0.0.1")
-    _git(repo, "add", "pyproject.toml")
-    _git(repo, "commit", "-m", "initial")
-    _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
+    await _git(repo, "add", "pyproject.toml")
+    await _git(repo, "commit", "-m", "initial")
+    await _git(repo, "tag", "-a", "v0.0.1", "-m", "smolquint 0.0.1")
 
-    result = _run_verify(repo, "--tag", "v0.0.1")
+    result = await _run_verify(repo, "--tag", "v0.0.1")
 
     assert result.returncode != 0
     assert "origin/main" in result.stderr
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("bad_version", ["", "not-a-version", "0.0.1+local", "v0.0.1", "01.0.0"])
-def test_invalid_pyproject_version_fails(tmp_path: Path, bad_version: str) -> None:
+async def test_invalid_pyproject_version_fails(tmp_path: Path, bad_version: str) -> None:
     """Non-PEP-440 or local versions in pyproject.toml are rejected."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version=bad_version)
+    repo, _origin = await _init_repo_with_origin(tmp_path, version=bad_version)
 
-    result = _run_verify(repo)
+    result = await _run_verify(repo)
 
     assert result.returncode != 0
     assert "version" in result.stderr.lower()
 
 
-def test_dist_dir_exact_match_passes(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_dist_dir_exact_match_passes(tmp_path: Path) -> None:
     """`--dist-dir` passes when only the expected wheel and sdist for [project].version exist."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     (dist_dir / "smolquint-0.0.1-py3-none-any.whl").write_bytes(b"wheel")
     (dist_dir / "smolquint-0.0.1.tar.gz").write_bytes(b"sdist")
 
-    result = _run_verify(repo, "--dist-dir", str(dist_dir))
+    result = await _run_verify(repo, "--dist-dir", str(dist_dir))
 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "files",
     [
@@ -259,30 +272,31 @@ def test_dist_dir_exact_match_passes(tmp_path: Path) -> None:
         ],
     ],
 )
-def test_dist_dir_mismatched_or_extra_files_fail(tmp_path: Path, files: list[str]) -> None:
+async def test_dist_dir_mismatched_or_extra_files_fail(tmp_path: Path, files: list[str]) -> None:
     """`--dist-dir` fails on missing, misnamed, or extra distribution files."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     for name in files:
         (dist_dir / name).write_bytes(b"data")
 
-    result = _run_verify(repo, "--dist-dir", str(dist_dir))
+    result = await _run_verify(repo, "--dist-dir", str(dist_dir))
 
     assert result.returncode != 0
     assert "dist" in result.stderr.lower()
 
 
-def test_dist_dir_subdirectory_fails(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_dist_dir_subdirectory_fails(tmp_path: Path) -> None:
     """`--dist-dir` fails if a subdirectory is present alongside distributions."""
-    repo, _origin = _init_repo_with_origin(tmp_path, version="0.0.1")
+    repo, _origin = await _init_repo_with_origin(tmp_path, version="0.0.1")
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     (dist_dir / "smolquint-0.0.1-py3-none-any.whl").write_bytes(b"wheel")
     (dist_dir / "smolquint-0.0.1.tar.gz").write_bytes(b"sdist")
     (dist_dir / "nested").mkdir()
 
-    result = _run_verify(repo, "--dist-dir", str(dist_dir))
+    result = await _run_verify(repo, "--dist-dir", str(dist_dir))
 
     assert result.returncode != 0
     assert "nested" in result.stderr
@@ -317,7 +331,8 @@ def test_changelog_exists_and_is_in_sdist_allowlist() -> None:
     assert "CHANGELOG.md" in sdist_include
 
 
-def test_git_helpers_ignore_host_gpg_signing_and_editor_config(
+@pytest.mark.anyio
+async def test_git_helpers_ignore_host_gpg_signing_and_editor_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -362,15 +377,15 @@ def test_git_helpers_ignore_host_gpg_signing_and_editor_config(
 
     isolated = tmp_path / "isolated"
     isolated.mkdir()
-    repo, _origin = _init_repo_with_origin(isolated, version="0.0.1")
-    run_git(repo, "tag", "v0.0.1")
-    run_git(repo, "tag", "-a", "v0.0.2", "-m", "annotated")
+    repo, _origin = await _init_repo_with_origin(isolated, version="0.0.1")
+    await run_git(repo, "tag", "v0.0.1")
+    await run_git(repo, "tag", "-a", "v0.0.2", "-m", "annotated")
 
-    assert run_git(repo, "cat-file", "-t", "v0.0.1").stdout.strip() == "commit"
-    assert run_git(repo, "cat-file", "-t", "v0.0.2").stdout.strip() == "tag"
+    assert (await run_git(repo, "cat-file", "-t", "v0.0.1")).stdout.strip() == "commit"
+    assert (await run_git(repo, "cat-file", "-t", "v0.0.2")).stdout.strip() == "tag"
 
     # An annotated tag without -m would open an editor; GIT_EDITOR=false fails immediately.
-    no_msg = run_git(repo, "tag", "-a", "v0.0.3", check_ok=False)
+    no_msg = await run_git(repo, "tag", "-a", "v0.0.3", check_ok=False)
     assert no_msg.returncode != 0
 
     assert not gpg_log.exists(), f"gpg.program was invoked: {gpg_log.read_text(encoding='utf-8')}"

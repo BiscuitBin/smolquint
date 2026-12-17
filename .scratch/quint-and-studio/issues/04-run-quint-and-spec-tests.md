@@ -6,11 +6,11 @@
 
 **Blocked by:** 03 (Tracer bullet: `smolquint init`, a pinned Quint install, and `smolquint check` that typechecks)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `smolquint quint …` passes its arguments, exit code and output through unchanged
-- [ ] Quint runs with a clean environment and the project's `QUINT_HOME`, so no user-level Quint state leaks in
-- [ ] The pinned Rust evaluator is installed ahead of time and Quint never downloads it at run time
-- [ ] `smolquint check` runs the `quint test` targets configured in `smolquint.toml` after typechecking
-- [ ] A failing spec test fails `check` and names the test
-- [ ] The live recipe covers a passing and a failing spec test
+- [x] `smolquint quint …` passes its arguments, exit code and output through unchanged
+- [x] Quint runs with a clean environment and the project's `QUINT_HOME`, so no user-level Quint state leaks in
+- [x] The pinned Rust evaluator is installed ahead of time and Quint never downloads it at run time
+- [x] `smolquint check` runs the `quint test` targets configured in `smolquint.toml` after typechecking
+- [x] A failing spec test fails `check` and names the test
+- [x] The live recipe covers a passing and a failing spec test

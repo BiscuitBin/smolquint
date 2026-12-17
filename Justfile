@@ -99,3 +99,10 @@ check:
 # Requires network access, so it is intentionally excluded from `just check`.
 audit *args:
     uv audit --locked ${1+"$@"}
+
+# ------------------------------------------------------------------- live ---
+
+# Download pinned Quint, Rust evaluator, JRE, and Apalache and run live passthrough, check, and verify smoke tests.
+# Requires network access, so it is intentionally excluded from `just check`.
+live *args:
+    uv run --frozen python scripts/live_smoke.py ${1+"$@"}

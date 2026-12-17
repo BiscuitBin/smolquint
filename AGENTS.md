@@ -1,6 +1,6 @@
 # Agent instructions
 
-`smolquint` will be a Typer CLI that installs, manages, and configures Quint and Quint Studio inside a project. Today only the package skeleton (`--help`, `--version`, `version`, and `smolquint.__version__`) and developer tooling exist; do not add Quint, Quint Studio, or VM behaviour unless a ticket asks for it.
+`smolquint` is a Typer CLI that installs, manages, and configures Quint and Quint Studio inside a project. Today it provides `init`, `quint`, `check`, `doctor`, `verify` (including split runs and `verify join`), and `version`. Quint Studio and VM features are not built yet; do not add them unless a ticket asks for it.
 
 ## Setup and definition of done
 
@@ -22,6 +22,16 @@ A change is done when `just check` passes. `just check` runs offline, stops at t
 - Do not depend on or copy from `biscuit-games-tooling`.
 - `uv.lock` is the pin; never hand-edit it. Runtime dependencies use compatible ranges and dev tools use exact pins in [pyproject.toml](pyproject.toml).
 - Record consequential architectural or tooling choices in [docs/decisions/](docs/decisions/README.md) using the format documented there.
+
+## Structured concurrency
+
+Async code follows [decision 0024](docs/decisions/0024-structured-concurrency-on-anyio.md), with downloads in [decision 0025](docs/decisions/0025-httpx2-downloader-and-async-cache.md). Ruff rejects the APIs that would bypass it.
+
+- Enter the event loop only through `run_command` in `src/smolquint/cli.py`.
+- Run tools through `smolquint.process.ProcessRunner`, which stops the child's whole process group.
+- Give every shielded scope a time limit, and use deadlines and task groups for waiting.
+- Use `anyio.to_thread.run_sync` only for slow disk work, and keep pure logic synchronous.
+- Lean on AnyIO and `httpx2` as they come. Do not add code or tests for timing windows a user would not notice; decision 0024 lists the ones we accept.
 
 ## Authorization
 
