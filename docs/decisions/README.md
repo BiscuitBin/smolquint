@@ -55,7 +55,8 @@ Add the new record to the index below.
 | [0019](0019-explicit-verify-config.md) | Explicit `smolquint.toml` verify config over naming conventions |
 | [0020](0020-verify-lifecycle-and-exit-codes.md) | Verify server lifecycle, port allocation, `QUINT_HOME` wiring, and exit codes |
 | [0021](0021-canary-and-witness-checks.md) | Canary and witness checks in `smolquint verify` |
-| [0022](0022-mutant-checks-and-patch-seam.md) | Mutant checks, patch header contract, and patch-applier seam |
+| [0022](0022-mutant-checks-and-patch-seam.md) | Mutant checks, patch header contract, and patch-applier seam (amended by 0026) |
 | [0023](0023-split-verify-and-ci-receipts.md) | Split verify across CI jobs and receipt join |
 | [0024](0024-structured-concurrency-on-anyio.md) | Structured concurrency on AnyIO, process-group teardown, and signals |
 | [0025](0025-httpx2-downloader-and-async-cache.md) | Downloads on `httpx2` and a cancellable cache lock |
+| [0026](0026-mutant-patch-line-offset-matching.md) | Exact-context line-offset matching in `UnifiedDiffPatchApplier` |

@@ -755,6 +755,393 @@ def test_unified_diff_applier_rejects_symlink_target_in_copy(tmp_path: Path) -> 
     assert outside.read_text(encoding="utf-8") == "module outside {}\n"
 
 
+def test_unified_diff_applier_applies_positive_and_negative_line_offsets(tmp_path: Path) -> None:
+    """Exact-context hunks shifted forward (positive) or backward (negative) apply cleanly."""
+    # Positive offset: 4 lines inserted above the hunk (declared at line 2, actual at line 6).
+    pos_file = tmp_path / "pos.qnt"
+    pos_file.write_text(
+        "extra1\nextra2\nextra3\nextra4\nheader\nbefore\nold_val\nafter\nfooter\n",
+        encoding="utf-8",
+    )
+    pos_patch = (
+        "# property: p\n"
+        "--- a/pos.qnt\n"
+        "+++ b/pos.qnt\n"
+        "@@ -2,3 +2,3 @@\n"
+        " before\n"
+        "-old_val\n"
+        "+new_val\n"
+        " after\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=pos_patch,
+        target_root=tmp_path,
+        patch_path=Path("mutants/pos.patch"),
+    )
+    assert pos_file.read_text(encoding="utf-8") == (
+        "extra1\nextra2\nextra3\nextra4\nheader\nbefore\nnew_val\nafter\nfooter\n"
+    )
+
+    # Negative offset: 4 lines removed above the hunk (declared at line 6, actual at line 2).
+    neg_file = tmp_path / "neg.qnt"
+    neg_file.write_text("header\nbefore\nold_val\nafter\nfooter\n", encoding="utf-8")
+    neg_patch = (
+        "# property: p\n"
+        "--- a/neg.qnt\n"
+        "+++ b/neg.qnt\n"
+        "@@ -6,3 +6,3 @@\n"
+        " before\n"
+        "-old_val\n"
+        "+new_val\n"
+        " after\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=neg_patch,
+        target_root=tmp_path,
+        patch_path=Path("mutants/neg.patch"),
+    )
+    assert neg_file.read_text(encoding="utf-8") == "header\nbefore\nnew_val\nafter\nfooter\n"
+
+
+def test_unified_diff_applier_allows_past_eof_old_start_and_validates_eof_newline(
+    tmp_path: Path,
+) -> None:
+    """A hunk whose declared old_start is past EOF applies when unique and checks EOF newline."""
+    target = tmp_path / "tail.qnt"
+    target.write_text("line1\nline2\nctx_a\nold_tail\nctx_end\n", encoding="utf-8")
+
+    # Declared at line 30 (past 5-line EOF); lands at lines 3..5 flush with EOF.
+    patch_text = (
+        "# property: p\n"
+        "--- a/tail.qnt\n"
+        "+++ b/tail.qnt\n"
+        "@@ -30,3 +30,3 @@\n"
+        " ctx_a\n"
+        "-old_tail\n"
+        "+new_tail\n"
+        " ctx_end\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=patch_text,
+        target_root=tmp_path,
+        patch_path=Path("mutants/tail.patch"),
+    )
+    assert target.read_text(encoding="utf-8") == "line1\nline2\nctx_a\nnew_tail\nctx_end\n"
+
+    # Landing flush with EOF still enforces EOF-newline validation at the found position.
+    no_nl = tmp_path / "tail_no_nl.qnt"
+    no_nl.write_text("line1\nline2\nctx_a\nold_tail\nctx_end", encoding="utf-8")
+    no_nl_patch = patch_text.replace("tail.qnt", "tail_no_nl.qnt")
+    with pytest.raises(PatchApplyError, match="trailing newline"):
+        UnifiedDiffPatchApplier().apply(
+            patch_text=no_nl_patch,
+            target_root=tmp_path,
+            patch_path=Path("mutants/tail_no_nl.patch"),
+        )
+    assert no_nl.read_text(encoding="utf-8") == "line1\nline2\nctx_a\nold_tail\nctx_end"
+
+
+def test_unified_diff_applier_applies_multi_hunk_independent_shifts_with_line_delta(
+    tmp_path: Path,
+) -> None:
+    """Multi-hunk patches with independent per-hunk shifts and line deltas apply cleanly."""
+    # Hunk 1 declared at line 10 (+1 net line) lands at line 2 (-8 shift).
+    # Hunk 2 declared at line 30 (+31 new_start after +1 delta) lands at line 7 (-23 shift).
+    target = tmp_path / "multi.qnt"
+    target.write_text(
+        "top\na_pre\na_old\na_post\nmid1\nmid2\nb_pre\nb_old\nb_post\n",
+        encoding="utf-8",
+    )
+    patch_text = (
+        "# property: p\n"
+        "--- a/multi.qnt\n"
+        "+++ b/multi.qnt\n"
+        "@@ -10,3 +10,4 @@\n"
+        " a_pre\n"
+        "-a_old\n"
+        "+a_new_1\n"
+        "+a_new_2\n"
+        " a_post\n"
+        "@@ -30,3 +31,3 @@\n"
+        " b_pre\n"
+        "-b_old\n"
+        "+b_new\n"
+        " b_post\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=patch_text,
+        target_root=tmp_path,
+        patch_path=Path("mutants/multi.patch"),
+    )
+    assert target.read_text(encoding="utf-8") == (
+        "top\na_pre\na_new_1\na_new_2\na_post\nmid1\nmid2\nb_pre\nb_new\nb_post\n"
+    )
+
+
+def test_unified_diff_applier_multi_hunk_positive_shift_past_next_declared_line(
+    tmp_path: Path,
+) -> None:
+    """When hunk 1 shifts forward past hunk 2's declared line, hunk 2 still finds its match."""
+    target = tmp_path / "shifted_fwd.qnt"
+    target.write_text(
+        "pad1\npad2\npad3\npad4\npad5\npad6\npad7\npad8\n"
+        "h1_a\nh1_old\nh1_b\n"
+        "gap\n"
+        "h2_a\nh2_old\nh2_b\n",
+        encoding="utf-8",
+    )
+    patch_text = (
+        "# property: p\n"
+        "--- a/shifted_fwd.qnt\n"
+        "+++ b/shifted_fwd.qnt\n"
+        "@@ -1,3 +1,3 @@\n"
+        " h1_a\n"
+        "-h1_old\n"
+        "+h1_new\n"
+        " h1_b\n"
+        "@@ -5,3 +5,3 @@\n"
+        " h2_a\n"
+        "-h2_old\n"
+        "+h2_new\n"
+        " h2_b\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=patch_text,
+        target_root=tmp_path,
+        patch_path=Path("mutants/shifted_fwd.patch"),
+    )
+    assert target.read_text(encoding="utf-8") == (
+        "pad1\npad2\npad3\npad4\npad5\npad6\npad7\npad8\n"
+        "h1_a\nh1_new\nh1_b\n"
+        "gap\n"
+        "h2_a\nh2_new\nh2_b\n"
+    )
+
+
+def test_unified_diff_applier_does_not_carry_offset_between_hunks(tmp_path: Path) -> None:
+    """Each hunk tries its own declared line first; hunk 1's shift does not carry to hunk 2."""
+    # Hunk 1 is declared at line 4, actually lands at line 1 (offset -3).
+    # Hunk 2 is declared at line 8; identical context exists at line 5 (8 - 3) AND line 8.
+    # Because no offset carries, hunk 2 must apply at its declared line 8, not line 5.
+    target = tmp_path / "nocarry.qnt"
+    target.write_text(
+        "h1_pre\n"
+        "h1_old\n"
+        "h1_post\n"
+        "sep\n"
+        "dup_pre\n"
+        "dup_target\n"
+        "dup_post\n"
+        "dup_pre\n"
+        "dup_target\n"
+        "dup_post\n",
+        encoding="utf-8",
+    )
+    patch_text = (
+        "# property: p\n"
+        "--- a/nocarry.qnt\n"
+        "+++ b/nocarry.qnt\n"
+        "@@ -4,3 +4,3 @@\n"
+        " h1_pre\n"
+        "-h1_old\n"
+        "+h1_new\n"
+        " h1_post\n"
+        "@@ -8,3 +8,3 @@\n"
+        " dup_pre\n"
+        "-dup_target\n"
+        "+dup_mutated\n"
+        " dup_post\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=patch_text,
+        target_root=tmp_path,
+        patch_path=Path("mutants/nocarry.patch"),
+    )
+    assert target.read_text(encoding="utf-8") == (
+        "h1_pre\n"
+        "h1_new\n"
+        "h1_post\n"
+        "sep\n"
+        "dup_pre\n"
+        "dup_target\n"
+        "dup_post\n"
+        "dup_pre\n"
+        "dup_mutated\n"
+        "dup_post\n"
+    )
+
+
+def test_unified_diff_applier_declared_position_wins_when_context_duplicates_elsewhere(
+    tmp_path: Path,
+) -> None:
+    """When a hunk matches at its declared old_start, apply there even if context repeats."""
+    target = tmp_path / "dup_declared.qnt"
+    target.write_text(
+        "ctx_a\nval x = 1\nctx_b\nsep\nctx_a\nval x = 1\nctx_b\nsep2\nctx_a\nval x = 1\nctx_b\n",
+        encoding="utf-8",
+    )
+    patch_text = (
+        "# property: p\n"
+        "--- a/dup_declared.qnt\n"
+        "+++ b/dup_declared.qnt\n"
+        "@@ -5,3 +5,3 @@\n"
+        " ctx_a\n"
+        "-val x = 1\n"
+        "+val x = 2\n"
+        " ctx_b\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=patch_text,
+        target_root=tmp_path,
+        patch_path=Path("mutants/dup_declared.patch"),
+    )
+    assert target.read_text(encoding="utf-8") == (
+        "ctx_a\nval x = 1\nctx_b\nsep\nctx_a\nval x = 2\nctx_b\nsep2\nctx_a\nval x = 1\nctx_b\n"
+    )
+
+
+def test_unified_diff_applier_uniqueness_scope_ignores_copies_before_previous_hunk(
+    tmp_path: Path,
+) -> None:
+    """A duplicate copy before where hunk 1 landed does not make hunk 2 ambiguous."""
+    target = tmp_path / "scope.qnt"
+    target.write_text(
+        "same_a\nsame_target\nsame_b\nh1_a\nh1_old\nh1_b\nsep\nsame_a\nsame_target\nsame_b\n",
+        encoding="utf-8",
+    )
+    patch_text = (
+        "# property: p\n"
+        "--- a/scope.qnt\n"
+        "+++ b/scope.qnt\n"
+        "@@ -2,3 +2,3 @@\n"
+        " h1_a\n"
+        "-h1_old\n"
+        "+h1_new\n"
+        " h1_b\n"
+        "@@ -20,3 +20,3 @@\n"
+        " same_a\n"
+        "-same_target\n"
+        "+same_mutated\n"
+        " same_b\n"
+    )
+    UnifiedDiffPatchApplier().apply(
+        patch_text=patch_text,
+        target_root=tmp_path,
+        patch_path=Path("mutants/scope.patch"),
+    )
+    assert target.read_text(encoding="utf-8") == (
+        "same_a\nsame_target\nsame_b\nh1_a\nh1_new\nh1_b\nsep\nsame_a\nsame_mutated\nsame_b\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_text", "patch_text", "match"),
+    [
+        # Ambiguous shifted hunk: two identical matches and declared line does not match.
+        (
+            "pad\nctx_a\nval x = 1\nctx_b\nsep\nctx_a\nval x = 1\nctx_b\n",
+            (
+                "# property: p\n"
+                "--- a/s.qnt\n"
+                "+++ b/s.qnt\n"
+                "@@ -1,3 +1,3 @@\n"
+                " ctx_a\n"
+                "-val x = 1\n"
+                "+val x = 2\n"
+                " ctx_b\n"
+            ),
+            "ambiguous",
+        ),
+        # Zero fuzz: modified context line is refused even at a shifted position.
+        (
+            "pad1\npad2\nctx_changed\nval x = 1\nctx_b\n",
+            (
+                "# property: p\n"
+                "--- a/s.qnt\n"
+                "+++ b/s.qnt\n"
+                "@@ -1,3 +1,3 @@\n"
+                " ctx_a\n"
+                "-val x = 1\n"
+                "+val x = 2\n"
+                " ctx_b\n"
+            ),
+            "does not match",
+        ),
+        # Zero fuzz: missing context line is refused.
+        (
+            "pad1\npad2\nval x = 1\nctx_b\n",
+            (
+                "# property: p\n"
+                "--- a/s.qnt\n"
+                "+++ b/s.qnt\n"
+                "@@ -1,3 +1,3 @@\n"
+                " ctx_a\n"
+                "-val x = 1\n"
+                "+val x = 2\n"
+                " ctx_b\n"
+            ),
+            "does not match",
+        ),
+        # Shifted out-of-order hunks: hunk 2's only copy lies before where hunk 1 landed.
+        (
+            "b_pre\nb_old\nb_post\nsep\na_pre\na_old\na_post\n",
+            (
+                "# property: p\n"
+                "--- a/s.qnt\n"
+                "+++ b/s.qnt\n"
+                "@@ -1,3 +1,3 @@\n"
+                " a_pre\n"
+                "-a_old\n"
+                "+a_new\n"
+                " a_post\n"
+                "@@ -5,3 +5,3 @@\n"
+                " b_pre\n"
+                "-b_old\n"
+                "+b_new\n"
+                " b_post\n"
+            ),
+            r"Hunk #2.*does not match",
+        ),
+        # Shifted overlapping hunks: hunk 2 shares context lines already consumed by hunk 1.
+        (
+            "pad\nl1\nl2\nl3\nl4\n",
+            (
+                "# property: p\n"
+                "--- a/s.qnt\n"
+                "+++ b/s.qnt\n"
+                "@@ -1,3 +1,3 @@\n"
+                " l1\n"
+                "-l2\n"
+                "+l2_new\n"
+                " l3\n"
+                "@@ -4,2 +4,2 @@\n"
+                " l3\n"
+                "-l4\n"
+                "+l4_new\n"
+            ),
+            r"Hunk #2.*does not match",
+        ),
+    ],
+)
+def test_unified_diff_applier_rejects_ambiguous_fuzzy_and_non_monotonic_shifted_hunks(
+    tmp_path: Path,
+    source_text: str,
+    patch_text: str,
+    match: str,
+) -> None:
+    """Ambiguous, modified/missing context (zero fuzz), and non-monotonic hunks fail cleanly."""
+    target = tmp_path / "s.qnt"
+    target.write_text(source_text, encoding="utf-8")
+
+    with pytest.raises(PatchApplyError, match=match):
+        UnifiedDiffPatchApplier().apply(
+            patch_text=patch_text,
+            target_root=tmp_path,
+            patch_path=Path("mutants/bad_shift.patch"),
+        )
+    assert target.read_text(encoding="utf-8") == source_text
+
+
 # --------------------------------------------------------- classification ---
 
 
