@@ -250,7 +250,7 @@ def _quint_target_label(request: ProcessRequest) -> str:
 
 
 def _default_streaming_typecheck_ir() -> dict[str, object]:
-    """Minimal valid Quint 0.35 `typecheck --out` IR declaring `ok` in `module counter`."""
+    """Minimal valid Quint 0.35 `typecheck --out` IR declaring `ok` and probe in `counter`."""
     return {
         "stage": "typechecking",
         "warnings": [],
@@ -265,11 +265,18 @@ def _default_streaming_typecheck_ir() -> dict[str, object]:
                         "name": "ok",
                         "qualifier": "val",
                         "expr": {"id": 3, "kind": "bool", "value": True},
-                    }
+                    },
+                    {
+                        "id": 4,
+                        "kind": "def",
+                        "name": "smolquint_probe_0",
+                        "qualifier": "def",
+                        "expr": {"id": 5, "kind": "name", "name": "ok"},
+                    },
                 ],
             }
         ],
-        "table": {},
+        "table": {"5": {"id": 2, "kind": "def", "name": "ok", "depth": 0}},
         "types": {},
         "effects": {},
         "errors": [],

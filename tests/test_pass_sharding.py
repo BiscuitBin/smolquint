@@ -236,28 +236,46 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _default_sharded_typecheck_ir() -> dict[str, object]:
+def _default_sharded_typecheck_ir(spec_path: Path) -> dict[str, object]:
     """Minimal valid Quint 0.35 `typecheck --out` IR declaring sharded counter invariants."""
+    declarations: list[dict[str, object]] = [
+        {
+            "id": idx + 2,
+            "kind": "def",
+            "name": f"inv{idx}",
+            "qualifier": "val",
+            "expr": {"id": idx + 20, "kind": "bool", "value": True},
+        }
+        for idx in range(1, 6)
+    ]
+    ids_by_name = {f"inv{idx}": idx + 2 for idx in range(1, 6)}
+    table: dict[str, object] = {}
+    text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
+    next_id = 100
+    for probe_name, prop_name in re.findall(r"\bdef\s+(smolquint_probe_\d+)\s*=\s*([\w:]+)", text):
+        if prop_name in ids_by_name:
+            expr_id = next_id + 1
+            declarations.append(
+                {
+                    "id": next_id,
+                    "kind": "def",
+                    "name": probe_name,
+                    "qualifier": "def",
+                    "expr": {"id": expr_id, "kind": "name", "name": prop_name},
+                }
+            )
+            table[str(expr_id)] = {
+                "id": ids_by_name[prop_name],
+                "kind": "def",
+                "name": prop_name,
+                "depth": 0,
+            }
+            next_id += 2
     return {
         "stage": "typechecking",
         "warnings": [],
-        "modules": [
-            {
-                "id": 1,
-                "name": "counter",
-                "declarations": [
-                    {
-                        "id": idx + 2,
-                        "kind": "def",
-                        "name": f"inv{idx}",
-                        "qualifier": "val",
-                        "expr": {"id": idx + 20, "kind": "bool", "value": True},
-                    }
-                    for idx in range(1, 6)
-                ],
-            }
-        ],
-        "table": {},
+        "modules": [{"id": 1, "name": "counter", "declarations": declarations}],
+        "table": table,
         "types": {},
         "effects": {},
         "errors": [],
@@ -277,7 +295,7 @@ class _ShardVerifyFakeRunner(FakeProcessRunner):
 
     def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
         if len(request.argv) > 1 and request.argv[1] == "typecheck":
-            _write_json_out(request, _default_sharded_typecheck_ir())
+            _write_json_out(request, _default_sharded_typecheck_ir(Path(request.argv[-1])))
         return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:

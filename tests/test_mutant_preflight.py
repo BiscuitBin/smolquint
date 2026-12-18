@@ -6,9 +6,10 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import tarfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import anyio
@@ -28,6 +29,7 @@ from smolquint.fakes import (
     FakeProcessRunner,
 )
 from smolquint.mutants import (
+    MutantPreflightResult,
     UnifiedDiffPatchApplier,
     mutant_check_id,
     preflight_mutants,
@@ -273,15 +275,69 @@ def _make_toolchain(tmp_path: Path) -> VerifyToolchain:
     )
 
 
-def _base_counter_ir(
+def _extract_probes(spec_text: str) -> list[tuple[str, str]]:
+    """Return `(probe_name, property_name)` pairs injected into `spec_text`."""
+    return re.findall(r"\bdef\s+(smolquint_probe_\d+)\s*=\s*([\w:]+)", spec_text)
+
+
+def _spec_contains(request: ProcessRequest, needle: str) -> bool:
+    """Read the spec path from `request` synchronously and check whether `needle` is present."""
+    return needle in Path(request.argv[-1]).read_text(encoding="utf-8")
+
+
+def _val_decl(decl_id: int, name: str, expr: dict[str, object]) -> dict[str, object]:
+    return {"id": decl_id, "kind": "def", "name": name, "qualifier": "val", "expr": expr}
+
+
+def _probe_decl(decl_id: int, expr_id: int, prop_name: str) -> dict[str, object]:
+    return {
+        "id": decl_id,
+        "kind": "def",
+        "name": "smolquint_probe_0",
+        "qualifier": "def",
+        "expr": {"id": expr_id, "kind": "name", "name": prop_name},
+    }
+
+
+def _ir_doc(modules: list[dict[str, object]], table: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": modules,
+        "table": table,
+        "errors": [],
+    }
+
+
+async def _run_preflight(
+    tmp_path: Path,
+    project: Path,
+    handler: Callable[[ProcessRequest], ProcessResult],
+    *,
+    patch_applier: UnifiedDiffPatchApplier | FakePatchApplier | None = None,
+) -> tuple[MutantPreflightResult, ...]:
+    cfg = load_config(project)
+    return await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instances={inst.name: inst for inst in cfg.verify.instances},
+        mutants=cfg.verify.mutants,
+        runner=FakeProcessRunner(handler),
+        patch_applier=UnifiedDiffPatchApplier() if patch_applier is None else patch_applier,
+        configured_specs=cfg.specs,
+    )
+
+
+def _base_counter_ir(  # noqa: PLR0913  Configurable synthetic Quint 0.35 IR builder.
     *,
     id_offset: int = 0,
     reorder: bool = False,
     limit_value: int = 10,
     prop_is_false: bool = False,
     step_delta: int = 1,
+    probes: list[tuple[str, str]] | None = None,
 ) -> dict[str, object]:
-    """Build realistic Quint 0.35 `typecheck --out` JSON for `BASE_SPEC`."""
+    """Build realistic Quint 0.35 `typecheck --out` JSON for `BASE_SPEC` with probes."""
     o = id_offset
     var_n: dict[str, object] = {
         "id": o + 1,
@@ -358,10 +414,21 @@ def _base_counter_ir(
         "qualifier": "val",
         "expr": prop_expr,
     }
-    decls: list[dict[str, object]] = [var_n, def_limit, def_within, def_step, def_prop]
-    if reorder:
-        decls.reverse()
-
+    def_bounded: dict[str, object] = {
+        "id": o + 20,
+        "kind": "def",
+        "name": "Bounded",
+        "qualifier": "val",
+        "expr": {"id": o + 21, "kind": "bool", "value": True},
+    }
+    decls: list[dict[str, object]] = [
+        var_n,
+        def_limit,
+        def_within,
+        def_step,
+        def_prop,
+        def_bounded,
+    ]
     table: dict[str, object] = {
         str(o + 9): {"id": o + 6, "kind": "param", "name": "x"},
         str(o + 10): {"id": o + 3, "kind": "def", "name": "limit", "depth": 0},
@@ -369,6 +436,31 @@ def _base_counter_ir(
         str(o + 18): {"id": o + 5, "kind": "def", "name": "withinLimit", "depth": 0},
         str(o + 19): {"id": o + 1, "kind": "var", "name": "n"},
     }
+    targets_by_name = {"NonNegative": (o + 13, "def"), "Bounded": (o + 20, "def")}
+    next_probe_id = o + 30
+    for probe_name, prop_name in probes or [("smolquint_probe_0", "NonNegative")]:
+        expr_id = next_probe_id + 1
+        decls.append(
+            {
+                "id": next_probe_id,
+                "kind": "def",
+                "name": probe_name,
+                "qualifier": "def",
+                "expr": {"id": expr_id, "kind": "name", "name": prop_name},
+            }
+        )
+        if prop_name in targets_by_name:
+            target_id, target_kind = targets_by_name[prop_name]
+            table[str(expr_id)] = {
+                "id": target_id,
+                "kind": target_kind,
+                "name": prop_name,
+                "depth": 0,
+            }
+        next_probe_id += 2
+    if reorder:
+        decls.reverse()
+
     return {
         "stage": "typechecking",
         "warnings": [],
@@ -402,16 +494,17 @@ def _counter_spec_typecheck_handler(request: ProcessRequest) -> ProcessResult:
             },
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
-    is_copy = "smolquint-mutant-" in request.argv[-1]
     limit_val = -1 if "val limit = -1" in spec_text else 10
     prop_false = "val NonNegative = false" in spec_text
     step_delta = -1 if "n - 1" in spec_text else 1
+    is_mutated = limit_val != 10 or prop_false or step_delta != 1  # noqa: PLR2004  BASE_SPEC limit.
     payload = _base_counter_ir(
-        id_offset=500 if is_copy else 0,
-        reorder=is_copy,
+        id_offset=500 if is_mutated else 0,
+        reorder=is_mutated,
         limit_value=limit_val,
         prop_is_false=prop_false,
         step_delta=step_delta,
+        probes=_extract_probes(spec_text),
     )
     _write_out_json(request, payload)
     return ProcessResult(returncode=0, stdout="", stderr="")
@@ -547,18 +640,7 @@ async def test_r1_refuses_direct_and_transitive_used_def_changes_with_exact_mess
             ("good", GOOD_PATCH),
         ],
     )
-    cfg = load_config(project)
-    instances = {inst.name: inst for inst in cfg.verify.instances}
-
-    results = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances=instances,
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(_counter_spec_typecheck_handler),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
+    results = await _run_preflight(tmp_path, project, _counter_spec_typecheck_handler)
 
     assert [r.mutant.name for r in results] == ["edit_prop", "edit_helper", "good"]
     assert results[0].passed is False
@@ -584,8 +666,6 @@ async def test_r1_local_shadowing_const_override_var_and_typedef_are_allowed(
 ) -> None:
     """Local shadowed vals, lambda params, const overrides, vars, and typedefs are not refused."""
     project = _make_project(tmp_path / "proj", [("good", GOOD_PATCH)])
-    cfg = load_config(project)
-    instances = {inst.name: inst for inst in cfg.verify.instances}
 
     def build_ir(*, mutated: bool) -> dict[str, object]:
         o = 200 if mutated else 0
@@ -681,7 +761,14 @@ async def test_r1_local_shadowing_const_override_var_and_typedef_are_allowed(
                     "protoName": "core",
                     "qualifiedName": None,
                     "overrides": [[override_param, override_val]],
-                }
+                },
+                {
+                    "id": o + 32,
+                    "kind": "def",
+                    "name": "smolquint_probe_0",
+                    "qualifier": "def",
+                    "expr": {"id": o + 33, "kind": "name", "name": "NonNegative"},
+                },
             ],
         }
         core_mod: dict[str, object] = {
@@ -694,6 +781,7 @@ async def test_r1_local_shadowing_const_override_var_and_typedef_are_allowed(
             str(o + 15): {"id": o + 10, "kind": "def", "name": "bump", "depth": 1},
             str(o + 16): {"id": o + 3, "kind": "const", "name": "MAX"},
             str(o + 23): {"id": o + 17, "kind": "def", "name": "helper_ok", "depth": 0},
+            str(o + 33): {"id": o + 8, "kind": "def", "name": "NonNegative", "depth": 0},
         }
         return {
             "stage": "typechecking",
@@ -706,109 +794,217 @@ async def test_r1_local_shadowing_const_override_var_and_typedef_are_allowed(
         }
 
     def handle(request: ProcessRequest) -> ProcessResult:
-        is_copy = "smolquint-mutant-" in request.argv[-1]
-        _write_out_json(request, build_ir(mutated=is_copy))
+        spec_text = Path(request.argv[-1]).read_text(encoding="utf-8")
+        _write_out_json(request, build_ir(mutated="n - 1" in spec_text))
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    results = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances=instances,
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(handle),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
+    results = await _run_preflight(tmp_path, project, handle)
     assert len(results) == 1
     assert results[0].passed is True
 
 
 @pytest.mark.anyio
-async def test_r1_resolves_imported_instantiated_and_qualified_properties_and_catches_rebind(
+async def test_probe_inserted_on_opening_brace_line_outside_comments_and_never_in_project(
     tmp_path: Path,
 ) -> None:
-    """Property lookup checks main first, then imports/instances/exports, and catches rebinds."""
-    # Case 1: Pachinko layout (`pachinko_walk` instantiating `pachinko(...)`) + edited helper.
+    """Probes land on `module <main> {` outside comments/strings in copies, never project files."""
+    # 1. Comments and strings containing `module counter {` are masked; numbered probes land on the
+    #    same line as the real `module counter {` (preserving line numbers) in disposable copies.
+    commented_spec = (
+        "// module counter {\n"
+        "/* module counter {\n"
+        " */\n"
+        'module decoy { val s = "module counter {" }\n'
+        "module counter {\n"
+        "  var n: int\n"
+        "  val limit = 10\n"
+        "  def withinLimit(x) = x <= limit\n"
+        "  action init = { n' = 0 }\n"
+        "  action step = { n' = n + 1 }\n"
+        "  val NonNegative = n >= 0 and withinLimit(n)\n"
+        "  val Bounded = n <= 10\n"
+        "  val Canary = n < 1\n"
+        "}\n"
+    )
+    patch_first = (
+        "# property: NonNegative\n"
+        "--- a/specs/a.qnt\n"
+        "+++ b/specs/a.qnt\n"
+        "@@ -9,3 +9,3 @@\n"
+        "   action init = { n' = 0 }\n"
+        "-  action step = { n' = n + 1 }\n"
+        "+  action step = { n' = n - 1 }\n"
+        "   val NonNegative = n >= 0 and withinLimit(n)\n"
+    )
+    patch_bounded = patch_first.replace("# property: NonNegative", "# property: Bounded")
+    project = _make_project(
+        tmp_path / "probe_place",
+        [("m1", patch_first), ("m2", patch_bounded)],
+        spec_text=commented_spec,
+        invariants='["NonNegative", "Bounded"]',
+    )
+    seen_calls: list[tuple[Path, str]] = []
+
+    def inspect_handler(request: ProcessRequest) -> ProcessResult:
+        spec_path = Path(request.argv[-1])
+        seen_calls.append((spec_path, spec_path.read_text(encoding="utf-8")))
+        return _counter_spec_typecheck_handler(request)
+
+    results = await _run_preflight(tmp_path, project, inspect_handler)
+    assert [r.passed for r in results] == [True, True]
+    expected_calls = 3  # 1 original (2 numbered probes) + 2 mutants (1 probe each)
+    assert len(seen_calls) == expected_calls
+
+    orig_path, orig_text = seen_calls[0]
+    assert not orig_path.resolve().is_relative_to(project.resolve())
+    assert orig_text.splitlines()[4] == (
+        "module counter { def smolquint_probe_0 = NonNegative def smolquint_probe_1 = Bounded "
+    )
+    assert len(orig_text.splitlines()) == len(commented_spec.splitlines())
+    for seen_path, seen_text in seen_calls[1:]:
+        assert not seen_path.resolve().is_relative_to(project.resolve())
+        assert len(_extract_probes(seen_text)) == 1
+        assert len(seen_text.splitlines()) == len(commented_spec.splitlines())
+    for seen_path, _ in seen_calls:
+        assert not seen_path.exists()
+    assert (project / "specs" / "a.qnt").read_text(encoding="utf-8") == commented_spec
+
+    # 2. `main` living in an imported file is probed there; project files stay untouched.
+    imp_proj = tmp_path / "imported_main"
+    (imp_proj / "specs").mkdir(parents=True)
+    (imp_proj / "mutants").mkdir()
+    (imp_proj / "specs" / "base.qnt").write_text(BASE_SPEC, encoding="utf-8")
+    (imp_proj / "specs" / "entry.qnt").write_text(
+        'import counter.* from "./base"\nmodule wrapper {}\n',
+        encoding="utf-8",
+    )
+    (imp_proj / "mutants" / "m.patch").write_text(
+        GOOD_PATCH.replace("specs/a.qnt", "specs/base.qnt"),
+        encoding="utf-8",
+    )
+    (imp_proj / CONFIG_FILENAME).write_text(
+        "schema_version = 1\n"
+        'specs = ["specs/entry.qnt"]\n'
+        "[[verify.instances]]\n"
+        'name = "walk"\nspec = "specs/entry.qnt"\nmain = "counter"\n'
+        'init = "init"\nstep = "step"\nmax_steps = 5\ninvariants = ["NonNegative"]\n'
+        'canary = "Canary"\n'
+        "[[verify.mutants]]\n"
+        'name = "m"\ninstance = "walk"\npatch = "mutants/m.patch"\n',
+        encoding="utf-8",
+    )
+    probed_base_lines: list[str] = []
+
+    def imported_handler(request: ProcessRequest) -> ProcessResult:
+        base_text = (Path(request.argv[-1]).parent / "base.qnt").read_text(encoding="utf-8")
+        probed_base_lines.append(base_text.splitlines()[0])
+        _write_out_json(
+            request,
+            _base_counter_ir(
+                id_offset=500 if "n - 1" in base_text else 0,
+                probes=_extract_probes(base_text),
+            ),
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    imp_res = await _run_preflight(tmp_path, imp_proj, imported_handler)
+    assert imp_res[0].passed is True
+    assert all(
+        line.startswith("module counter { def smolquint_probe_0 = NonNegative ")
+        for line in probed_base_lines
+    )
+    assert (imp_proj / "specs" / "base.qnt").read_text(encoding="utf-8") == BASE_SPEC
+
+
+@pytest.mark.anyio
+async def test_probe_reports_missing_main_module_in_original_and_mutant_copies(
+    tmp_path: Path,
+) -> None:
+    """Missing `module <main> {` in the original spec or after patching fails clearly."""
+    miss_orig = _make_project(tmp_path / "miss_orig", [("m", GOOD_PATCH)], main="absent_mod")
+    miss_cfg = load_config(miss_orig)
+    miss_runner = FakeProcessRunner()
+    miss_res = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=miss_cfg.root,
+        instances={inst.name: inst for inst in miss_cfg.verify.instances},
+        mutants=miss_cfg.verify.mutants,
+        runner=miss_runner,
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=miss_cfg.specs,
+    )
+    assert miss_res[0].passed is False
+    assert miss_res[0].error is not None
+    assert miss_res[0].error.detail is not None
+    assert "module 'absent_mod' was not found in original spec 'specs/a.qnt'" in (
+        miss_res[0].error.detail
+    )
+    assert miss_runner.calls == []
+
+    rename_mod_patch = (
+        "# property: NonNegative\n"
+        "--- a/specs/a.qnt\n"
+        "+++ b/specs/a.qnt\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-module counter {\n"
+        "+module renamed_counter {\n"
+        "   var n: int\n"
+        "   val limit = 10\n"
+    )
+    miss_mut = _make_project(tmp_path / "miss_mut", [("m", rename_mod_patch)])
+    miss_mut_res = await _run_preflight(tmp_path, miss_mut, _counter_spec_typecheck_handler)
+    assert miss_mut_res[0].passed is False
+    assert miss_mut_res[0].error is not None
+    assert miss_mut_res[0].error.detail is not None
+    assert "module 'counter' was not found in patched copy for mutant patch" in (
+        miss_mut_res[0].error.detail
+    )
+
+
+@pytest.mark.anyio
+async def test_resolved_declaration_in_another_module_is_compared_and_rebind_refused(
+    tmp_path: Path,
+) -> None:
+    """Resolved probe targets in other modules are compared; rebinds fail; var/const pass."""
+    # 1. Probe in `pachinko_walk` resolves via `table` to `base.NonNegative` (using `base.bound`).
     p1 = _make_project(
-        tmp_path / "pachinko_like",
-        [("m", GOOD_PATCH)],
+        tmp_path / "cross_mod",
+        [("m", GOOD_PATCH.replace("# property: NonNegative", "# property: P::NonNegative"))],
+        spec_text=BASE_SPEC.replace("module counter {", "module pachinko_walk {"),
         main="pachinko_walk",
         invariants='["P::NonNegative"]',
     )
-    (p1 / "mutants" / "m.patch").write_text(
-        GOOD_PATCH.replace("# property: NonNegative", "# property: P::NonNegative"),
-        encoding="utf-8",
-    )
-    cfg1 = load_config(p1)
 
-    def make_qualified_ir(*, mutated: bool) -> dict[str, object]:
+    def handle_cross(request: ProcessRequest) -> ProcessResult:
+        mutated = _spec_contains(request, "n - 1")
         o = 100 if mutated else 0
-        helper_def: dict[str, object] = {
-            "id": o + 1,
-            "kind": "def",
-            "name": "bound",
-            "qualifier": "val",
-            "expr": {"id": o + 2, "kind": "int", "value": 99 if mutated else 5},
-        }
-        prop_def: dict[str, object] = {
-            "id": o + 3,
-            "kind": "def",
-            "name": "NonNegative",
-            "qualifier": "val",
-            "expr": {"id": o + 4, "kind": "name", "name": "bound"},
-        }
-        return {
-            "stage": "typechecking",
-            "warnings": [],
-            "modules": [
-                {"id": o + 10, "name": "base", "declarations": [helper_def, prop_def]},
-                {
-                    "id": o + 11,
-                    "name": "wrapper",
-                    "declarations": [
-                        {
-                            "id": o + 12,
-                            "kind": "import",
-                            "protoName": "base",
-                            "qualifiedName": "B",
-                        },
-                        {"id": o + 13, "kind": "export", "protoName": "B", "defName": "*"},
-                    ],
-                },
-                {
-                    "id": o + 14,
-                    "name": "pachinko_walk",
-                    "declarations": [
-                        {
-                            "id": o + 15,
-                            "kind": "instance",
-                            "protoName": "wrapper",
-                            "qualifiedName": "P",
-                            "overrides": [],
-                        }
-                    ],
-                },
-            ],
-            "table": {
-                str(o + 4): {"id": o + 1, "kind": "def", "name": "bound", "depth": 0},
+        modules = [
+            {
+                "id": o + 10,
+                "name": "base",
+                "declarations": [
+                    _val_decl(
+                        o + 1, "bound", {"id": o + 2, "kind": "int", "value": 99 if mutated else 5}
+                    ),
+                    _val_decl(
+                        o + 3, "NonNegative", {"id": o + 4, "kind": "name", "name": "bound"}
+                    ),
+                ],
             },
-            "errors": [],
+            {
+                "id": o + 14,
+                "name": "pachinko_walk",
+                "declarations": [_probe_decl(o + 15, o + 16, "P::NonNegative")],
+            },
+        ]
+        table = {
+            str(o + 4): {"id": o + 1, "kind": "def", "name": "bound", "depth": 0},
+            str(o + 16): {"id": o + 3, "kind": "def", "name": "NonNegative", "depth": 0},
         }
-
-    def handle_q(request: ProcessRequest) -> ProcessResult:
-        is_copy = "smolquint-mutant-" in request.argv[-1]
-        _write_out_json(request, make_qualified_ir(mutated=is_copy))
+        _write_out_json(request, _ir_doc(modules, table))
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    res1 = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg1.root,
-        instances={inst.name: inst for inst in cfg1.verify.instances},
-        mutants=cfg1.verify.mutants,
-        runner=FakeProcessRunner(handle_q),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg1.specs,
-    )
+    res1 = await _run_preflight(tmp_path, p1, handle_cross)
     assert res1[0].passed is False
     assert res1[0].error is not None
     assert (
@@ -816,66 +1012,129 @@ async def test_r1_resolves_imported_instantiated_and_qualified_properties_and_ca
         == "mutant patch 'mutants/m.patch' changes 'bound', which property 'P::NonNegative' uses"
     )
 
-    # Case 2: Rebinding `NonNegative` from imported module to a shadowing def in `main` is refused.
+    # 2. Rebinding a helper to a different module is refused.
     p2 = _make_project(tmp_path / "rebind", [("m", GOOD_PATCH)])
-    cfg2 = load_config(p2)
 
     def handle_rebind(request: ProcessRequest) -> ProcessResult:
-        is_copy = "smolquint-mutant-" in request.argv[-1]
-        same_prop_expr: dict[str, object] = {
-            "id": 50 if is_copy else 5,
-            "kind": "bool",
-            "value": True,
-        }
-        prop_in_core: dict[str, object] = {
-            "id": 51 if is_copy else 6,
-            "kind": "def",
-            "name": "NonNegative",
-            "qualifier": "val",
-            "expr": same_prop_expr,
-        }
-        main_decls: list[dict[str, object]] = [
-            {"id": 52 if is_copy else 7, "kind": "import", "protoName": "core", "defName": "*"},
-        ]
-        if is_copy:
-            main_decls.append(
-                {
-                    "id": 53,
-                    "kind": "def",
-                    "name": "NonNegative",
-                    "qualifier": "val",
-                    "expr": {"id": 54, "kind": "bool", "value": True},
-                }
-            )
-        _write_out_json(
-            request,
+        mutated = _spec_contains(request, "n - 1")
+        o = 100 if mutated else 0
+        modules = [
             {
-                "stage": "typechecking",
-                "warnings": [],
-                "modules": [
-                    {"id": 60, "name": "core", "declarations": [prop_in_core]},
-                    {"id": 61, "name": "counter", "declarations": main_decls},
+                "id": o + 10,
+                "name": "mod_a",
+                "declarations": [
+                    _val_decl(o + 1, "limit", {"id": o + 2, "kind": "int", "value": 10})
                 ],
-                "table": {},
-                "errors": [],
             },
-        )
+            {
+                "id": o + 11,
+                "name": "mod_b",
+                "declarations": [
+                    _val_decl(o + 3, "limit", {"id": o + 4, "kind": "int", "value": 10})
+                ],
+            },
+            {
+                "id": o + 12,
+                "name": "counter",
+                "declarations": [
+                    _val_decl(
+                        o + 5, "NonNegative", {"id": o + 6, "kind": "name", "name": "limit"}
+                    ),
+                    _probe_decl(o + 7, o + 8, "NonNegative"),
+                ],
+            },
+        ]
+        table = {
+            str(o + 6): {
+                "id": o + 3 if mutated else o + 1,
+                "kind": "def",
+                "name": "limit",
+                "depth": 0,
+            },
+            str(o + 8): {"id": o + 5, "kind": "def", "name": "NonNegative", "depth": 0},
+        }
+        _write_out_json(request, _ir_doc(modules, table))
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    res2 = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg2.root,
-        instances={inst.name: inst for inst in cfg2.verify.instances},
-        mutants=cfg2.verify.mutants,
-        runner=FakeProcessRunner(handle_rebind),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg2.specs,
-    )
+    res2 = await _run_preflight(tmp_path, p2, handle_rebind)
     assert res2[0].passed is False
     assert res2[0].error is not None
     assert (
         res2[0].error.detail
         == "mutant patch 'mutants/m.patch' changes the property it names: 'NonNegative'"
+    )
+
+    # 3. `var` / `const` probes pass integrity; diamond deps pass; unresolved probe fails.
+    for prop_kind in ("var", "const"):
+
+        def _kind_handler(request: ProcessRequest, *, kind: str = prop_kind) -> ProcessResult:
+            o = 100 if _spec_contains(request, "n - 1") else 0
+            decls = [
+                {"id": o + 2, "kind": kind, "name": "NonNegative"},
+                _probe_decl(o + 3, o + 4, "NonNegative"),
+            ]
+            table = {str(o + 4): {"id": o + 2, "kind": kind, "name": "NonNegative"}}
+            _write_out_json(
+                request, _ir_doc([{"id": o + 1, "name": "counter", "declarations": decls}], table)
+            )
+            return ProcessResult(returncode=0, stdout="", stderr="")
+
+        assert (await _run_preflight(tmp_path, p2, _kind_handler))[0].passed is True
+
+    def handle_diamond(request: ProcessRequest) -> ProcessResult:
+        o = 100 if _spec_contains(request, "n - 1") else 0
+        decls = [
+            _val_decl(o + 1, "shared", {"id": o + 2, "kind": "int", "value": 1}),
+            _val_decl(o + 3, "a", {"id": o + 4, "kind": "name", "name": "shared"}),
+            _val_decl(o + 5, "b", {"id": o + 6, "kind": "name", "name": "shared"}),
+            _val_decl(
+                o + 7,
+                "NonNegative",
+                {
+                    "id": o + 8,
+                    "kind": "app",
+                    "opcode": "and",
+                    "args": [
+                        {"id": o + 9, "kind": "name", "name": "a"},
+                        {"id": o + 10, "kind": "name", "name": "b"},
+                    ],
+                },
+            ),
+            _probe_decl(o + 11, o + 12, "NonNegative"),
+        ]
+        table = {
+            str(o + 4): {"id": o + 1, "kind": "def", "name": "shared", "depth": 0},
+            str(o + 6): {"id": o + 1, "kind": "def", "name": "shared", "depth": 0},
+            str(o + 9): {"id": o + 3, "kind": "def", "name": "a", "depth": 0},
+            str(o + 10): {"id": o + 5, "kind": "def", "name": "b", "depth": 0},
+            str(o + 12): {"id": o + 7, "kind": "def", "name": "NonNegative", "depth": 0},
+        }
+        _write_out_json(
+            request, _ir_doc([{"id": o + 20, "name": "counter", "declarations": decls}], table)
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    assert (await _run_preflight(tmp_path, p2, handle_diamond))[0].passed is True
+
+    def handle_unresolved_probe(request: ProcessRequest) -> ProcessResult:
+        probe = {
+            "id": 2,
+            "kind": "def",
+            "name": "smolquint_probe_0",
+            "qualifier": "def",
+            "expr": {"id": 3, "kind": "bool", "value": True},
+        }
+        _write_out_json(
+            request, _ir_doc([{"id": 1, "name": "counter", "declarations": [probe]}], {})
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    unresolved_res = await _run_preflight(tmp_path, p2, handle_unresolved_probe)
+    assert unresolved_res[0].passed is False
+    assert unresolved_res[0].error is not None
+    assert unresolved_res[0].error.detail is not None
+    assert "could not be resolved in module 'counter' of original spec 'specs/a.qnt'" in (
+        unresolved_res[0].error.detail
     )
 
 
@@ -1002,11 +1261,27 @@ def test_r2_failing_preflight_finishes_all_prints_config_order_stops_before_apal
     assert (project / "specs" / "a.qnt").read_text(encoding="utf-8") == BASE_SPEC
 
 
+@pytest.mark.parametrize(
+    ("explanation", "expected_prefix"),
+    [
+        ("Unbound identifier brokenVar", "original spec 'specs/a.qnt' failed quint typecheck:"),
+        (
+            "Name 'NonNegative' not found",
+            "property lookup in original spec 'specs/a.qnt' failed quint typecheck:",
+        ),
+        (
+            "Failed to resolve in smolquint_probe_0",
+            "property lookup in original spec 'specs/a.qnt' failed quint typecheck:",
+        ),
+    ],
+)
 def test_r2_original_spec_typecheck_failure_names_original_spec_not_patch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    explanation: str,
+    expected_prefix: str,
 ) -> None:
-    """When the original spec fails typecheck, mutants fail naming original spec, not patch."""
+    """Original spec or property-lookup failures name the original spec and never blame patches."""
     project = _make_project(tmp_path / "proj", [("m1", GOOD_PATCH), ("m2", GOOD_PATCH)])
 
     def failing_orig_handler(request: ProcessRequest) -> ProcessResult:
@@ -1017,7 +1292,7 @@ def test_r2_original_spec_typecheck_failure_names_original_spec_not_patch(
                 "warnings": [],
                 "modules": [],
                 "table": {},
-                "errors": [{"explanation": "Unbound identifier brokenVar"}],
+                "errors": [{"explanation": explanation}],
             },
         )
         return ProcessResult(returncode=1, stdout="", stderr="")
@@ -1035,8 +1310,8 @@ def test_r2_original_spec_typecheck_failure_names_original_spec_not_patch(
     assert runner.verify_calls == []
     assert "TOOL_ERROR mutant:walk:m1 (specs/a.qnt :: counter) in " in res.stderr
     assert "TOOL_ERROR mutant:walk:m2 (specs/a.qnt :: counter) in " in res.stderr
-    assert "specs/a.qnt" in res.stderr
-    assert "Unbound identifier brokenVar" in res.stderr
+    assert expected_prefix in res.stderr
+    assert explanation in res.stderr
     assert "mutant patch" not in res.stderr
     assert "Error: 2 of 2 mutant(s) failed preflight; no checks were run." in res.stderr
 
@@ -1119,8 +1394,7 @@ async def test_r3_preflight_deduplicates_original_specs_and_caps_concurrency_at_
 
     async def concurrent_handler(request: ProcessRequest) -> ProcessResult:
         nonlocal active, peak, original_calls, mutant_calls
-        is_copy = "smolquint-mutant-" in request.argv[-1]
-        if not is_copy:
+        if not _spec_contains(request, "n - 1"):
             assert mutant_calls == 0
             original_calls += 1
             return _counter_spec_typecheck_handler(request)
@@ -1184,7 +1458,7 @@ async def test_r3_reported_duration_measures_only_mutants_own_work_not_slot_or_o
     mutant_work_seconds = iter([2.0, 0.5])
 
     def timed_handler(request: ProcessRequest) -> ProcessResult:
-        if "smolquint-mutant-" not in request.argv[-1]:
+        if not _spec_contains(request, '"oops"'):
             clock.advance(3.0)
         else:
             clock.advance(next(mutant_work_seconds))
@@ -1228,7 +1502,7 @@ async def test_r3_sigint_during_concurrent_preflight_stops_quint_removes_copies_
     async def blocking_typecheck(request: ProcessRequest) -> ProcessResult:
         nonlocal cancelled_count, sent_signal, started_copies
         spec_path = Path(request.argv[-1])
-        if "smolquint-mutant-" not in str(spec_path):
+        if not _spec_contains(request, "n - 1"):
             return _counter_spec_typecheck_handler(request)
         copy_roots.append(spec_path.parent.parent)
         started_copies += 1
@@ -1294,508 +1568,20 @@ async def test_run_verify_raises_mutant_preflight_error_carrying_config_order_fa
 
 
 @pytest.mark.anyio
-async def test_r1_single_import_diamond_missing_prop_and_helper_rebind(
+async def test_preflight_crlf_noop_rejected_and_copy_errors_are_tool_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cover single-name import, diamond dep, missing orig prop, helper rebind, and copy setup."""
+    """CRLF no-op patch is refused; TMPDIR/copy/snapshot OSErrors return TOOL_ERROR cleanly."""
     import tempfile as _tempfile  # noqa: PLC0415  Inject TMPDIR inside project cleanly.
 
-    project = _make_project(tmp_path / "diamond", [("m", GOOD_PATCH)])
-    cfg = load_config(project)
-    instances = {inst.name: inst for inst in cfg.verify.instances}
-
-    def _ir_handler(
-        builder: Callable[[bool], dict[str, object]],
-    ) -> Callable[[ProcessRequest], ProcessResult]:
-        def _handle(req: ProcessRequest) -> ProcessResult:
-            _write_out_json(req, builder("smolquint-mutant-" in req.argv[-1]))
-            return ProcessResult(returncode=0, stdout="", stderr="")
-
-        return _handle
-
-    # Single-name import (`import lib.NonNegative`) and diamond dep (`a`, `b` -> `shared`).
-    def diamond_ir(*, mutated: bool) -> dict[str, object]:
-        o = 100 if mutated else 0
-        shared_def: dict[str, object] = {
-            "id": o + 1,
-            "kind": "def",
-            "name": "shared",
-            "qualifier": "val",
-            "expr": {"id": o + 2, "kind": "int", "value": 1},
-        }
-        a_def: dict[str, object] = {
-            "id": o + 3,
-            "kind": "def",
-            "name": "a",
-            "qualifier": "val",
-            "expr": {"id": o + 4, "kind": "name", "name": "shared"},
-        }
-        b_def: dict[str, object] = {
-            "id": o + 5,
-            "kind": "def",
-            "name": "b",
-            "qualifier": "val",
-            "expr": {"id": o + 6, "kind": "name", "name": "shared"},
-        }
-        prop_def: dict[str, object] = {
-            "id": o + 7,
-            "kind": "def",
-            "name": "NonNegative",
-            "qualifier": "val",
-            "expr": {
-                "id": o + 8,
-                "kind": "app",
-                "opcode": "and",
-                "args": [
-                    {"id": o + 9, "kind": "name", "name": "a"},
-                    {"id": o + 10, "kind": "name", "name": "b"},
-                ],
-            },
-        }
-        return {
-            "stage": "typechecking",
-            "warnings": [],
-            "modules": [
-                {"id": o + 24, "name": "helpers", "declarations": []},
-                {
-                    "id": o + 25,
-                    "name": "lib",
-                    "declarations": [shared_def, a_def, b_def, prop_def],
-                },
-                {
-                    "id": o + 26,
-                    "name": "counter",
-                    "declarations": [
-                        {"id": o + 27, "kind": "import", "protoName": "helpers", "defName": "*"},
-                        {"id": o + 28, "kind": "import", "protoName": "helpers"},
-                        {
-                            "id": o + 29,
-                            "kind": "import",
-                            "protoName": "lib",
-                            "defName": "Other",
-                        },
-                        {
-                            "id": o + 30,
-                            "kind": "import",
-                            "protoName": "lib",
-                            "defName": "NonNegative",
-                        },
-                    ],
-                },
-            ],
-            "table": {
-                str(o + 4): {"id": o + 1, "kind": "def", "name": "shared", "depth": 0},
-                str(o + 6): {"id": o + 1, "kind": "def", "name": "shared", "depth": 0},
-                str(o + 9): {"id": o + 3, "kind": "def", "name": "a", "depth": 0},
-                str(o + 10): {"id": o + 5, "kind": "def", "name": "b", "depth": 0},
-            },
-            "errors": [],
-        }
-
-    res_diamond = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances=instances,
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(_ir_handler(lambda mutated: diamond_ir(mutated=mutated))),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
-    assert res_diamond[0].passed is True
-
-    # Missing module/property in original spec names the original spec, not the patch.
-    empty_spec_ir: dict[str, object] = {
-        "stage": "typechecking",
-        "warnings": [],
-        "modules": [],
-        "table": {},
-        "errors": [],
-    }
-    res_missing = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances=instances,
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(_ir_handler(lambda _mutated: empty_spec_ir)),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
-    assert res_missing[0].passed is False
-    assert res_missing[0].error is not None
-    assert res_missing[0].error.detail is not None
-    assert "was not found in module 'counter' of original spec 'specs/a.qnt'" in (
-        res_missing[0].error.detail
-    )
-    assert "mutant patch" not in res_missing[0].error.detail
-
-    # Helper rebinding (same syntax `limit`, resolves to a different module in the mutant) refused.
-    def rebind_helper_ir(*, mutated: bool) -> dict[str, object]:
-        o = 100 if mutated else 0
-        lim_a: dict[str, object] = {
-            "id": o + 1,
-            "kind": "def",
-            "name": "limit",
-            "qualifier": "val",
-            "expr": {"id": o + 2, "kind": "int", "value": 10},
-        }
-        lim_b: dict[str, object] = {
-            "id": o + 3,
-            "kind": "def",
-            "name": "limit",
-            "qualifier": "val",
-            "expr": {"id": o + 4, "kind": "int", "value": 10},
-        }
-        prop: dict[str, object] = {
-            "id": o + 5,
-            "kind": "def",
-            "name": "NonNegative",
-            "qualifier": "val",
-            "expr": {"id": o + 6, "kind": "name", "name": "limit"},
-        }
-        target_id = o + 3 if mutated else o + 1
-        return {
-            "stage": "typechecking",
-            "warnings": [],
-            "modules": [
-                {"id": o + 10, "name": "mod_a", "declarations": [lim_a]},
-                {"id": o + 11, "name": "mod_b", "declarations": [lim_b]},
-                {"id": o + 12, "name": "counter", "declarations": [prop]},
-            ],
-            "table": {str(o + 6): {"id": target_id, "kind": "def", "name": "limit", "depth": 0}},
-            "errors": [],
-        }
-
-    res_rebind = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances=instances,
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(_ir_handler(lambda mutated: rebind_helper_ir(mutated=mutated))),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
-    assert res_rebind[0].passed is False
-    assert res_rebind[0].error is not None
-    assert (
-        res_rebind[0].error.detail
-        == "mutant patch 'mutants/m.patch' changes the property it names: 'NonNegative'"
-    )
-
-    # Copy setup failure (TMPDIR inside project) reports TOOL_ERROR cleanly.
-    inner_tmp = project / "inner-tmp"
-    inner_tmp.mkdir()
-    monkeypatch.setenv("TMPDIR", str(inner_tmp))
-    monkeypatch.setattr(_tempfile, "tempdir", None)
-    setup_res = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances=instances,
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(_counter_spec_typecheck_handler),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
-    assert setup_res[0].passed is False
-    assert setup_res[0].error is not None
-    assert setup_res[0].error.detail is not None
-    assert "temporary spec copy setup failed" in setup_res[0].error.detail
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("shape", "expect_refused"),
-    [
-        ("export_alias", True),
-        ("instance_alias_then_import", True),
-        ("import_then_instance_alias", False),
-    ],
-)
-async def test_r1_local_alias_takes_precedence_over_global_module_with_same_name(
-    tmp_path: Path,
-    shape: str,
-    *,
-    expect_refused: bool,
-) -> None:
-    """Earlier local aliases override global modules in declaration order, never retroactively."""
-    project = _make_project(tmp_path / shape, [("m", GOOD_PATCH)], invariants='["Inv"]')
-    (project / "mutants" / "m.patch").write_text(
-        GOOD_PATCH.replace("# property: NonNegative", "# property: Inv"),
-        encoding="utf-8",
-    )
-    cfg = load_config(project)
-
-    def handle(request: ProcessRequest) -> ProcessResult:
-        mutated = "smolquint-mutant-" in request.argv[-1]
-        o = 100 if mutated else 0
-        modules: list[dict[str, object]] = [
-            {
-                "id": o + 1,
-                "name": "base",
-                "declarations": [
-                    {
-                        "id": o + 2,
-                        "kind": "def",
-                        "name": "Inv",
-                        "qualifier": "pureval",
-                        "expr": {"id": o + 3, "kind": "bool", "value": not mutated},
-                    }
-                ],
-            },
-            {
-                "id": o + 4,
-                "name": "B",
-                "declarations": [
-                    {
-                        "id": o + 5,
-                        "kind": "def",
-                        "name": "Inv",
-                        "qualifier": "pureval",
-                        "expr": {"id": o + 6, "kind": "bool", "value": False},
-                    }
-                ],
-            },
-        ]
-        inst_alias: dict[str, object] = {
-            "id": o + 8,
-            "kind": "instance",
-            "protoName": "base",
-            "qualifiedName": "B",
-            "overrides": [],
-        }
-        import_b_star: dict[str, object] = {
-            "id": o + 9,
-            "kind": "import",
-            "protoName": "B",
-            "defName": "*",
-        }
-        if shape == "export_alias":
-            modules.extend(
-                [
-                    {
-                        "id": o + 7,
-                        "name": "wrapper",
-                        "declarations": [
-                            {
-                                "id": o + 8,
-                                "kind": "import",
-                                "protoName": "base",
-                                "qualifiedName": "B",
-                            },
-                            {"id": o + 9, "kind": "export", "protoName": "B", "defName": "*"},
-                        ],
-                    },
-                    {
-                        "id": o + 10,
-                        "name": "counter",
-                        "declarations": [
-                            {
-                                "id": o + 11,
-                                "kind": "import",
-                                "protoName": "wrapper",
-                                "defName": "*",
-                            }
-                        ],
-                    },
-                ]
-            )
-        elif shape == "instance_alias_then_import":
-            modules.append(
-                {"id": o + 10, "name": "counter", "declarations": [inst_alias, import_b_star]}
-            )
-        else:
-            modules.append(
-                {"id": o + 10, "name": "counter", "declarations": [import_b_star, inst_alias]}
-            )
-        _write_out_json(
-            request,
-            {
-                "stage": "typechecking",
-                "warnings": [],
-                "modules": modules,
-                "table": {},
-                "errors": [],
-            },
-        )
-        return ProcessResult(returncode=0, stdout="", stderr="")
-
-    results = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances={inst.name: inst for inst in cfg.verify.instances},
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(handle),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
-    if expect_refused:
-        assert results[0].passed is False
-        assert results[0].error is not None
-        assert (
-            results[0].error.detail
-            == "mutant patch 'mutants/m.patch' changes the property it names: 'Inv'"
-        )
-    else:
-        assert results[0].passed is True
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("case", ["multipart_qualifier", "local_qualified_def"])
-async def test_r1_resolves_multipart_qualifiers_and_local_qualified_defs(
-    tmp_path: Path,
-    case: str,
-) -> None:
-    """`import base as A::B` (`A::B::Inv`) and local `pure val A::Inv` resolve cleanly."""
-    prop_name = "A::B::Inv" if case == "multipart_qualifier" else "A::Inv"
-    project = _make_project(
-        tmp_path / case,
-        [("m", GOOD_PATCH)],
-        invariants=json.dumps([prop_name]),
-    )
-    (project / "mutants" / "m.patch").write_text(
-        GOOD_PATCH.replace("# property: NonNegative", f"# property: {prop_name}"),
-        encoding="utf-8",
-    )
-    cfg = load_config(project)
-
-    def handle(request: ProcessRequest) -> ProcessResult:
-        o = 100 if "smolquint-mutant-" in request.argv[-1] else 0
-        modules: list[dict[str, object]]
-        if case == "multipart_qualifier":
-            modules = [
-                {
-                    "id": o + 1,
-                    "name": "base",
-                    "declarations": [
-                        {
-                            "id": o + 2,
-                            "kind": "def",
-                            "name": "Inv",
-                            "qualifier": "pureval",
-                            "expr": {"id": o + 3, "kind": "bool", "value": True},
-                        }
-                    ],
-                },
-                {
-                    "id": o + 4,
-                    "name": "counter",
-                    "declarations": [
-                        {
-                            "id": o + 5,
-                            "kind": "import",
-                            "protoName": "base",
-                            "qualifiedName": "A::B",
-                        }
-                    ],
-                },
-            ]
-        else:
-            modules = [
-                {
-                    "id": o + 1,
-                    "name": "counter",
-                    "declarations": [
-                        {
-                            "id": o + 2,
-                            "kind": "def",
-                            "name": "A::Inv",
-                            "qualifier": "pureval",
-                            "expr": {"id": o + 3, "kind": "bool", "value": True},
-                        }
-                    ],
-                }
-            ]
-        _write_out_json(
-            request,
-            {
-                "stage": "typechecking",
-                "warnings": [],
-                "modules": modules,
-                "table": {},
-                "errors": [],
-            },
-        )
-        return ProcessResult(returncode=0, stdout="", stderr="")
-
-    results = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances={inst.name: inst for inst in cfg.verify.instances},
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(handle),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
-    assert results[0].passed is True
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("prop_kind", ["var", "const"])
-async def test_r1_var_and_const_properties_pass_integrity_unless_replaced(
-    tmp_path: Path,
-    prop_kind: str,
-) -> None:
-    """A `# property:` naming a `var` or `const` resolves and passes unless its binding changes."""
-    project = _make_project(tmp_path / prop_kind, [("m", GOOD_PATCH)], invariants='["ok"]')
-    (project / "mutants" / "m.patch").write_text(
-        GOOD_PATCH.replace("# property: NonNegative", "# property: ok"),
-        encoding="utf-8",
-    )
-    cfg = load_config(project)
-
-    def handle_ok(request: ProcessRequest) -> ProcessResult:
-        o = 100 if "smolquint-mutant-" in request.argv[-1] else 0
-        _write_out_json(
-            request,
-            {
-                "stage": "typechecking",
-                "warnings": [],
-                "modules": [
-                    {
-                        "id": o + 1,
-                        "name": "counter",
-                        "declarations": [{"id": o + 2, "kind": prop_kind, "name": "ok"}],
-                    }
-                ],
-                "table": {},
-                "errors": [],
-            },
-        )
-        return ProcessResult(returncode=0, stdout="", stderr="")
-
-    results = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=cfg.root,
-        instances={inst.name: inst for inst in cfg.verify.instances},
-        mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(handle_ok),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=cfg.specs,
-    )
-    assert results[0].passed is True
-
-
-@pytest.mark.anyio
-async def test_preflight_crlf_noop_rejected_and_snapshot_read_oserror_is_tool_error(
-    tmp_path: Path,
-) -> None:
-    """No-op patch on a CRLF spec is refused, and snapshot read OSError returns TOOL_ERROR."""
     # 1. CRLF spec with a no-op patch (applier rewrites CRLF -> LF) is still rejected as no-op.
     crlf_proj = _make_project(
         tmp_path / "crlf",
         [("noop", NOOP_PATCH)],
         spec_text=BASE_SPEC.replace("\n", "\r\n"),
     )
-    crlf_cfg = load_config(crlf_proj)
-    crlf_res = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=crlf_cfg.root,
-        instances={inst.name: inst for inst in crlf_cfg.verify.instances},
-        mutants=crlf_cfg.verify.mutants,
-        runner=FakeProcessRunner(_counter_spec_typecheck_handler),
-        patch_applier=UnifiedDiffPatchApplier(),
-        configured_specs=crlf_cfg.specs,
-    )
+    crlf_res = await _run_preflight(tmp_path, crlf_proj, _counter_spec_typecheck_handler)
     assert crlf_res[0].passed is False
     assert crlf_res[0].error is not None
     assert crlf_res[0].error.detail is not None
@@ -1803,22 +1589,29 @@ async def test_preflight_crlf_noop_rejected_and_snapshot_read_oserror_is_tool_er
 
     # 2. OSError reading a copy in `_snapshot_changed` becomes TOOL_ERROR (no ExceptionGroup).
     missing_proj = _make_project(tmp_path / "rm_copy", [("m", GOOD_PATCH)])
-    missing_cfg = load_config(missing_proj)
 
     def remove_copied_spec(*, patch_text: str, target_root: Path, patch_path: Path) -> None:
         del patch_text, patch_path
         (target_root / "specs" / "a.qnt").unlink()
 
-    oserr_res = await preflight_mutants(
-        toolchain=_make_toolchain(tmp_path),
-        project_root=missing_cfg.root,
-        instances={inst.name: inst for inst in missing_cfg.verify.instances},
-        mutants=missing_cfg.verify.mutants,
-        runner=FakeProcessRunner(_counter_spec_typecheck_handler),
+    oserr_res = await _run_preflight(
+        tmp_path,
+        missing_proj,
+        _counter_spec_typecheck_handler,
         patch_applier=FakePatchApplier(handler=remove_copied_spec),
-        configured_specs=missing_cfg.specs,
     )
     assert oserr_res[0].passed is False
     assert oserr_res[0].error is not None
     assert oserr_res[0].error.detail is not None
     assert "temporary spec copy setup failed" in oserr_res[0].error.detail
+
+    # 3. Copy setup failure (TMPDIR inside project) reports TOOL_ERROR cleanly.
+    inner_tmp = missing_proj / "inner-tmp"
+    inner_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(inner_tmp))
+    monkeypatch.setattr(_tempfile, "tempdir", None)
+    setup_res = await _run_preflight(tmp_path, missing_proj, _counter_spec_typecheck_handler)
+    assert setup_res[0].passed is False
+    assert setup_res[0].error is not None
+    assert setup_res[0].error.detail is not None
+    assert "temporary spec copy setup failed" in setup_res[0].error.detail

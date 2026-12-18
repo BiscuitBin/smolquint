@@ -2031,30 +2031,34 @@ rule VerifyFailsOnMutantPreflight {
     @guidance
         -- After the toolchain is ready and before any Apalache check starts,
         -- preflights ALL configured mutants in two AnyIO task-group steps
-        -- bounded by `CapacityLimiter(4)`: first typechecking each distinct
-        -- original instance spec with `quint typecheck --out=<json>`, then
-        -- running each mutant's preflight inside the limiter (so a failed
-        -- mutant's reported `duration_seconds` measures only its own preflight
-        -- work, never waiting for a slot or for the original spec). Each
-        -- mutant's header, property membership in its instance's full
-        -- invariant list, disposable spec copy outside the project, patch
-        -- application, non-empty newline-normalized diff effect (rejecting
-        -- no-op patches), `quint typecheck --out=<json>` (extracting
-        -- `errors[].explanation` on failure and reporting original-spec
-        -- typecheck failures against the original spec without blaming the
-        -- patch), and AST-level property integrity through Quint's `table` are
-        -- checked without modifying project files and removing every temp copy.
-        -- A mutant is refused if it changes the definition its `# property:`
-        -- header names (as seen from the instance's main module: main first,
-        -- then imported/instantiated modules preferring local aliases, compared
-        -- by `(module, name)`, with `var`/`const` properties passing once
-        -- resolved with unchanged binding) or any top-level `val`/`def` that
-        -- definition uses directly or indirectly via `table` (ignoring node
-        -- ids, `///` doc comments, declaration order, constant overrides of an
-        -- import/instance, state `var`s, `typedef`s, and local shadowed
-        -- bindings). All mutants finish preflight; if any fail, each failed
-        -- mutant prints in config order on stderr as
-        -- `TOOL_ERROR <label> in <dur>` with its reason indented, followed by
+        -- bounded by `CapacityLimiter(4)`: first copying each distinct
+        -- original instance spec into a disposable directory outside the
+        -- project, injecting one numbered `def smolquint_probe_<k> = <prop>`
+        -- probe per distinct `(main, property)` right after `module <main> {`
+        -- (on the same line so line numbers hold, searching the entry spec
+        -- first then its imported files outside comments and strings), and
+        -- running `quint typecheck --out=<json>`; then running each mutant's
+        -- preflight inside the limiter (copy, apply, newline-normalized no-op
+        -- check, probe injection, `quint typecheck --out=<json>`, and AST
+        -- comparison, so a failed mutant's reported `duration_seconds`
+        -- measures only its own work, never waiting for a slot or for the
+        -- original spec). Each mutant's header and property membership in its
+        -- instance's full invariant list are validated without modifying
+        -- project files and removing every disposable copy. Quint itself
+        -- resolves each probe's name expression through `table` to the target
+        -- declaration's `(module, name, kind)` (excluding the synthetic probe
+        -- declarations from comparison); an unresolvable property fails the
+        -- original run naming the original spec and property lookup, and a
+        -- missing `module <main> {` fails the affected mutant clearly. A
+        -- mutant is refused if it changes the resolved declaration (with
+        -- `var`/`const` properties passing once resolved with unchanged
+        -- binding) or any top-level `val`/`def` that definition uses directly
+        -- or indirectly via `table` (ignoring node ids, `///` doc comments,
+        -- declaration order, constant overrides of an import/instance, state
+        -- `var`s, `typedef`s, and local shadowed bindings). All mutants finish
+        -- preflight; if any fail, each failed mutant prints in config order on
+        -- stderr as `TOOL_ERROR <label> in <dur>` with its reason indented,
+        -- followed by
         -- `Error: <K> of <N> mutant(s) failed preflight; no checks were run.`,
         -- and exits 3 with zero Apalache checks, no `Wrote receipt` line, no
         -- summary, and no receipt. Preflight tasks do not enter
@@ -3117,17 +3121,22 @@ surface CliCommands {
         -- multiple candidates as `tool_error`), and allowlist validation
         -- without modifying the project's own files, rejects no-op patches
         -- whose applied copy has identical newline-normalized text to the
-        -- original spec, runs `quint typecheck --out=<json>` on each patched
-        -- copy (reporting `errors[].explanation` on typecheck failure, and
-        -- reporting original-spec typecheck failures with a detail naming the
-        -- original spec without blaming the patch), and verifies AST-level
-        -- property integrity via Quint's `table` (refusing any mutant that
-        -- changes the definition its `# property:` header names — resolved
-        -- from the instance's `main` module first, then modules it imports or
-        -- instantiates preferring local aliases, compared by `(module, name)`,
-        -- with `var`/`const` properties passing once resolved with unchanged
-        -- binding — or any top-level `val`/`def` that definition uses directly
-        -- or indirectly via `table`, while exempting constant overrides of an
+        -- original spec, injects a synthetic `def smolquint_probe_<k> = <prop>`
+        -- probe right after `module <main> {` on the same line inside each
+        -- disposable copy (one numbered probe per distinct `(main, property)`
+        -- in the disposable original spec copy, one probe per patched mutant
+        -- copy, searching the entry spec then its imported files outside
+        -- comments and strings), runs `quint typecheck --out=<json>` on each
+        -- probed copy (reporting `errors[].explanation` on typecheck failure,
+        -- and reporting original-spec typecheck or property-lookup failures
+        -- naming the original spec without blaming the patch), and verifies
+        -- AST-level property integrity via Quint's `table` (letting Quint
+        -- resolve the probe's name expression to the target declaration's
+        -- `(module, name, kind)`, excluding the probe itself from comparison,
+        -- refusing any mutant that changes that target — with `var`/`const`
+        -- properties passing once resolved with unchanged binding — or any
+        -- top-level `val`/`def` that definition uses directly or indirectly
+        -- via `table`, while exempting constant overrides of an
         -- import/instance and ignoring state `var`s, `typedef`s, local
         -- shadowed bindings, node ids, `///` doc comments, and declaration
         -- order, with detail `"mutant patch '<patch>' changes the property it

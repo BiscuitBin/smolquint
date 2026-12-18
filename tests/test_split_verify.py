@@ -299,38 +299,57 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _default_split_typecheck_ir() -> dict[str, object]:
+def _default_split_typecheck_ir(spec_path: Path) -> dict[str, object]:
     """Minimal valid Quint 0.35 `typecheck --out` IR declaring split-verify counter properties."""
+    text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
+    probes = re.findall(r"\bdef\s+(smolquint_probe_\d+)\s*=\s*([\w:]+)", text)
     modules: list[dict[str, object]] = []
+    table: dict[str, object] = {}
+    next_id = 100
     for idx, mod_name in enumerate(("counter", "real_a", "real_b")):
         base = idx * 10
-        modules.append(
+        decls: list[dict[str, object]] = [
             {
-                "id": base + 1,
-                "name": mod_name,
-                "declarations": [
+                "id": base + 2,
+                "kind": "def",
+                "name": "non_negative",
+                "qualifier": "val",
+                "expr": {"id": base + 3, "kind": "bool", "value": True},
+            },
+            {
+                "id": base + 4,
+                "kind": "def",
+                "name": "bounded_ok",
+                "qualifier": "val",
+                "expr": {"id": base + 5, "kind": "bool", "value": True},
+            },
+        ]
+        ids_by_name = {"non_negative": base + 2, "bounded_ok": base + 4}
+        for probe_name, prop_name in probes:
+            if prop_name in ids_by_name:
+                expr_id = next_id + 1
+                decls.append(
                     {
-                        "id": base + 2,
+                        "id": next_id,
                         "kind": "def",
-                        "name": "non_negative",
-                        "qualifier": "val",
-                        "expr": {"id": base + 3, "kind": "bool", "value": True},
-                    },
-                    {
-                        "id": base + 4,
-                        "kind": "def",
-                        "name": "bounded_ok",
-                        "qualifier": "val",
-                        "expr": {"id": base + 5, "kind": "bool", "value": True},
-                    },
-                ],
-            }
-        )
+                        "name": probe_name,
+                        "qualifier": "def",
+                        "expr": {"id": expr_id, "kind": "name", "name": prop_name},
+                    }
+                )
+                table[str(expr_id)] = {
+                    "id": ids_by_name[prop_name],
+                    "kind": "def",
+                    "name": prop_name,
+                    "depth": 0,
+                }
+                next_id += 2
+        modules.append({"id": base + 1, "name": mod_name, "declarations": decls})
     return {
         "stage": "typechecking",
         "warnings": [],
         "modules": modules,
-        "table": {},
+        "table": table,
         "types": {},
         "effects": {},
         "errors": [],
@@ -351,7 +370,7 @@ class _SplitVerifyFakeRunner(FakeProcessRunner):
 
     def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
         if len(request.argv) > 1 and request.argv[1] == "typecheck":
-            _write_json_out(request, _default_split_typecheck_ir())
+            _write_json_out(request, _default_split_typecheck_ir(Path(request.argv[-1])))
         return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
