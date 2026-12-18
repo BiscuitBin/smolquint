@@ -402,22 +402,41 @@ def test_partition_instance_invariants_round_robin_in_configured_order() -> None
 
 
 def test_instance_shard_check_id_preserves_unsharded_and_sorts_numerically() -> None:
-    """Unsharded ID is `instance:<name>`; multi-shard IDs sort in numeric order past 9."""
+    """Unsharded ID is `instance:<name>`; multi-shard IDs zero-pad to `len(str(n))`."""
     assert instance_shard_check_id("alpha", shard_index=1, shard_count=1) == instance_check_id(
         "alpha"
     )
     assert instance_shard_check_id("alpha", shard_index=1, shard_count=1) == "instance:alpha"
 
-    for total in (2, 10, 12):
-        ids = [
-            instance_shard_check_id("alpha", shard_index=idx, shard_count=total)
-            for idx in range(1, total + 1)
-        ]
-        assert len(set(ids)) == total
-        assert all(
-            cid.startswith("instance:alpha:") and len(cid) > len("instance:alpha:") for cid in ids
-        )
-        assert sorted(ids) == ids
+    four_ids = [
+        instance_shard_check_id("alpha", shard_index=idx, shard_count=4) for idx in range(1, 5)
+    ]
+    assert four_ids == [
+        "instance:alpha:shard-1-of-4",
+        "instance:alpha:shard-2-of-4",
+        "instance:alpha:shard-3-of-4",
+        "instance:alpha:shard-4-of-4",
+    ]
+    assert sorted(four_ids) == four_ids
+
+    ten_ids = [
+        instance_shard_check_id("pachinko_walk", shard_index=idx, shard_count=10)
+        for idx in range(1, 11)
+    ]
+    assert ten_ids == [
+        "instance:pachinko_walk:shard-01-of-10",
+        "instance:pachinko_walk:shard-02-of-10",
+        "instance:pachinko_walk:shard-03-of-10",
+        "instance:pachinko_walk:shard-04-of-10",
+        "instance:pachinko_walk:shard-05-of-10",
+        "instance:pachinko_walk:shard-06-of-10",
+        "instance:pachinko_walk:shard-07-of-10",
+        "instance:pachinko_walk:shard-08-of-10",
+        "instance:pachinko_walk:shard-09-of-10",
+        "instance:pachinko_walk:shard-10-of-10",
+    ]
+    assert sorted(ten_ids) == ten_ids
+    assert ten_ids[1] < ten_ids[9]
 
     for shard_index, shard_count in ((1, 0), (0, 3), (4, 3)):
         with pytest.raises(ValueError, match="shard"):
@@ -463,6 +482,11 @@ async def test_verify_instance_checks_runs_each_shard_subset_then_canary_and_wit
     project = _make_sharded_project(tmp_path / "proj", shards=3, include_mutants=False)
     inst = load_config(project).verify.instances[0]
     expected_shards = instance_pass_shards(inst)
+    assert [s.check_id for s in expected_shards] == [
+        "instance:alpha:shard-1-of-3",
+        "instance:alpha:shard-2-of-3",
+        "instance:alpha:shard-3-of-3",
+    ]
     runner = _ShardVerifyFakeRunner()
 
     results = await verify_instance_checks(
@@ -475,7 +499,11 @@ async def test_verify_instance_checks_runs_each_shard_subset_then_canary_and_wit
 
     assert len(results) == EXPECTED_FIVE_CHECKS
     shard_results = results[:EXPECTED_THREE_SHARDS]
-    assert [r.check_id for r in shard_results] == [s.check_id for s in expected_shards]
+    assert [r.check_id for r in shard_results] == [
+        "instance:alpha:shard-1-of-3",
+        "instance:alpha:shard-2-of-3",
+        "instance:alpha:shard-3-of-3",
+    ]
     assert [r.invariants for r in shard_results] == [
         ("inv1", "inv4"),
         ("inv2", "inv5"),
@@ -497,8 +525,6 @@ def test_cli_verify_sharded_violation_reports_failing_shard_and_check_counts(
 ) -> None:
     """A failing shard reports its shard ID, only its invariants, and total check count."""
     project = _make_sharded_project(tmp_path / "proj", shards=3, include_mutants=False)
-    inst = load_config(project).verify.instances[0]
-    shards = instance_pass_shards(inst)
 
     def fail_shard_two(request: ProcessRequest) -> ProcessResult:
         if any(arg == "--invariant=inv2,inv5" for arg in request.argv):
@@ -520,9 +546,9 @@ def test_cli_verify_sharded_violation_reports_failing_shard_and_check_counts(
 
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
     assert res.exit_code == VERIFY_EXIT_VIOLATION
-    assert f"HELD {shards[0].check_id}" in res.stdout
-    assert f"HELD {shards[2].check_id}" in res.stdout
-    assert f"VIOLATED {shards[1].check_id}" in res.stderr
+    assert "HELD instance:alpha:shard-1-of-3" in res.stdout
+    assert "HELD instance:alpha:shard-3-of-3" in res.stdout
+    assert "VIOLATED instance:alpha:shard-2-of-3" in res.stderr
     assert "invariants: inv2, inv5" in res.stderr
     assert "inv1" not in res.stderr
     assert "Verified 5 check(s): 4 held, 1 violated, 0 tool error(s)." in res.stderr
@@ -656,7 +682,16 @@ def test_plan_and_select_verify_part_spread_ten_pass_shards_in_numeric_order(
         partition_instance_invariants(twelve_invs, EXPECTED_TEN_SHARDS)
     )
     assert [c.check_id for c in big_planned] == [
-        s.check_id for s in instance_pass_shards(cfg.verify.instances[0])
+        "instance:big:shard-01-of-10",
+        "instance:big:shard-02-of-10",
+        "instance:big:shard-03-of-10",
+        "instance:big:shard-04-of-10",
+        "instance:big:shard-05-of-10",
+        "instance:big:shard-06-of-10",
+        "instance:big:shard-07-of-10",
+        "instance:big:shard-08-of-10",
+        "instance:big:shard-09-of-10",
+        "instance:big:shard-10-of-10",
     ]
     assert [c.check_id for c in small_planned] == ["instance:small"]
     assert small_planned[0].invariants == ("inv1",)

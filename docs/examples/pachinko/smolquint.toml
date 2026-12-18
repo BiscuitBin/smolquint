@@ -11,9 +11,9 @@ schema_version = 1
 specs = ["quint/pachinko.qnt"]
 
 [verify]
-# Raised from smolquint's 300s default because the unsharded 36-invariant
-# `pachinko_walk` pass at `max_steps = 5` exceeds 5 minutes (and exceeds 7200s
-# on a 2-CPU Linux x86_64 host; see ticket 17 for pass sharding).
+# The 7200 s timeout now applies to each pass shard; unsharded, the 36-invariant
+# pass timed out at 7200 s on a 2-CPU Linux x86_64 host; on that host shard 1
+# took 1108 s.
 timeout_seconds = 7200
 
 [[verify.instances]]

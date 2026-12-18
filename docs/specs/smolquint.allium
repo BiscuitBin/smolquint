@@ -75,7 +75,8 @@
 --     an isolated temporary directory for the instance invariants (or, when
 --     `pass_shards = n > 1`, `n` disjoint non-empty round-robin shards in
 --     configured order where shard `k` checks `invariants[k - 1 :: n]` under
---     a zero-padded shard check ID), its canary
+--     `instance:<name>:shard-<k>-of-<n>` with `k` zero-padded to the decimal
+--     width of `n`), its canary
 --     (single `--invariant=<canary>`, passing only on a verified violation with
 --     a non-empty trace — never on a deadlock, missing trace, or tool error),
 --     and each configured witness (`--no-invariant --observation=<witness>`,
@@ -1677,8 +1678,9 @@ rule VerifyPassesWhenAllInstancesHold {
         -- the instance invariants (one `instance:<name>` check when
         -- `pass_shards = 1`, or `n` disjoint non-empty round-robin shard
         -- checks in configured order where shard `k` checks
-        -- `invariants[k - 1 :: n]` under a zero-padded `instance:<name>:...`
-        -- check ID when `pass_shards = n > 1`), its required canary with
+        -- `invariants[k - 1 :: n]` under `instance:<name>:shard-<k>-of-<n>`
+        -- with `k` zero-padded to the decimal width of `n` when
+        -- `pass_shards = n > 1`), its required canary with
         -- exactly one `--invariant=<canary>`, and each configured witness with
         -- `--no-invariant --observation=<witness>`. Each check computes one
         -- shared monotonic deadline (`timeout_seconds`), allocates a fresh
@@ -2800,8 +2802,9 @@ surface CliCommands {
         -- and mutant patches — to its content SHA-256) and `pin_set_hash`
         -- (SHA-256 of the full shipped pin set). It deterministically
         -- partitions all configured instance (expanded into `n` round-robin
-        -- shard checks `invariants[k - 1 :: n]` with zero-padded shard check
-        -- IDs when `pass_shards = n > 1`, or a single `instance:<name>` check
+        -- shard checks `invariants[k - 1 :: n]` with IDs
+        -- `instance:<name>:shard-<k>-of-<n>`, `k` zero-padded to `len(str(n))`,
+        -- when `pass_shards = n > 1`, or a single `instance:<name>` check
         -- when `pass_shards = 1`), canary, witness, and mutant checks across
         -- machines (independent of OS, checkout path, TOML order for
         -- unsharded instances, or Python hash seed), runs only the checks

@@ -83,16 +83,18 @@ The verdicts were reproduced on a second host: an Apple M5 Pro (18 cores, macOS 
 
 ## Gaps filed as follow-up tickets
 
+Since [ticket 17](../../../.scratch/quint-and-studio/issues/17-instance-pass-sharding.md), [smolquint.toml](smolquint.toml) sets `pass_shards = 10` on `pachinko_walk`; `smolquint` plans ten shards (`instance:pachinko_walk:shard-01-of-10` to `instance:pachinko_walk:shard-10-of-10`) whose invariant lists are identical to pachinko's own cut of the same 36 properties at the pin (compared offline by the manager). No `smolquint` Apalache run of the sharded example was made, so the results table above still records the unsharded ticket 11 run.
+
 Each gap discovered during this acceptance run has a dedicated follow-up ticket in `.scratch/quint-and-studio/issues/`:
 
 - **[Ticket 16](../../../.scratch/quint-and-studio/issues/16-mutant-patch-line-offset-matching.md) (fixed):** Added exact-context line-offset matching to `UnifiedDiffPatchApplier` ([decision 0026](../../decisions/0026-mutant-patch-line-offset-matching.md)), so all 18 pinned pachinko mutant patches now apply cleanly (Apalache was not rerun for the 12 previously shifted patches).
-- **[Ticket 17](../../../.scratch/quint-and-studio/issues/17-instance-pass-sharding.md):** Partition an instance's invariants across `pass_shards` so large invariant suites fit within single-job time budgets and shard across CI jobs without breaking mutant attachment.
+- **[Ticket 17](../../../.scratch/quint-and-studio/issues/17-instance-pass-sharding.md) (fixed):** Added optional `pass_shards` round-robin invariant sharding ([decision 0027](../../decisions/0027-instance-pass-sharding.md)), splitting `pachinko_walk` into ten shards (`instance:pachinko_walk:shard-01-of-10` to `shard-10-of-10`) without duplicating the instance or breaking mutant attachment.
 - **[Ticket 18](../../../.scratch/quint-and-studio/issues/18-mutant-static-preflight-and-property-integrity.md):** Run mutant header, patch-apply, non-empty diff, typecheck, and AST property-integrity checks up front before launching Apalache, rejecting mutants that edit the property they name or change nothing.
 - **[Ticket 19](../../../.scratch/quint-and-studio/issues/19-verify-streaming-progress-and-timings.md):** Stream per-check results and elapsed durations as checks complete instead of buffering all output until `smolquint verify` finishes.
 - **[Ticket 20](../../../.scratch/quint-and-studio/issues/20-run-canary-before-instance-pass.md):** Execute each instance's canary check before its invariant pass so vacuous specs fail in seconds rather than after a multi-hour pass.
 
 ### Differences intentionally not filed as new gaps
 
-- **Split CI jobs and join receipts** (`verify-quint-part` + `verify-quint-join`): shipped by ticket 10 as `smolquint verify --part N/M --receipt PATH` and `smolquint verify join` (see [split-verify-ci.md](../../split-verify-ci.md)). Splitting one instance's invariants across parts is [ticket 17](../../../.scratch/quint-and-studio/issues/17-instance-pass-sharding.md).
+- **Split CI jobs and join receipts** (`verify-quint-part` + `verify-quint-join`): shipped by ticket 10 as `smolquint verify --part N/M --receipt PATH` and `smolquint verify join` (see [split-verify-ci.md](../../split-verify-ci.md)). Splitting one instance's invariants across parts is now supported via `pass_shards` ([ticket 17](../../../.scratch/quint-and-studio/issues/17-instance-pass-sharding.md), fixed).
 - **Explicit `smolquint.toml` configuration vs. naming-convention discovery:** intentional choice recorded in [decision 0019](../../decisions/0019-explicit-verify-config.md).
 - **Single-property canary (`--invariant=Canary`) and `--out` JSON classification vs. prose scraping (`State 0: Checking <k> state invariants`):** intentional choices recorded in [decision 0011](../../decisions/0011-quint-java-apalache-toolchain.md) and [decision 0021](../../decisions/0021-canary-and-witness-checks.md).

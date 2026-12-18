@@ -5,7 +5,7 @@ Large Quint specifications can accumulate many verification checks across `[[ver
 ## How split verify works
 
 1. **Deterministic check plan:** `smolquint` derives every configured check from `smolquint.toml`:
-   - `instance:<name>` (when `pass_shards` is omitted or `1`), or `pass_shards` shard checks `instance:<name>:<TODO-ID>` (zero-padded shard index, when `pass_shards = n > 1`)
+   - `instance:<name>` (when `pass_shards` is omitted or `1`), or `pass_shards` shard checks `instance:<name>:shard-<k>-of-<n>` with `k` zero-padded to `len(str(n))` (e.g. `instance:foo:shard-1-of-4`, `instance:pachinko_walk:shard-01-of-10` .. `shard-10-of-10`, when `pass_shards = n > 1`)
    - `canary:<instance>:<canary>`
    - `witness:<instance>:<witness>`
    - `mutant:<instance>:<name>`
@@ -80,14 +80,14 @@ witnesses = ["witness_Reach"]
 - **Validation:** `pass_shards` defaults to `1` and must be an integer with `1 <= pass_shards <= len(invariants)`. Non-integers (including booleans and floats), values `< 1`, and values `> len(invariants)` fail config validation (`ConfigError`, exit `3`).
 - **Round-robin partitioning:** For `pass_shards = n`, invariants are assigned round-robin in configured order: the invariant at 1-based position `j` goes to 1-based shard `((j - 1) mod n) + 1` (i.e. shard `k` checks `invariants[k - 1 :: n]`). Every shard is disjoint and non-empty, and every invariant runs in exactly one shard.
 - **Unsharded compatibility:** When `pass_shards` is omitted or `1`, `smolquint` keeps the single `instance:<name>` check, `config_hash`, receipt schema (`schema_version = 1`), and CLI output unchanged.
-- **Shard check IDs (`TODO-ID`):** When `pass_shards = n > 1`, each shard runs as a `VerifyCheckKind.INSTANCE` check with ID `instance:<name>:<TODO-ID>` (zero-padded shard index so lexicographical ordering preserves numeric shard order for `10+` shards), spreads across `--part N/M` like any other check, and is proven complete by `smolquint verify join`.
+- **Shard check IDs:** When `pass_shards = n > 1`, each shard runs as a `VerifyCheckKind.INSTANCE` check with ID `instance:<name>:shard-<k>-of-<n>`, where `k` is zero-padded to `len(str(n))` (for example `instance:foo:shard-1-of-4` or `instance:pachinko_walk:shard-01-of-10` through `shard-10-of-10`), so lexicographical sorting preserves numeric shard order. Shard checks spread across `--part N/M` like any other check and are proven complete by `smolquint verify join`.
 - **Mutants, canaries, and witnesses:** `[[verify.mutants]]` continues to reference the logical `instance` name (`"pachinko_walk"`), validates its `# property:` header against the instance's full `invariants` list, and runs single-property checks without sharding. Canaries and witnesses continue to run once per logical instance.
 
 ## GitHub Actions example
 
 Copy and adapt this workflow into your project's `.github/workflows/verify.yml` (adjust `TOTAL_PARTS` and pin `SMOLQUINT_VERSION` to the release you use). Because every job runs the exact same pinned `smolquint` version on the same commit, all receipts carry matching `smolquint_version`, `config_hash`, and `pin_set_hash` values.
 
-A part job uploads its receipt only when `Run verification part` succeeds (`if: ${{ success() }}` with `if-no-files-found: error`), and `verify-join` fails whenever `needs.verify.result != 'success'`, so a shard that exits nonzero, fails a later step, or is cancelled can never contribute a passing receipt.
+A part job uploads its receipt only when `Run verification part` succeeds (`if: ${{ success() }}` with `if-no-files-found: error`), and `verify-join` fails whenever `needs.verify.result != 'success'`, so a part that exits nonzero, fails a later step, or is cancelled can never contribute a passing receipt.
 
 ```yaml
 name: Verify
@@ -102,7 +102,7 @@ permissions:
   contents: read
 
 env:
-  # Pin one smolquint release across every shard and the join job so all jobs
+  # Pin one smolquint release across every part and the join job so all jobs
   # share the exact same smolquint_version and tool pin set.
   SMOLQUINT_VERSION: '0.1.0'
   TOTAL_PARTS: '4'
@@ -113,7 +113,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      # Let every shard finish so the PR shows all failing shards in one run.
+      # Let every part finish so the PR shows all failing parts in one run.
       fail-fast: false
       matrix:
         part: [1, 2, 3, 4]
@@ -156,7 +156,7 @@ jobs:
           retention-days: 7
 
   # Single required status check for branch protection. `if: always()` ensures
-  # GitHub never skips this job when an upstream shard fails or is cancelled.
+  # GitHub never skips this job when an upstream part fails or is cancelled.
   verify-join:
     name: verify-join
     needs: [verify]
@@ -164,7 +164,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Fail if any verify shard did not succeed
+      - name: Fail if any verify part did not succeed
         if: ${{ needs.verify.result != 'success' }}
         shell: bash
         env:

@@ -5,7 +5,8 @@ import shutil
 from pathlib import Path
 
 from smolquint.config import CONFIG_FILENAME, load_config
-from smolquint.verify import partition_instance_invariants
+from smolquint.split import plan_verify_checks
+from smolquint.verify import VerifyCheckKind, partition_instance_invariants
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACHINKO_EXAMPLE_DIR = REPO_ROOT / "docs" / "examples" / "pachinko"
@@ -125,6 +126,15 @@ def test_pachinko_example_config_loads_and_covers_all_targets(tmp_path: Path) ->
     assert len(shards) == EXPECTED_PASS_SHARDS
     assert shards[0] == EXPECTED_SHARD_ONE_INVARIANTS
     assert tuple(len(shard) for shard in shards) == (4, 4, 4, 4, 4, 4, 3, 3, 3, 3)
+
+    planned_shards = [
+        check for check in plan_verify_checks(config) if check.kind is VerifyCheckKind.INSTANCE
+    ]
+    assert [check.check_id for check in planned_shards] == [
+        f"instance:pachinko_walk:shard-{idx:02d}-of-10"
+        for idx in range(1, EXPECTED_PASS_SHARDS + 1)
+    ]
+    assert planned_shards[0].invariants == EXPECTED_SHARD_ONE_INVARIANTS
 
     assert tuple(mutant.name for mutant in config.verify.mutants) == EXPECTED_MUTANTS
     for mutant in config.verify.mutants:
