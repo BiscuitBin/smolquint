@@ -2739,12 +2739,14 @@ surface CliCommands {
         -- `verify`), applies each patch through the patch seam with full diff
         -- body, bounded hunk-number, declared dual-range, found-position
         -- EOF-newline, zero-fuzz exact-context matching (trying each hunk at
-        -- its own declared position first with no carried offset, and otherwise
-        -- searching the rest of the file from the previous hunk's applied end
-        -- with no distance limit, allowing a declared `old_start` past EOF,
-        -- applying only when a unique monotonic non-overlapping match exists,
-        -- and rejecting missing/modified context, overlapping/out-of-order
-        -- hunks, or multiple candidates as `tool_error`), and allowlist
+        -- its own declared position first with no carried offset until a hunk
+        -- in the file moves, after which later hunks in that file skip the
+        -- declared-position shortcut and require a unique match — refusing
+        -- zero-context insertions — while searching the rest of the file from
+        -- the previous hunk's applied end with no distance limit, allowing a
+        -- declared `old_start` past EOF, and rejecting missing/modified
+        -- context, overlapping/out-of-order hunks, or multiple candidates as
+        -- `tool_error`), and allowlist
         -- validation without modifying the project's own files, runs
         -- `quint verify` against the patched canonical entry spec with ONLY the
         -- named property passed as `--invariant`, removes the temporary

@@ -474,34 +474,41 @@ def _find_hunk_start(
     content_lines: list[str],
     hunk: _ParsedHunk,
     *,
-    declared_start_idx: int,
+    declared_start_idx: int | None,
     min_start_idx: int,
     hunk_label: str,
 ) -> int:
-    """Locate where `hunk` applies: declared position first, then unique exact-context search."""
+    """Locate where `hunk` applies: declared line until a hunk moves, then unique search."""
     old_lines = list(hunk.old_lines)
     max_start_idx = len(content_lines) - hunk.old_count
     if (
-        min_start_idx <= declared_start_idx <= max_start_idx
+        declared_start_idx is not None
+        and min_start_idx <= declared_start_idx <= max_start_idx
         and content_lines[declared_start_idx : declared_start_idx + hunk.old_count] == old_lines
     ):
         return declared_start_idx
 
-    matches: list[int] = []
-    if old_lines:
-        first_line = old_lines[0]
-        matches = [
-            idx
-            for idx in range(min_start_idx, max_start_idx + 1)
-            if content_lines[idx] == first_line
-            and content_lines[idx : idx + hunk.old_count] == old_lines
-        ]
+    if not old_lines:
+        msg = (
+            f"{hunk_label} has no context lines and cannot be applied after an earlier hunk moved."
+            if declared_start_idx is None
+            else f"{hunk_label} is out of range."
+        )
+        raise PatchApplyError(msg)
+
+    first_line = old_lines[0]
+    matches = [
+        idx
+        for idx in range(min_start_idx, max_start_idx + 1)
+        if content_lines[idx] == first_line
+        and content_lines[idx : idx + hunk.old_count] == old_lines
+    ]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
         msg = f"{hunk_label} is ambiguous: matches {len(matches)} positions in the spec file."
         raise PatchApplyError(msg)
-    if declared_start_idx > max_start_idx:
+    if declared_start_idx is not None and declared_start_idx > max_start_idx:
         msg = f"{hunk_label} is out of range and does not match the spec file."
         raise PatchApplyError(msg)
     msg = f"{hunk_label} does not match the spec file."
@@ -520,6 +527,7 @@ def _apply_hunks_to_text(
     prev_old_end = 0
     prev_applied_end = 0
     delta = 0
+    has_shifted = False
 
     for hunk_num, hunk in enumerate(file_diff.hunks, start=1):
         hunk_label = (
@@ -542,10 +550,11 @@ def _apply_hunks_to_text(
         start_idx = _find_hunk_start(
             content_lines,
             hunk,
-            declared_start_idx=declared_start_idx,
+            declared_start_idx=None if has_shifted else declared_start_idx,
             min_start_idx=prev_applied_end,
             hunk_label=hunk_label,
         )
+        has_shifted = has_shifted or start_idx != declared_start_idx
         end_idx = start_idx + hunk.old_count
 
         is_final_eof = (hunk_num == len(file_diff.hunks)) and (end_idx == len(content_lines))

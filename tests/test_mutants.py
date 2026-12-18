@@ -918,29 +918,23 @@ def test_unified_diff_applier_multi_hunk_positive_shift_past_next_declared_line(
     )
 
 
-def test_unified_diff_applier_does_not_carry_offset_between_hunks(tmp_path: Path) -> None:
-    """Each hunk tries its own declared line first; hunk 1's shift does not carry to hunk 2."""
-    # Hunk 1 is declared at line 4, actually lands at line 1 (offset -3).
-    # Hunk 2 is declared at line 8; identical context exists at line 5 (8 - 3) AND line 8.
-    # Because no offset carries, hunk 2 must apply at its declared line 8, not line 5.
-    target = tmp_path / "nocarry.qnt"
-    target.write_text(
-        "h1_pre\n"
-        "h1_old\n"
-        "h1_post\n"
-        "sep\n"
-        "dup_pre\n"
-        "dup_target\n"
-        "dup_post\n"
-        "dup_pre\n"
-        "dup_target\n"
-        "dup_post\n",
-        encoding="utf-8",
+def test_unified_diff_applier_refuses_ambiguous_later_hunk_at_stale_declared_line_after_move(
+    tmp_path: Path,
+) -> None:
+    """After hunk 1 moves, hunk 2 skips the declared-line shortcut and refuses ambiguous copies."""
+    # Original file had identical blocks at lines 8 and 11; 3 lines were deleted above hunk 1.
+    # Hunk 1 (declared at 4) lands at 1 (-3). The second copy now sits at hunk 2's stale declared
+    # line 8 while the intended copy sits at line 5: must refuse as ambiguous, not mutate line 8.
+    source = (
+        "h1_pre\nh1_old\nh1_post\nsep\n"
+        "dup_pre\ndup_target\ndup_post\ndup_pre\ndup_target\ndup_post\n"
     )
+    target = tmp_path / "wrong_copy.qnt"
+    target.write_text(source, encoding="utf-8")
     patch_text = (
         "# property: p\n"
-        "--- a/nocarry.qnt\n"
-        "+++ b/nocarry.qnt\n"
+        "--- a/wrong_copy.qnt\n"
+        "+++ b/wrong_copy.qnt\n"
         "@@ -4,3 +4,3 @@\n"
         " h1_pre\n"
         "-h1_old\n"
@@ -952,23 +946,41 @@ def test_unified_diff_applier_does_not_carry_offset_between_hunks(tmp_path: Path
         "+dup_mutated\n"
         " dup_post\n"
     )
-    UnifiedDiffPatchApplier().apply(
-        patch_text=patch_text,
-        target_root=tmp_path,
-        patch_path=Path("mutants/nocarry.patch"),
+    with pytest.raises(PatchApplyError, match=r"Hunk #2.*ambiguous"):
+        UnifiedDiffPatchApplier().apply(
+            patch_text=patch_text,
+            target_root=tmp_path,
+            patch_path=Path("mutants/wrong_copy.patch"),
+        )
+    assert target.read_text(encoding="utf-8") == source
+
+
+def test_unified_diff_applier_refuses_zero_context_insertion_after_earlier_hunk_moved(
+    tmp_path: Path,
+) -> None:
+    """A -U0 pure insertion hunk (old_count == 0) is refused after an earlier hunk moved."""
+    source = "pad1\npad2\npad3\nh1_pre\nh1_old\nh1_post\nmid1\nmid2\nmid3\nend\n"
+    target = tmp_path / "u0_after_move.qnt"
+    target.write_text(source, encoding="utf-8")
+    patch_text = (
+        "# property: p\n"
+        "--- a/u0_after_move.qnt\n"
+        "+++ b/u0_after_move.qnt\n"
+        "@@ -1,3 +1,3 @@\n"
+        " h1_pre\n"
+        "-h1_old\n"
+        "+h1_new\n"
+        " h1_post\n"
+        "@@ -8,0 +9,1 @@\n"
+        "+inserted\n"
     )
-    assert target.read_text(encoding="utf-8") == (
-        "h1_pre\n"
-        "h1_new\n"
-        "h1_post\n"
-        "sep\n"
-        "dup_pre\n"
-        "dup_target\n"
-        "dup_post\n"
-        "dup_pre\n"
-        "dup_mutated\n"
-        "dup_post\n"
-    )
+    with pytest.raises(PatchApplyError, match=r"Hunk #2.*no context"):
+        UnifiedDiffPatchApplier().apply(
+            patch_text=patch_text,
+            target_root=tmp_path,
+            patch_path=Path("mutants/u0_after_move.patch"),
+        )
+    assert target.read_text(encoding="utf-8") == source
 
 
 def test_unified_diff_applier_declared_position_wins_when_context_duplicates_elsewhere(
