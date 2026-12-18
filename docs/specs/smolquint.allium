@@ -182,8 +182,8 @@
 -- Black box functions (pure): installed_version, format_version_line,
 -- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin,
 -- shipped_jre_pin, shipped_apalache_pin, verify_sha256, host_matches_platform,
--- tool_cache_state, instance_check_id, canary_check_id, witness_check_id,
--- mutant_check_id, allocate_free_port, allocate_canary_port,
+-- tool_cache_state, instance_check_id, instance_pass_shards, canary_check_id,
+-- witness_check_id, mutant_check_id, allocate_free_port, allocate_canary_port,
 -- allocate_witness_port, classify_instance_outcome, classify_canary_outcome,
 -- classify_witness_outcome, classify_mutant_outcome, effective_config_hash,
 -- shipped_pin_set_hash, select_verify_part.
@@ -495,6 +495,7 @@ entity VerifyCheckResult {
     check_id: String
     kind: VerifyCheckKind
     instance: VerifyInstance
+    invariants: Set<String>
     outcome: VerifyCheckOutcome
     raw_status: VerifyRawStatus
     port: Integer
@@ -1637,16 +1638,18 @@ rule VerifyPassesWhenAllInstancesHold {
     )
     ensures:
         for inst in project.verify_instances:
-            VerifyCheckResult.created(
-                invocation: inv,
-                check_id: instance_check_id(inst.name),
-                kind: instance,
-                instance: inst,
-                outcome: held,
-                raw_status: inst.expected_raw_status,
-                port: allocate_free_port(inst),
-                server_stopped: true
-            )
+            for shard in instance_pass_shards(inst):
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: shard.check_id,
+                    kind: instance,
+                    instance: inst,
+                    invariants: shard.invariants,
+                    outcome: held,
+                    raw_status: inst.expected_raw_status,
+                    port: allocate_free_port(shard),
+                    server_stopped: true
+                )
     ensures:
         for inst in project.verify_instances:
             VerifyCheckResult.created(
@@ -1654,6 +1657,7 @@ rule VerifyPassesWhenAllInstancesHold {
                 check_id: canary_check_id(inst.name, inst.canary),
                 kind: canary,
                 instance: inst,
+                invariants: {inst.canary},
                 outcome: held,
                 raw_status: inst.expected_canary_raw_status,
                 port: allocate_canary_port(inst),
@@ -1667,6 +1671,7 @@ rule VerifyPassesWhenAllInstancesHold {
                     check_id: witness_check_id(inst.name, w.name),
                     kind: witness,
                     instance: inst,
+                    invariants: {},
                     outcome: held,
                     raw_status: w.expected_raw_status,
                     port: allocate_witness_port(w),
@@ -1693,7 +1698,7 @@ rule VerifyPassesWhenAllInstancesHold {
         -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
         -- while supervising the owned Apalache server, stops both Quint and
         -- Apalache process groups under separately bounded teardown, and exits
-        -- 0 only when every instance reports `status == "ok"`, every canary
+        -- 0 only when every instance shard reports `status == "ok"`, every canary
         -- reports a verified counterexample violation (`status == "violation"`,
         -- `"found a counterexample"`, non-empty `trace`), and every witness
         -- reports `status == "observed"` with its own name in `reached`.
@@ -1725,16 +1730,18 @@ rule VerifyReportsViolationWithDistinctExitCode {
     )
     ensures:
         for inst in project.verify_instances:
-            VerifyCheckResult.created(
-                invocation: inv,
-                check_id: instance_check_id(inst.name),
-                kind: instance,
-                instance: inst,
-                outcome: classify_instance_outcome(inst.expected_raw_status),
-                raw_status: inst.expected_raw_status,
-                port: allocate_free_port(inst),
-                server_stopped: true
-            )
+            for shard in instance_pass_shards(inst):
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: shard.check_id,
+                    kind: instance,
+                    instance: inst,
+                    invariants: shard.invariants,
+                    outcome: classify_instance_outcome(inst.expected_raw_status),
+                    raw_status: inst.expected_raw_status,
+                    port: allocate_free_port(shard),
+                    server_stopped: true
+                )
     ensures:
         for inst in project.verify_instances:
             VerifyCheckResult.created(
@@ -1742,6 +1749,7 @@ rule VerifyReportsViolationWithDistinctExitCode {
                 check_id: canary_check_id(inst.name, inst.canary),
                 kind: canary,
                 instance: inst,
+                invariants: {inst.canary},
                 outcome: classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace),
                 raw_status: inst.expected_canary_raw_status,
                 port: allocate_canary_port(inst),
@@ -1755,6 +1763,7 @@ rule VerifyReportsViolationWithDistinctExitCode {
                     check_id: witness_check_id(inst.name, w.name),
                     kind: witness,
                     instance: inst,
+                    invariants: {},
                     outcome: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached),
                     raw_status: w.expected_raw_status,
                     port: allocate_witness_port(w),
@@ -1762,12 +1771,12 @@ rule VerifyReportsViolationWithDistinctExitCode {
                 )
 
     @guidance
-        -- Runs every configured instance, canary, and witness check without
+        -- Runs every configured instance shard, canary, and witness check without
         -- aborting early. Fails with exit 1 (distinct from exit 3 for tool
-        -- errors) when any instance invariant is violated or deadlocked, when
+        -- errors) when any instance shard is violated or deadlocked, when
         -- any canary holds (vacuous instance) or deadlocks instead of finding
         -- a counterexample, or when any witness is not observed or deadlocks,
-        -- naming the exact failing instance, canary, or witness and why.
+        -- naming the exact failing instance or shard, canary, or witness and why.
 }
 
 rule VerifyReportsToolErrorWithDistinctExitCode {
@@ -1792,16 +1801,18 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
     )
     ensures:
         for inst in project.verify_instances:
-            VerifyCheckResult.created(
-                invocation: inv,
-                check_id: instance_check_id(inst.name),
-                kind: instance,
-                instance: inst,
-                outcome: classify_instance_outcome(inst.expected_raw_status),
-                raw_status: inst.expected_raw_status,
-                port: allocate_free_port(inst),
-                server_stopped: true
-            )
+            for shard in instance_pass_shards(inst):
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: shard.check_id,
+                    kind: instance,
+                    instance: inst,
+                    invariants: shard.invariants,
+                    outcome: classify_instance_outcome(inst.expected_raw_status),
+                    raw_status: inst.expected_raw_status,
+                    port: allocate_free_port(shard),
+                    server_stopped: true
+                )
     ensures:
         for inst in project.verify_instances:
             VerifyCheckResult.created(
@@ -1809,6 +1820,7 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                 check_id: canary_check_id(inst.name, inst.canary),
                 kind: canary,
                 instance: inst,
+                invariants: {inst.canary},
                 outcome: classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace),
                 raw_status: inst.expected_canary_raw_status,
                 port: allocate_canary_port(inst),
@@ -1822,6 +1834,7 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                     check_id: witness_check_id(inst.name, w.name),
                     kind: witness,
                     instance: inst,
+                    invariants: {},
                     outcome: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached),
                     raw_status: w.expected_raw_status,
                     port: allocate_witness_port(w),
@@ -2555,6 +2568,18 @@ invariant VerifyInstancesExplicitlyConfigured {
         and not (inst.canary in inst.invariants)
 }
 
+invariant InstancePassShardsContract {
+    for inst in VerifyInstances:
+        instance_pass_shards(inst).count = inst.pass_shards
+        and (for shard in instance_pass_shards(inst): shard.invariants.count > 0)
+        and (
+            inst.pass_shards = 1 implies
+                for shard in instance_pass_shards(inst):
+                    shard.check_id = instance_check_id(inst.name)
+                    and shard.invariants = inst.invariants
+        )
+}
+
 invariant SupportedInstallRoutes {
     for op in Operators:
         op.install_route = standalone_tool or op.install_route = python_dev_dependency
@@ -2979,6 +3004,7 @@ surface VerifyCheckOutput {
         result.check_id
         result.kind
         result.instance
+        result.invariants
         result.outcome
         result.raw_status
         result.port
