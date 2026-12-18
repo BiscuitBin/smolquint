@@ -14,6 +14,7 @@ CONFIG_FILENAME = "smolquint.toml"
 SCHEMA_VERSION = 1
 STARTER_SPEC_RELPATH = Path("specs/counter.qnt")
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 300.0
+DEFAULT_VERIFY_PASS_SHARDS = 1
 
 ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "specs", "tests", "verify"})
 ALLOWED_TEST_KEYS = frozenset({"spec", "main", "match", "name", "max_samples"})
@@ -30,9 +31,14 @@ ALLOWED_VERIFY_INSTANCE_KEYS = frozenset(
         "canary",
         "witnesses",
         "timeout_seconds",
+        "pass_shards",
     }
 )
-REQUIRED_VERIFY_INSTANCE_KEYS = ALLOWED_VERIFY_INSTANCE_KEYS - {"witnesses", "timeout_seconds"}
+REQUIRED_VERIFY_INSTANCE_KEYS = ALLOWED_VERIFY_INSTANCE_KEYS - {
+    "witnesses",
+    "timeout_seconds",
+    "pass_shards",
+}
 ALLOWED_VERIFY_MUTANT_KEYS = frozenset({"name", "instance", "patch", "timeout_seconds"})
 
 _INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -156,6 +162,7 @@ class VerifyInstanceConfig:
     canary: str
     witnesses: tuple[str, ...] = ()
     timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
+    pass_shards: int = DEFAULT_VERIFY_PASS_SHARDS
 
 
 @dataclass(frozen=True)
@@ -566,6 +573,22 @@ def _validate_witnesses(raw: object, *, location: str) -> tuple[str, ...]:
     return tuple(parsed)
 
 
+def _validate_pass_shards(raw: object, *, invariant_count: int, location: str) -> int:
+    """Validate optional `pass_shards` (default 1, integer in `1..invariant_count`)."""
+    if raw is None:
+        return DEFAULT_VERIFY_PASS_SHARDS
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        msg = f"`pass_shards` in {location} must be a positive integer, got {raw!r}."
+        raise ConfigError(msg)
+    if raw > invariant_count:
+        msg = (
+            f"`pass_shards` ({raw}) in {location} exceeds the number of configured "
+            f"invariants ({invariant_count})."
+        )
+        raise ConfigError(msg)
+    return raw
+
+
 def _validate_verify_instance(
     raw: object,
     *,
@@ -617,6 +640,11 @@ def _validate_verify_instance(
         default=default_timeout,
         location=location,
     )
+    pass_shards = _validate_pass_shards(
+        raw.get("pass_shards"),
+        invariant_count=len(invariants),
+        location=location,
+    )
     return VerifyInstanceConfig(
         name=raw_name,
         spec=spec_rel,
@@ -628,6 +656,7 @@ def _validate_verify_instance(
         canary=canary,
         witnesses=witnesses,
         timeout_seconds=timeout,
+        pass_shards=pass_shards,
     )
 
 

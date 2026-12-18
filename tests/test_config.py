@@ -391,6 +391,11 @@ def _instance_toml(**overrides: str | None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _sharded_instance_toml(shards: str, **overrides: str | None) -> str:
+    """Build one `[[verify.instances]]` TOML table with an explicit `pass_shards` entry."""
+    return f"{_instance_toml(**overrides)}pass_shards = {shards}\n"
+
+
 @pytest.mark.parametrize(
     "missing_key",
     ["name", "spec", "main", "init", "step", "max_steps", "invariants", "canary"],
@@ -474,6 +479,19 @@ def test_load_config_names_missing_required_verify_instance_key(
         (_instance_toml(witnesses='["--observation=x"]'), "witnesses"),
         (_instance_toml(witnesses="[123]"), "witnesses"),
         (_instance_toml(timeout_seconds='"fast"'), "timeout_seconds"),
+        (_sharded_instance_toml("0"), r"`pass_shards`.*positive integer"),
+        (_sharded_instance_toml("-1"), r"`pass_shards`.*positive integer"),
+        (_sharded_instance_toml("2"), r"`pass_shards`.*invariants"),
+        (
+            _sharded_instance_toml("4", invariants='["a", "b", "c"]'),
+            r"`pass_shards`.*invariants",
+        ),
+        (_sharded_instance_toml("1.0"), r"`pass_shards`.*positive integer"),
+        (_sharded_instance_toml("1.5"), r"`pass_shards`.*positive integer"),
+        (_sharded_instance_toml('"2"'), r"`pass_shards`.*positive integer"),
+        (_sharded_instance_toml("true"), r"`pass_shards`.*positive integer"),
+        (_sharded_instance_toml("false"), r"`pass_shards`.*positive integer"),
+        (_sharded_instance_toml("[2]"), r"`pass_shards`.*positive integer"),
     ],
 )
 def test_load_config_rejects_invalid_verify_configs(
@@ -489,6 +507,31 @@ def test_load_config_rejects_invalid_verify_configs(
 
     with pytest.raises(ConfigError, match=match):
         load_config(tmp_path)
+
+
+def test_load_config_parses_verify_instance_pass_shards(tmp_path: Path) -> None:
+    """Optional `pass_shards` defaults to 1 and accepts integers from 1 up to len(invariants)."""
+    (tmp_path / CONFIG_FILENAME).write_text(
+        'schema_version = 1\nspecs = ["specs/counter.qnt"]\n\n'
+        + _instance_toml(name='"omitted"', invariants='["a", "b", "c"]')
+        + "\n"
+        + _sharded_instance_toml("1", name='"explicit_one"', invariants='["a"]')
+        + "\n"
+        + _sharded_instance_toml("2", name='"sharded_subset"', invariants='["a", "b", "c"]')
+        + "\n"
+        + _sharded_instance_toml("3", name='"sharded_exact"', invariants='["a", "b", "c"]'),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(tmp_path)
+
+    expected_shards = {
+        "omitted": 1,
+        "explicit_one": 1,
+        "sharded_subset": 2,
+        "sharded_exact": 3,
+    }
+    assert {inst.name: inst.pass_shards for inst in cfg.verify.instances} == expected_shards
 
 
 def test_load_config_parses_optional_test_targets_and_labels(tmp_path: Path) -> None:

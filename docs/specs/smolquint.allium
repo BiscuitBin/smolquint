@@ -56,8 +56,9 @@
 --     and reporting every per-spec or per-target tool error.
 --   - `smolquint verify`: validates explicit `[[verify.instances]]` and
 --     optional `[[verify.mutants]]` config in `smolquint.toml` (name, spec,
---     main module, init, step, max_steps, invariants, required `canary`
---     distinct from `invariants`, optional `witnesses`, all as Quint
+--     main module, init, step, max_steps, invariants, optional `pass_shards`
+--     defaulting to 1 with `1 <= pass_shards <= len(invariants)`, required
+--     `canary` distinct from `invariants`, optional `witnesses`, all as Quint
 --     identifiers with qualified names allowed and literals or expressions
 --     rejected, optional timeout, and mutant patch entries referencing a
 --     declared instance), checks every instance spec and mutant patch exists
@@ -142,7 +143,8 @@
 --     no user-level Quint state leaks in.
 --   verify instance: an explicitly declared model-checking target in
 --     `smolquint.toml` naming its spec, main module, init, step, max steps,
---     invariants, required canary invariant, and optional witness observations.
+--     invariants, optional pass_shards (default 1), required canary invariant,
+--     and optional witness observations.
 --   canary: an explicitly declared Quint invariant on a verify instance that
 --     must fail with a verified counterexample and non-empty trace to prove the
 --     instance is not vacuous.
@@ -349,6 +351,7 @@ entity VerifyInstance {
     step_action: String
     max_steps: Integer
     invariants: Set<String>
+    pass_shards: Integer
     canary: String
     expected_raw_status: VerifyRawStatus
     expected_canary_raw_status: VerifyRawStatus
@@ -647,6 +650,7 @@ rule InitProject {
         step_action: "step",
         max_steps: 5,
         invariants: {"non_negative"},
+        pass_shards: 1,
         canary: "canary_counter_moves",
         expected_raw_status: ok,
         expected_canary_raw_status: violation,
@@ -1492,10 +1496,11 @@ rule VerifyFailsOnInvalidOrEmptyConfig {
         -- `smolquint.toml` is missing/invalid, `[verify]` contains invalid or
         -- unknown fields, an instance lacks `name`, `spec`, `main`, `init`,
         -- `step`, `max_steps`, non-empty `invariants`, or `canary`, `canary`
-        -- overlaps `invariants`, `witnesses` contains duplicates or invalid
-        -- entries, any Quint symbol is a literal/keyword/expression rather
-        -- than a Quint identifier (or `::`-qualified identifier), or no verify
-        -- instances are configured.
+        -- overlaps `invariants`, `pass_shards` is not an integer (including
+        -- booleans) or falls outside `1..len(invariants)`, `witnesses`
+        -- contains duplicates or invalid entries, any Quint symbol is a
+        -- literal/keyword/expression rather than a Quint identifier (or
+        -- `::`-qualified identifier), or no verify instances are configured.
 }
 
 rule VerifyFailsOnMissingSpec {
@@ -2531,7 +2536,11 @@ invariant VerifyMutantHeldRequiresVerifiedViolationWithTrace {
 
 invariant VerifyInstancesExplicitlyConfigured {
     for inst in VerifyInstances:
-        inst.max_steps >= 0 and inst.invariants.count > 0 and not (inst.canary in inst.invariants)
+        inst.max_steps >= 0
+        and inst.invariants.count > 0
+        and inst.pass_shards >= 1
+        and inst.pass_shards <= inst.invariants.count
+        and not (inst.canary in inst.invariants)
 }
 
 invariant SupportedInstallRoutes {
@@ -2688,10 +2697,11 @@ surface CliCommands {
         -- `smolquint verify` reads verification instances exclusively from
         -- explicit `[[verify.instances]]` entries in `smolquint.toml` (each
         -- naming its `name`, `spec`, `main`, `init`, `step`, `max_steps`,
-        -- `invariants`, required `canary` distinct from `invariants`, and
-        -- optional `witnesses` as valid Quint identifiers or qualified names,
-        -- rejecting literals and expressions) without relying on naming
-        -- conventions.
+        -- `invariants`, optional integer `pass_shards` defaulting to 1 with
+        -- `1 <= pass_shards <= len(invariants)`, required `canary` distinct
+        -- from `invariants`, and optional `witnesses` as valid Quint
+        -- identifiers or qualified names, rejecting literals and expressions)
+        -- without relying on naming conventions.
 
     @guarantee VerifyPerRunPortAndTeardown
         -- Each verify check (instance, canary, or witness) uses one shared
@@ -2964,6 +2974,7 @@ surface VerifyInstanceView {
         instance.step_action
         instance.max_steps
         instance.invariants
+        instance.pass_shards
         instance.canary
         instance.witnesses
 }
