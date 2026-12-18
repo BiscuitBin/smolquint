@@ -4,6 +4,7 @@
 import contextlib
 import json
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -112,6 +113,7 @@ class VerifyCheckResult:
     stderr: str = ""
     has_trace: bool = False
     witness_reached: bool | None = None
+    duration_seconds: float | None = 0.0
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serializable representation suitable for CI receipts."""
@@ -131,7 +133,33 @@ class VerifyCheckResult:
             "attempts": self.attempts,
             "has_trace": self.has_trace,
             "witness_reached": self.witness_reached,
+            "duration_seconds": (
+                None if self.duration_seconds is None else round(float(self.duration_seconds), 3)
+            ),
         }
+
+
+_SECONDS_PER_MINUTE = 60
+_SECONDS_PER_HOUR = 3600
+
+
+def format_duration(seconds: float) -> str:
+    """Format an elapsed duration for verify check lines and summaries (decision 0029).
+
+    Under 60 s: one decimal place (`4.2s`). From 60 s: rounded whole seconds with
+    zero-padded seconds (`1m 05s`, `19m 36s`). From 1 h: zero-padded minutes and
+    seconds (`2h 02m 22s`).
+    """
+    clamped = max(0.0, seconds)
+    if round(clamped, 1) < _SECONDS_PER_MINUTE:
+        return f"{clamped:.1f}s"
+    whole = round(clamped)
+    if whole < _SECONDS_PER_HOUR:
+        minutes, secs = divmod(whole, _SECONDS_PER_MINUTE)
+        return f"{minutes}m {secs:02d}s"
+    hours, remainder = divmod(whole, _SECONDS_PER_HOUR)
+    minutes, secs = divmod(remainder, _SECONDS_PER_MINUTE)
+    return f"{hours}h {minutes:02d}m {secs:02d}s"
 
 
 @dataclass(frozen=True)
@@ -139,6 +167,7 @@ class VerifyReport:
     """Aggregated outcome of `smolquint verify` across all verification checks."""
 
     checks: tuple[VerifyCheckResult, ...]
+    duration_seconds: float = 0.0
 
     @property
     def held_count(self) -> int:
@@ -836,6 +865,7 @@ async def run_verify_check(  # noqa: PLR0913  Explicit injected seams plus optio
     runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> VerifyCheckResult:
     """Run Apalache verification for one check spec with owned server, retries, and deadline."""
     ctx_cm = (
@@ -844,13 +874,15 @@ async def run_verify_check(  # noqa: PLR0913  Explicit injected seams plus optio
         else contextlib.nullcontext()
     )
     with ctx_cm:
-        return await _run_verify_check_attempts(
+        started_at = clock()
+        result = await _run_verify_check_attempts(
             toolchain=toolchain,
             project_root=project_root,
             check=check,
             runner=runner,
             port_allocator=port_allocator,
         )
+        return replace(result, duration_seconds=round(max(0.0, clock() - started_at), 3))
 
 
 async def _run_verify_check_attempts(
@@ -936,6 +968,7 @@ async def verify_instance(  # noqa: PLR0913  Explicit injected seams plus option
     check_id: str | None = None,
     invariants: tuple[str, ...] | None = None,
     command_ctx: CommandContext | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> VerifyCheckResult:
     """Run Apalache verification for one instance (or one pass shard) with owned server."""
     return await run_verify_check(
@@ -945,6 +978,7 @@ async def verify_instance(  # noqa: PLR0913  Explicit injected seams plus option
         runner=runner,
         port_allocator=port_allocator,
         command_ctx=command_ctx,
+        clock=clock,
     )
 
 
@@ -979,6 +1013,7 @@ async def verify_canary(  # noqa: PLR0913  Explicit injected seams plus optional
     runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> VerifyCheckResult:
     """Run the single-property canary check for one configured instance."""
     canary = instance.canary
@@ -997,6 +1032,7 @@ async def verify_canary(  # noqa: PLR0913  Explicit injected seams plus optional
         runner=runner,
         port_allocator=port_allocator,
         command_ctx=command_ctx,
+        clock=clock,
     )
 
 
@@ -1016,6 +1052,7 @@ async def verify_witness(  # noqa: PLR0913  Explicit injected seams plus optiona
     runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> VerifyCheckResult:
     """Run a single-property witness observation check for one configured instance."""
     witness = target.witness
@@ -1034,6 +1071,7 @@ async def verify_witness(  # noqa: PLR0913  Explicit injected seams plus optiona
         runner=runner,
         port_allocator=port_allocator,
         command_ctx=command_ctx,
+        clock=clock,
     )
 
 
@@ -1063,6 +1101,7 @@ def make_skipped_instance_result(
         stderr="",
         has_trace=False,
         witness_reached=None,
+        duration_seconds=None,
     )
 
 
@@ -1074,8 +1113,17 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
     runner: ProcessRunner,
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    on_check_complete: Callable[[VerifyCheckResult], None] | None = None,
 ) -> tuple[VerifyCheckResult, ...]:
     """Run canary, instance pass (or shards, skipped if canary fails), and witnesses."""
+    results: list[VerifyCheckResult] = []
+
+    def _record(item: VerifyCheckResult) -> None:
+        results.append(item)
+        if on_check_complete is not None:
+            on_check_complete(item)
+
     canary_result = await verify_canary(
         toolchain=toolchain,
         project_root=project_root,
@@ -1083,45 +1131,39 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
         runner=runner,
         port_allocator=port_allocator,
         command_ctx=command_ctx,
+        clock=clock,
     )
-    results: list[VerifyCheckResult] = [canary_result]
-    if canary_result.outcome is VerifyOutcome.HELD:
-        results.extend(
-            [
-                await verify_instance(
-                    toolchain=toolchain,
-                    project_root=project_root,
-                    instance=instance,
-                    runner=runner,
-                    port_allocator=port_allocator,
-                    check_id=shard.check_id,
-                    invariants=shard.invariants,
-                    command_ctx=command_ctx,
-                )
-                for shard in instance_pass_shards(instance)
-            ]
-        )
-    else:
-        results.extend(
-            make_skipped_instance_result(
+    _record(canary_result)
+    for shard in instance_pass_shards(instance):
+        if canary_result.outcome is VerifyOutcome.HELD:
+            shard_result = await verify_instance(
+                toolchain=toolchain,
+                project_root=project_root,
+                instance=instance,
+                runner=runner,
+                port_allocator=port_allocator,
+                check_id=shard.check_id,
+                invariants=shard.invariants,
+                command_ctx=command_ctx,
+                clock=clock,
+            )
+        else:
+            shard_result = make_skipped_instance_result(
                 instance=instance,
                 check_id=shard.check_id,
                 invariants=shard.invariants,
                 canary_outcome=canary_result.outcome,
             )
-            for shard in instance_pass_shards(instance)
+        _record(shard_result)
+    for witness in instance.witnesses:
+        witness_result = await verify_witness(
+            toolchain=toolchain,
+            project_root=project_root,
+            target=WitnessTarget(instance=instance, witness=witness),
+            runner=runner,
+            port_allocator=port_allocator,
+            command_ctx=command_ctx,
+            clock=clock,
         )
-    results.extend(
-        [
-            await verify_witness(
-                toolchain=toolchain,
-                project_root=project_root,
-                target=WitnessTarget(instance=instance, witness=witness),
-                runner=runner,
-                port_allocator=port_allocator,
-                command_ctx=command_ctx,
-            )
-            for witness in instance.witnesses
-        ]
-    )
+        _record(witness_result)
     return tuple(results)

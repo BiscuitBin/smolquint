@@ -1,8 +1,9 @@
 # Copyright 2026 Steven Cutting
 """High-level smolquint workflows wired through explicit downloader and process seams."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from smolquint.cache import ToolCache, ensure_cache_outside_project, resolve_cache_dir
@@ -70,6 +71,7 @@ class Runtime:
     pins: PinSet = SHIPPED_PINS
     port_allocator: PortAllocator = field(default_factory=LoopbackPortAllocator)
     patch_applier: PatchApplier = field(default_factory=UnifiedDiffPatchApplier)
+    clock: Callable[[], float] = time.monotonic
 
 
 def default_runtime() -> Runtime:
@@ -82,6 +84,7 @@ def default_runtime() -> Runtime:
         pins=SHIPPED_PINS,
         port_allocator=LoopbackPortAllocator(),
         patch_applier=UnifiedDiffPatchApplier(),
+        clock=time.monotonic,
     )
 
 
@@ -303,6 +306,7 @@ async def _run_planned_verify_check(
             check_id=check.check_id,
             invariants=check.invariants,
             command_ctx=command_ctx,
+            clock=runtime.clock,
         )
     if check.kind is VerifyCheckKind.CANARY:
         return await verify_canary(
@@ -312,6 +316,7 @@ async def _run_planned_verify_check(
             runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
             command_ctx=command_ctx,
+            clock=runtime.clock,
         )
     if check.kind is VerifyCheckKind.WITNESS:
         assert check.target is not None  # noqa: S101  Witness checks always carry a target name.
@@ -322,6 +327,7 @@ async def _run_planned_verify_check(
             runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
             command_ctx=command_ctx,
+            clock=runtime.clock,
         )
     assert check.mutant is not None  # noqa: S101  Mutant checks always carry a mutant config.
     return await verify_mutant(
@@ -334,6 +340,7 @@ async def _run_planned_verify_check(
         patch_applier=runtime.patch_applier,
         configured_specs=config.specs,
         command_ctx=command_ctx,
+        clock=runtime.clock,
     )
 
 
@@ -352,50 +359,53 @@ def _order_part_checks_for_execution(
     return tuple(sorted(selected, key=lambda check: _EXECUTION_KIND_RANK[check.kind]))
 
 
-async def _run_verify_part_checks(
+async def _run_verify_part_checks(  # noqa: PLR0913  Explicit seams plus streaming callback.
     selected: Sequence[PlannedVerifyCheck],
     *,
     toolchain: VerifyToolchain,
     config: ProjectConfig,
     runtime: Runtime,
     command_ctx: CommandContext | None = None,
+    on_check_complete: Callable[[VerifyCheckResult], None] | None = None,
 ) -> tuple[VerifyCheckResult, ...]:
     """Execute one part's checks canary-first, skipping same-part passes whose canary failed."""
     failed_canaries: dict[str, VerifyOutcome] = {}
     results: list[VerifyCheckResult] = []
     for check in _order_part_checks_for_execution(selected):
         if check.kind is VerifyCheckKind.INSTANCE and check.instance.name in failed_canaries:
-            results.append(
-                make_skipped_instance_result(
-                    instance=check.instance,
-                    check_id=check.check_id,
-                    invariants=check.invariants,
-                    canary_outcome=failed_canaries[check.instance.name],
-                )
+            result = make_skipped_instance_result(
+                instance=check.instance,
+                check_id=check.check_id,
+                invariants=check.invariants,
+                canary_outcome=failed_canaries[check.instance.name],
             )
-            continue
-        result = await _run_planned_verify_check(
-            check,
-            toolchain=toolchain,
-            config=config,
-            runtime=runtime,
-            command_ctx=command_ctx,
-        )
-        if check.kind is VerifyCheckKind.CANARY and result.outcome is not VerifyOutcome.HELD:
-            failed_canaries[check.instance.name] = result.outcome
+        else:
+            result = await _run_planned_verify_check(
+                check,
+                toolchain=toolchain,
+                config=config,
+                runtime=runtime,
+                command_ctx=command_ctx,
+            )
+            if check.kind is VerifyCheckKind.CANARY and result.outcome is not VerifyOutcome.HELD:
+                failed_canaries[check.instance.name] = result.outcome
         results.append(result)
+        if on_check_complete is not None:
+            on_check_complete(result)
     return tuple(results)
 
 
-async def run_verify(
+async def run_verify(  # noqa: PLR0913  Explicit split, receipt, signal, and streaming hooks.
     project_dir: Path,
     runtime: Runtime,
     *,
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
     command_ctx: CommandContext | None = None,
+    on_check_complete: Callable[[VerifyCheckResult], None] | None = None,
 ) -> VerifyReport:
     """Validate verify config, cache tools, run all (or one part's) checks, and emit a receipt."""
+    started_at = runtime.clock()
     if part is not None and receipt_path is None:
         msg = "`--part` requires a receipt output path (`--receipt PATH`)."
         raise ReceiptError(msg)
@@ -425,6 +435,7 @@ async def run_verify(
                 config=config,
                 runtime=runtime,
                 command_ctx=command_ctx,
+                on_check_complete=on_check_complete,
             )
             report = VerifyReport(checks=results)
         effective_part = part
@@ -441,24 +452,27 @@ async def run_verify(
                     runner=runtime.process_runner,
                     port_allocator=runtime.port_allocator,
                     command_ctx=command_ctx,
+                    clock=runtime.clock,
+                    on_check_complete=on_check_complete,
                 )
             )
-        mutant_results = tuple(
-            [
-                await verify_mutant(
-                    toolchain=toolchain,
-                    project_root=config.root,
-                    instance=instances_by_name[mutant.instance],
-                    mutant=mutant,
-                    runner=runtime.process_runner,
-                    port_allocator=runtime.port_allocator,
-                    patch_applier=runtime.patch_applier,
-                    configured_specs=config.specs,
-                    command_ctx=command_ctx,
-                )
-                for mutant in config.verify.mutants
-            ]
-        )
+        mutant_results: list[VerifyCheckResult] = []
+        for mutant in config.verify.mutants:
+            mutant_result = await verify_mutant(
+                toolchain=toolchain,
+                project_root=config.root,
+                instance=instances_by_name[mutant.instance],
+                mutant=mutant,
+                runner=runtime.process_runner,
+                port_allocator=runtime.port_allocator,
+                patch_applier=runtime.patch_applier,
+                configured_specs=config.specs,
+                command_ctx=command_ctx,
+                clock=runtime.clock,
+            )
+            mutant_results.append(mutant_result)
+            if on_check_complete is not None:
+                on_check_complete(mutant_result)
         report = VerifyReport(checks=(*instance_results, *mutant_results))
         effective_part = VerifyPart(index=1, total=1)
 
@@ -474,7 +488,7 @@ async def run_verify(
                 report=report,
             ),
         )
-    return report
+    return replace(report, duration_seconds=max(0.0, runtime.clock() - started_at))
 
 
 async def run_verify_join(

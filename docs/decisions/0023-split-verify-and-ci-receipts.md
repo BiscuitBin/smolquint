@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted — amended by [decision 0028](0028-canary-before-instance-pass.md): each part executes its selected canaries before its selected instance passes (skipping passes in the same part when their canary does not hold), receipts use `schema_version = 2` to record skipped passes, and `verify join` validates skipped checks against a failed canary in the same receipt
+Accepted — amended by [decision 0028](0028-canary-before-instance-pass.md) (each part executes its selected canaries before its selected instance passes, skipping passes in the same part when their canary does not hold, with receipts at `schema_version = 2`) and [decision 0029](0029-verify-streaming-progress-and-timings.md) (every schema-2 receipt check requires `duration_seconds`, rounded to 3 decimals or `null` on skipped checks, with no schema bump; `verify join` prints per-check durations from receipts and keeps its summary unchanged; and the stale `schema_version = 1` receipt cleanup rule at `--receipt PATH` is superseded so stale receipts from earlier builds are refused and left untouched rather than replaced)
 
 ## Context
 

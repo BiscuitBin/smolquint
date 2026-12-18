@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -781,7 +782,10 @@ def test_cli_verify_passes_when_instance_canary_and_witnesses_all_succeed(
         < res.stdout.index(w1_line)
         < res.stdout.index(w2_line)
     )
-    assert "Verified 4 check(s): 4 held, 0 violated, 0 tool error(s)." in res.stdout
+    assert re.search(
+        r"Verified 4 check\(s\) in \d+\.\ds: 4 held, 0 violated, 0 tool error\(s\)\.",
+        res.stdout,
+    )
     assert len(runner.server_calls) == len(ports.allocated) == len(runner.quint_calls)
     assert all(h.terminated for h in runner.server_handles)
 

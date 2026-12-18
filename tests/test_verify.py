@@ -1478,6 +1478,8 @@ async def test_verify_result_model_supports_receipt_serialization(tmp_path: Path
     )
     assert res.check_id == "instance:counter_safe"
     assert res.kind is VerifyCheckKind.INSTANCE
+    assert res.duration_seconds is not None
+    assert res.duration_seconds >= 0.0
     serialized = res.to_dict()
     assert serialized == {
         "check_id": "instance:counter_safe",
@@ -1495,6 +1497,7 @@ async def test_verify_result_model_supports_receipt_serialization(tmp_path: Path
         "attempts": 1,
         "has_trace": False,
         "witness_reached": None,
+        "duration_seconds": res.duration_seconds,
     }
 
 

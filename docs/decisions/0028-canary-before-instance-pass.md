@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted — amends [decision 0021](0021-canary-and-witness-checks.md) and [decision 0023](0023-split-verify-and-ci-receipts.md)
+Accepted — amends [decision 0021](0021-canary-and-witness-checks.md) and [decision 0023](0023-split-verify-and-ci-receipts.md); amended by [decision 0029](0029-verify-streaming-progress-and-timings.md): executed check lines and `verify` summaries include elapsed durations, skipped checks record `duration_seconds = null` in `to_dict()` and schema-2 receipts with no time on `SKIPPED` lines, and the preflight rule removing stale `schema_version = 1` receipts is superseded (only current schema-2 receipts are replaced)
 
 ## Context
 
