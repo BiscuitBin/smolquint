@@ -14,6 +14,7 @@ from typing import Protocol
 
 from smolquint.command import CommandContext
 from smolquint.config import (
+    DEFAULT_VERIFY_PASS_SHARDS,
     VerifyInstanceConfig,
     VerifyMutantConfig,
     is_valid_quint_identifier,
@@ -1018,6 +1019,7 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
                 spec=snapshot.canonical_entry,
                 invariants=(property_name,),
                 timeout_seconds=mutant.timeout_seconds,
+                pass_shards=DEFAULT_VERIFY_PASS_SHARDS,
             )
             raw_result = await run_verify_check(
                 toolchain=toolchain,

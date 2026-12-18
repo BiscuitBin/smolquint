@@ -42,7 +42,7 @@ from smolquint.verify import (
     classify_canary_outcome,
     classify_instance_outcome,
     classify_witness_outcome,
-    instance_check_id,
+    instance_pass_shards,
     witness_check_id,
 )
 
@@ -142,6 +142,7 @@ class PlannedVerifyCheck:
     instance: VerifyInstanceConfig
     target: str | None = None
     mutant: VerifyMutantConfig | None = None
+    invariants: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -357,6 +358,32 @@ def _collect_source_content_hashes(
     return spec_files, patch_files
 
 
+def _instance_config_hash_payload(inst: VerifyInstanceConfig) -> dict[str, object]:
+    """Build the canonical config-hash payload for one verify instance.
+
+    When `pass_shards == 1` (omitted or `1`), omit `pass_shards` and sort `invariants` so
+    unsharded hashes stay identical across versions and independent of invariant list order.
+    When `pass_shards > 1`, include `pass_shards` and preserve configured invariant order so
+    changing shard count or reordering invariants invalidates stale receipts.
+    """
+    payload: dict[str, object] = {
+        "name": inst.name,
+        "spec": inst.spec.as_posix(),
+        "main": inst.main,
+        "init": inst.init,
+        "step": inst.step,
+        "max_steps": inst.max_steps,
+        "invariants": sorted(inst.invariants),
+        "canary": inst.canary,
+        "witnesses": sorted(inst.witnesses),
+        "timeout_seconds": inst.timeout_seconds,
+    }
+    if inst.pass_shards > 1:
+        payload["pass_shards"] = inst.pass_shards
+        payload["invariants"] = list(inst.invariants)
+    return payload
+
+
 def compute_config_hash(config: ProjectConfig) -> str:
     """Compute the cross-machine SHA-256 hash of effective verify config and source contents."""
     spec_files, patch_files = _collect_source_content_hashes(config)
@@ -368,18 +395,7 @@ def compute_config_hash(config: ProjectConfig) -> str:
         "verify": {
             "timeout_seconds": config.verify.timeout_seconds,
             "instances": [
-                {
-                    "name": inst.name,
-                    "spec": inst.spec.as_posix(),
-                    "main": inst.main,
-                    "init": inst.init,
-                    "step": inst.step,
-                    "max_steps": inst.max_steps,
-                    "invariants": sorted(inst.invariants),
-                    "canary": inst.canary,
-                    "witnesses": sorted(inst.witnesses),
-                    "timeout_seconds": inst.timeout_seconds,
-                }
+                _instance_config_hash_payload(inst)
                 for inst in sorted(config.verify.instances, key=lambda item: item.name)
             ],
             "mutants": [
@@ -442,12 +458,14 @@ def plan_verify_checks(config: ProjectConfig) -> tuple[PlannedVerifyCheck, ...]:
     instances_by_name = {inst.name: inst for inst in config.verify.instances}
     checks: list[PlannedVerifyCheck] = []
     for inst in config.verify.instances:
-        checks.append(
+        checks.extend(
             PlannedVerifyCheck(
-                check_id=instance_check_id(inst.name),
+                check_id=shard.check_id,
                 kind=VerifyCheckKind.INSTANCE,
                 instance=inst,
+                invariants=shard.invariants,
             )
+            for shard in instance_pass_shards(inst)
         )
         checks.append(
             PlannedVerifyCheck(
@@ -1047,7 +1065,11 @@ def _kind_metadata_valid(
     """Return True if kind-specific `target` and `invariants` match `planned`."""
     inst = planned.instance
     if planned.kind is VerifyCheckKind.INSTANCE:
-        return check.target is None and set(check.invariants) == set(inst.invariants)
+        return (
+            check.target is None
+            and len(check.invariants) == len(planned.invariants)
+            and set(check.invariants) == set(planned.invariants)
+        )
     if planned.kind is VerifyCheckKind.CANARY:
         return check.target == planned.target and check.invariants == (planned.target,)
     if planned.kind is VerifyCheckKind.WITNESS:

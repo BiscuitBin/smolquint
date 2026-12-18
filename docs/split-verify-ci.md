@@ -5,12 +5,12 @@ Large Quint specifications can accumulate many verification checks across `[[ver
 ## How split verify works
 
 1. **Deterministic check plan:** `smolquint` derives every configured check from `smolquint.toml`:
-   - `instance:<name>`
+   - `instance:<name>` (when `pass_shards` is omitted or `1`), or `pass_shards` shard checks `instance:<name>:shard-<k>-of-<n>` with `k` zero-padded to `len(str(n))` (e.g. `instance:foo:shard-1-of-4`, `instance:pachinko_walk:shard-01-of-10` .. `shard-10-of-10`, when `pass_shards = n > 1`)
    - `canary:<instance>:<canary>`
    - `witness:<instance>:<witness>`
    - `mutant:<instance>:<name>`
 
-   Checks are sorted canonically by check kind and `check_id` (independent of OS, checkout path, TOML table order, or `PYTHONHASHSEED`) and assigned round-robin to parts `1/M` through `M/M` (index `i` goes to part `(i % M) + 1`). Every part gets either `floor(K / M)` or `ceil(K / M)` checks, spreading instances, canaries, witnesses, and mutants evenly.
+   Checks are sorted canonically by check kind and `check_id` (independent of OS, checkout path, TOML table order, or `PYTHONHASHSEED`) and assigned round-robin to parts `1/M` through `M/M` (index `i` goes to part `(i % M) + 1`). Every part gets either `floor(K / M)` or `ceil(K / M)` checks, spreading instances (and pass shards), canaries, witnesses, and mutants evenly.
 2. **Part execution and receipts:** Each worker runs:
 
    ```sh
@@ -22,10 +22,10 @@ Large Quint specifications can accumulate many verification checks across `[[ver
    - Before running any check, `smolquint` snapshots the pre-run `config_hash` (including source, imported module, and mutant patch contents) so mid-run edits cannot rebind earlier check results to edited files.
    - If `M` exceeds the total number of checks, empty parts still validate `smolquint.toml` and spec/patch paths, skip tool downloads, write a valid empty-check receipt for `N/M`, and exit `0`.
    - Receipts are written atomically via a temporary file in the same directory plus `os.replace`. If a check in the part fails with a violation (`1`) or tool error (`3`), `smolquint` still writes the receipt recording those failures before exiting with that code. If `SIGINT`, `SIGTERM`, or `SIGHUP` cancels the run (even while the deferred atomic write is finishing), `smolquint` removes the receipt before exiting `3`.
-   - Passing `--receipt PATH` without `--part` runs all checks as part `1/1` and writes a single receipt.
+   - Passing `--receipt PATH` without `--part` runs all checks as part `1/1` and writes a single receipt (including all shard checks for sharded instances, so unsplit receipts join cleanly offline).
 3. **Receipt identity:** Each versioned JSON receipt (`format = "smolquint.verify.receipt"`, `schema_version = 1`) records:
    - `format`, `schema_version`, `smolquint_version`, `part` (`index`, `total`), and `platform`
-   - `config_hash`: SHA-256 of the normalized effective verify configuration (`schema_version`, `specs`, `[verify]`, `[[verify.instances]]`, `[[verify.mutants]]`) **and** a mapping from every configured or discovered project-relative path (configured specs, instance specs and their transitive Quint imports, and mutant patches) to the SHA-256 of its file contents, captured before any check runs
+   - `config_hash`: SHA-256 of the normalized effective verify configuration (`schema_version`, `specs`, `[verify]`, `[[verify.instances]]` — omitting `pass_shards` and sorting `invariants` when `pass_shards` is omitted or `1`, and including `pass_shards` plus the ordered `invariants` list when `pass_shards > 1` — and `[[verify.mutants]]`) **and** a mapping from every configured or discovered project-relative path (configured specs, instance specs and their transitive Quint imports, and mutant patches) to the SHA-256 of its file contents, captured before any check runs
    - `pin_set_hash` and `pin_set`: SHA-256 and tool versions (`quint_version`, `evaluator_version`, `jre_version`, `apalache_version`) of the full shipped pin set
    - `outcome` and every `checks` entry (`check_id`, `kind`, `instance`, `spec`, `main`, `outcome`, `raw_status`, `target`, `invariants`, `detail`, `returncode`, `port`, `attempts`, `has_trace`, `witness_reached`)
 4. **Offline join:** After all parts upload their receipts, the join job runs offline without downloading Quint, Java, or Apalache (`SIGINT`, `SIGTERM`, and `SIGHUP` exit `3`, as for `verify`):
@@ -40,7 +40,7 @@ Large Quint specifications can accumulate many verification checks across `[[ver
    - receipts from mixed `smolquint` versions or a version other than the running `smolquint`,
    - receipts from a different effective config, different spec/import/patch contents, or swapped symlink targets (`config_hash` mismatch), or a different pin set (`pin_set_hash` or `pin_set` version mismatch),
    - disagreeing total part counts, missing parts (including empty parts), duplicate parts, or checks assigned to the wrong part,
-   - missing, duplicated, unexpected, or metadata-mismatched checks (including mutant checks whose `target` does not match the `# property:` header parsed from the current checkout's mutant patch), and
+   - missing, duplicated, unexpected, or metadata-mismatched checks (including instance shard checks whose `invariants` disagree with their planned shard subset, and mutant checks whose `target` does not match the `# property:` header parsed from the current checkout's mutant patch), and
    - any check whose outcome is `violated` or `tool_error`.
 
    > Receipts give integrity and completeness checks, **not authenticity**: they are unsigned JSON files, so CI artifact permissions are the trust boundary.
@@ -59,11 +59,35 @@ Large Quint specifications can accumulate many verification checks across `[[ver
 | `2` | CLI usage error (invalid `--part`, `--part` without `--receipt`, or missing receipt arguments) |
 | `3` | Tool, config, install, interruption (`SIGINT`/`SIGTERM`/`SIGHUP`), receipt I/O/schema/consistency, version/config/pin-set mismatch, or missing/duplicate check error |
 
+## Sharding large invariant lists (`pass_shards`)
+
+When a single `[[verify.instances]]` entry declares many invariants, one Apalache check can dominate CI wall time. Set the optional integer `pass_shards` on `[[verify.instances]]` in `smolquint.toml` to partition its invariant pass across multiple checks without duplicating the instance table:
+
+```toml
+[[verify.instances]]
+name = "pachinko_walk"
+spec = "quint/pachinko.qnt"
+main = "pachinko_walk"
+init = "init"
+step = "step"
+max_steps = 5
+invariants = ["InvA", "InvB", "InvC", "InvD", "InvE", "InvF"]
+pass_shards = 3
+canary = "Canary"
+witnesses = ["witness_Reach"]
+```
+
+- **Validation:** `pass_shards` defaults to `1` and must be an integer with `1 <= pass_shards <= len(invariants)`. Non-integers (including booleans and floats), values `< 1`, and values `> len(invariants)` fail config validation (`ConfigError`, exit `3`).
+- **Round-robin partitioning:** For `pass_shards = n`, invariants are assigned round-robin in configured order: the invariant at 1-based position `j` goes to 1-based shard `((j - 1) mod n) + 1` (i.e. shard `k` checks `invariants[k - 1 :: n]`). Every shard is disjoint and non-empty, and every invariant runs in exactly one shard.
+- **Unsharded compatibility:** When `pass_shards` is omitted or `1`, `smolquint` keeps the single `instance:<name>` check, `config_hash`, receipt schema (`schema_version = 1`), and CLI output unchanged.
+- **Shard check IDs:** When `pass_shards = n > 1`, each shard runs as a `VerifyCheckKind.INSTANCE` check with ID `instance:<name>:shard-<k>-of-<n>`, where `k` is zero-padded to `len(str(n))` (for example `instance:foo:shard-1-of-4` or `instance:pachinko_walk:shard-01-of-10` through `shard-10-of-10`), so lexicographical sorting preserves numeric shard order. Shard checks spread across `--part N/M` like any other check and are proven complete by `smolquint verify join`.
+- **Mutants, canaries, and witnesses:** `[[verify.mutants]]` continues to reference the logical `instance` name (`"pachinko_walk"`), validates its `# property:` header against the instance's full `invariants` list, and runs single-property checks without sharding. Canaries and witnesses continue to run once per logical instance.
+
 ## GitHub Actions example
 
 Copy and adapt this workflow into your project's `.github/workflows/verify.yml` (adjust `TOTAL_PARTS` and pin `SMOLQUINT_VERSION` to the release you use). Because every job runs the exact same pinned `smolquint` version on the same commit, all receipts carry matching `smolquint_version`, `config_hash`, and `pin_set_hash` values.
 
-A part job uploads its receipt only when `Run verification part` succeeds (`if: ${{ success() }}` with `if-no-files-found: error`), and `verify-join` fails whenever `needs.verify.result != 'success'`, so a shard that exits nonzero, fails a later step, or is cancelled can never contribute a passing receipt.
+A part job uploads its receipt only when `Run verification part` succeeds (`if: ${{ success() }}` with `if-no-files-found: error`), and `verify-join` fails whenever `needs.verify.result != 'success'`, so a part that exits nonzero, fails a later step, or is cancelled can never contribute a passing receipt.
 
 ```yaml
 name: Verify
@@ -78,7 +102,7 @@ permissions:
   contents: read
 
 env:
-  # Pin one smolquint release across every shard and the join job so all jobs
+  # Pin one smolquint release across every part and the join job so all jobs
   # share the exact same smolquint_version and tool pin set.
   SMOLQUINT_VERSION: '0.1.0'
   TOTAL_PARTS: '4'
@@ -89,7 +113,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      # Let every shard finish so the PR shows all failing shards in one run.
+      # Let every part finish so the PR shows all failing parts in one run.
       fail-fast: false
       matrix:
         part: [1, 2, 3, 4]
@@ -132,7 +156,7 @@ jobs:
           retention-days: 7
 
   # Single required status check for branch protection. `if: always()` ensures
-  # GitHub never skips this job when an upstream shard fails or is cancelled.
+  # GitHub never skips this job when an upstream part fails or is cancelled.
   verify-join:
     name: verify-join
     needs: [verify]
@@ -140,7 +164,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Fail if any verify shard did not succeed
+      - name: Fail if any verify part did not succeed
         if: ${{ needs.verify.result != 'success' }}
         shell: bash
         env:
@@ -193,4 +217,4 @@ receipts=("${RUNNER_TEMP}/verify-receipts"/part-*.json)
 uv run --frozen smolquint verify join "${receipts[@]}"
 ```
 
-See [decision 0023](decisions/0023-split-verify-and-ci-receipts.md) for the partitioning algorithm, receipt schema, trust boundary, limitations, and join validation contract.
+See [decision 0023](decisions/0023-split-verify-and-ci-receipts.md) for the check-splitting algorithm, receipt schema, trust boundary, limitations, and join validation contract, and [decision 0027](decisions/0027-instance-pass-sharding.md) for instance `pass_shards` partitioning and receipt identity rules.

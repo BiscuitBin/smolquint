@@ -5,13 +5,22 @@ import shutil
 from pathlib import Path
 
 from smolquint.config import CONFIG_FILENAME, load_config
+from smolquint.split import plan_verify_checks
+from smolquint.verify import VerifyCheckKind, partition_instance_invariants
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACHINKO_EXAMPLE_DIR = REPO_ROOT / "docs" / "examples" / "pachinko"
 PACHINKO_EXAMPLE_CONFIG = PACHINKO_EXAMPLE_DIR / CONFIG_FILENAME
 
 EXPECTED_MAX_STEPS = 5
+EXPECTED_PASS_SHARDS = 10
 EXPECTED_TIMEOUT_SECONDS = 7200.0
+EXPECTED_SHARD_ONE_INVARIANTS = (
+    "LeasedHasOneActiveLease",
+    "UniquePocketPosition",
+    "effect_HoldRecord",
+    "ShedVersionIsQueued",
+)
 
 # Pachinko's property list at quint-spec fe3f5d3, in model order (as its
 # scripts/verify-quint-model.py builds it): upper-case vals then effect_ vals by
@@ -108,9 +117,24 @@ def test_pachinko_example_config_loads_and_covers_all_targets(tmp_path: Path) ->
     assert instance.step == "step"
     assert instance.max_steps == EXPECTED_MAX_STEPS
     assert instance.invariants == EXPECTED_INVARIANTS
+    assert instance.pass_shards == EXPECTED_PASS_SHARDS
     assert instance.canary == "Canary"
     assert instance.witnesses == EXPECTED_WITNESSES
     assert instance.timeout_seconds == EXPECTED_TIMEOUT_SECONDS
+
+    shards = partition_instance_invariants(instance.invariants, instance.pass_shards)
+    assert len(shards) == EXPECTED_PASS_SHARDS
+    assert shards[0] == EXPECTED_SHARD_ONE_INVARIANTS
+    assert tuple(len(shard) for shard in shards) == (4, 4, 4, 4, 4, 4, 3, 3, 3, 3)
+
+    planned_shards = [
+        check for check in plan_verify_checks(config) if check.kind is VerifyCheckKind.INSTANCE
+    ]
+    assert [check.check_id for check in planned_shards] == [
+        f"instance:pachinko_walk:shard-{idx:02d}-of-10"
+        for idx in range(1, EXPECTED_PASS_SHARDS + 1)
+    ]
+    assert planned_shards[0].invariants == EXPECTED_SHARD_ONE_INVARIANTS
 
     assert tuple(mutant.name for mutant in config.verify.mutants) == EXPECTED_MUTANTS
     for mutant in config.verify.mutants:

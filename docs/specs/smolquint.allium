@@ -56,8 +56,9 @@
 --     and reporting every per-spec or per-target tool error.
 --   - `smolquint verify`: validates explicit `[[verify.instances]]` and
 --     optional `[[verify.mutants]]` config in `smolquint.toml` (name, spec,
---     main module, init, step, max_steps, invariants, required `canary`
---     distinct from `invariants`, optional `witnesses`, all as Quint
+--     main module, init, step, max_steps, invariants, optional `pass_shards`
+--     defaulting to 1 with `1 <= pass_shards <= len(invariants)`, required
+--     `canary` distinct from `invariants`, optional `witnesses`, all as Quint
 --     identifiers with qualified names allowed and literals or expressions
 --     rejected, optional timeout, and mutant patch entries referencing a
 --     declared instance), checks every instance spec and mutant patch exists
@@ -71,7 +72,11 @@
 --     waits until that process owns the TCP listener, retries fresh ports on
 --     bind conflicts under one shared monotonic per-check deadline (keeping
 --     teardown separately bounded), runs `quint verify` against that server in
---     an isolated temporary directory for the instance invariants, its canary
+--     an isolated temporary directory for the instance invariants (or, when
+--     `pass_shards = n > 1`, `n` disjoint non-empty round-robin shards in
+--     configured order where shard `k` checks `invariants[k - 1 :: n]` under
+--     `instance:<name>:shard-<k>-of-<n>` with `k` zero-padded to the decimal
+--     width of `n`), its canary
 --     (single `--invariant=<canary>`, passing only on a verified violation with
 --     a non-empty trace — never on a deadlock, missing trace, or tool error),
 --     and each configured witness (`--no-invariant --observation=<witness>`,
@@ -79,7 +84,8 @@
 --     converts port-allocation or temp-workspace setup errors into per-check
 --     tool errors while continuing remaining checks, tears down Quint and
 --     Apalache process groups even when interrupted by a signal, requires a non-empty trace for counterexamples, runs each
---     configured mutant by parsing its single-property header, copying
+--     configured mutant by parsing its single-property header (validating the
+--     property against the logical instance's full invariant list), copying
 --     project specs to a temporary directory outside the project, applying the
 --     patch behind a seam, running `quint verify` with only that named property as
 --     `--invariant` (no canary or witness checks), removing the temporary
@@ -90,17 +96,19 @@
 --   - Split CI verification (`smolquint verify --part N/M --receipt <path>`
 --     and `smolquint verify join <receipt>...`): builds one canonical,
 --     cross-machine deterministic check plan covering every configured
---     instance, canary, witness, and mutant check, partitions it deterministically
+--     instance (expanded into `pass_shards` round-robin shard checks when
+--     `pass_shards > 1`), canary, witness, and mutant check, partitions it deterministically
 --     across `1/M .. M/M`, runs only the checks assigned to `N/M` (allowing
 --     empty parts when `N` exceeds the check count without downloading tools),
---     writes a versioned JSON receipt naming the checks run, their outcomes,
+--     writes a versioned JSON receipt (schema version 1) naming the checks run, their outcomes,
 --     the part `N/M`, the platform, the SHA-256 hash of the effective verify
 --     config, and the SHA-256 hash and tool versions of the shipped pin set
 --     (writing receipts even when a check fails with a violation or tool error,
 --     and failing with exit 3 if receipt output fails), and provides a
 --     read-only offline join step (`smolquint verify join`) that validates
 --     every receipt against the current effective config and shipped pin set
---     and fails on unreadable/malformed/tampered receipts, config or pin-set
+--     (verifying each instance shard check's recorded invariants against its
+--     planned shard subset) and fails on unreadable/malformed/tampered receipts, config or pin-set
 --     mismatches, missing/duplicate/inconsistent parts, wrong-part checks,
 --     missing/duplicate/unexpected checks, or failed checks (exiting 0 when
 --     every expected check ran once and held, 1 when all receipts are complete
@@ -142,7 +150,8 @@
 --     no user-level Quint state leaks in.
 --   verify instance: an explicitly declared model-checking target in
 --     `smolquint.toml` naming its spec, main module, init, step, max steps,
---     invariants, required canary invariant, and optional witness observations.
+--     invariants, optional pass_shards (default 1), required canary invariant,
+--     and optional witness observations.
 --   canary: an explicitly declared Quint invariant on a verify instance that
 --     must fail with a verified counterexample and non-empty trace to prove the
 --     instance is not vacuous.
@@ -173,8 +182,8 @@
 -- Black box functions (pure): installed_version, format_version_line,
 -- starter_spec_path, shipped_quint_pin, shipped_evaluator_pin,
 -- shipped_jre_pin, shipped_apalache_pin, verify_sha256, host_matches_platform,
--- tool_cache_state, instance_check_id, canary_check_id, witness_check_id,
--- mutant_check_id, allocate_free_port, allocate_canary_port,
+-- tool_cache_state, instance_check_id, instance_pass_shards, canary_check_id,
+-- witness_check_id, mutant_check_id, allocate_free_port, allocate_canary_port,
 -- allocate_witness_port, classify_instance_outcome, classify_canary_outcome,
 -- classify_witness_outcome, classify_mutant_outcome, effective_config_hash,
 -- shipped_pin_set_hash, select_verify_part.
@@ -349,11 +358,19 @@ entity VerifyInstance {
     step_action: String
     max_steps: Integer
     invariants: Set<String>
+    pass_shards: Integer
     canary: String
-    expected_raw_status: VerifyRawStatus
     expected_canary_raw_status: VerifyRawStatus
     canary_has_trace: Boolean
+    shards: Set<VerifyPassShard>
     witnesses: Set<VerifyWitness>
+}
+
+-- One planned invariant pass shard of a verify instance.
+entity VerifyPassShard {
+    check_id: String
+    invariants: Set<String>
+    expected_raw_status: VerifyRawStatus
 }
 
 -- An explicitly configured witness observation on a verify instance.
@@ -485,6 +502,7 @@ entity VerifyCheckResult {
     check_id: String
     kind: VerifyCheckKind
     instance: VerifyInstance
+    invariants: Set<String>
     outcome: VerifyCheckOutcome
     raw_status: VerifyRawStatus
     port: Integer
@@ -633,6 +651,11 @@ rule InitProject {
         expected_outcome: passed,
         failed_test_names: {}
     )
+    ensures: starter_shard = VerifyPassShard.created(
+        check_id: instance_check_id("counter_non_negative"),
+        invariants: {"non_negative"},
+        expected_raw_status: ok
+    )
     ensures: starter_witness = VerifyWitness.created(
         name: "reached_three",
         expected_raw_status: observed,
@@ -647,10 +670,11 @@ rule InitProject {
         step_action: "step",
         max_steps: 5,
         invariants: {"non_negative"},
+        pass_shards: 1,
         canary: "canary_counter_moves",
-        expected_raw_status: ok,
         expected_canary_raw_status: violation,
         canary_has_trace: true,
+        shards: {starter_shard},
         witnesses: {starter_witness}
     )
     ensures: project.specs = {starter}
@@ -1492,10 +1516,11 @@ rule VerifyFailsOnInvalidOrEmptyConfig {
         -- `smolquint.toml` is missing/invalid, `[verify]` contains invalid or
         -- unknown fields, an instance lacks `name`, `spec`, `main`, `init`,
         -- `step`, `max_steps`, non-empty `invariants`, or `canary`, `canary`
-        -- overlaps `invariants`, `witnesses` contains duplicates or invalid
-        -- entries, any Quint symbol is a literal/keyword/expression rather
-        -- than a Quint identifier (or `::`-qualified identifier), or no verify
-        -- instances are configured.
+        -- overlaps `invariants`, `pass_shards` is not an integer (including
+        -- booleans) or falls outside `1..len(invariants)`, `witnesses`
+        -- contains duplicates or invalid entries, any Quint symbol is a
+        -- literal/keyword/expression rather than a Quint identifier (or
+        -- `::`-qualified identifier), or no verify instances are configured.
 }
 
 rule VerifyFailsOnMissingSpec {
@@ -1614,7 +1639,7 @@ rule VerifyPassesWhenAllInstancesHold {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) = held
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) = held)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = held
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = held)
     ensures: inv = VerifyInvocation.created(
@@ -1625,16 +1650,18 @@ rule VerifyPassesWhenAllInstancesHold {
     )
     ensures:
         for inst in project.verify_instances:
-            VerifyCheckResult.created(
-                invocation: inv,
-                check_id: instance_check_id(inst.name),
-                kind: instance,
-                instance: inst,
-                outcome: held,
-                raw_status: inst.expected_raw_status,
-                port: allocate_free_port(inst),
-                server_stopped: true
-            )
+            for shard in instance_pass_shards(inst):
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: shard.check_id,
+                    kind: instance,
+                    instance: inst,
+                    invariants: shard.invariants,
+                    outcome: held,
+                    raw_status: shard.expected_raw_status,
+                    port: allocate_free_port(shard),
+                    server_stopped: true
+                )
     ensures:
         for inst in project.verify_instances:
             VerifyCheckResult.created(
@@ -1642,6 +1669,7 @@ rule VerifyPassesWhenAllInstancesHold {
                 check_id: canary_check_id(inst.name, inst.canary),
                 kind: canary,
                 instance: inst,
+                invariants: {inst.canary},
                 outcome: held,
                 raw_status: inst.expected_canary_raw_status,
                 port: allocate_canary_port(inst),
@@ -1655,6 +1683,7 @@ rule VerifyPassesWhenAllInstancesHold {
                     check_id: witness_check_id(inst.name, w.name),
                     kind: witness,
                     instance: inst,
+                    invariants: {},
                     outcome: held,
                     raw_status: w.expected_raw_status,
                     port: allocate_witness_port(w),
@@ -1662,10 +1691,15 @@ rule VerifyPassesWhenAllInstancesHold {
                 )
 
     @guidance
-        -- For each configured instance, runs three check kinds independently
-        -- (the instance invariants, its required canary with exactly one
-        -- `--invariant=<canary>`, and each configured witness with
-        -- `--no-invariant --observation=<witness>`). Each check computes one
+        -- For each configured instance, runs three check kinds independently:
+        -- the instance invariants (one `instance:<name>` check when
+        -- `pass_shards = 1`, or `n` disjoint non-empty round-robin shard
+        -- checks in configured order where shard `k` checks
+        -- `invariants[k - 1 :: n]` under `instance:<name>:shard-<k>-of-<n>`
+        -- with `k` zero-padded to the decimal width of `n` when
+        -- `pass_shards = n > 1`), its required canary with
+        -- exactly one `--invariant=<canary>`, and each configured witness with
+        -- `--no-invariant --observation=<witness>`. Each check computes one
         -- shared monotonic deadline (`timeout_seconds`), allocates a fresh
         -- loopback port, starts the pinned `apalache-mc server --port=<port>`
         -- directly (JRE first on `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`,
@@ -1676,7 +1710,7 @@ rule VerifyPassesWhenAllInstancesHold {
         -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
         -- while supervising the owned Apalache server, stops both Quint and
         -- Apalache process groups under separately bounded teardown, and exits
-        -- 0 only when every instance reports `status == "ok"`, every canary
+        -- 0 only when every instance shard reports `status == "ok"`, every canary
         -- reports a verified counterexample violation (`status == "violation"`,
         -- `"found a counterexample"`, non-empty `trace`), and every witness
         -- reports `status == "observed"` with its own name in `reached`.
@@ -1692,11 +1726,11 @@ rule VerifyReportsViolationWithDistinctExitCode {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) != tool_error
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) != tool_error)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) != tool_error
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) != tool_error)
     requires: exists inst in project.verify_instances with (
-        classify_instance_outcome(inst.expected_raw_status) = violated
+        (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = violated)
         or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = violated
         or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = violated)
     )
@@ -1708,16 +1742,18 @@ rule VerifyReportsViolationWithDistinctExitCode {
     )
     ensures:
         for inst in project.verify_instances:
-            VerifyCheckResult.created(
-                invocation: inv,
-                check_id: instance_check_id(inst.name),
-                kind: instance,
-                instance: inst,
-                outcome: classify_instance_outcome(inst.expected_raw_status),
-                raw_status: inst.expected_raw_status,
-                port: allocate_free_port(inst),
-                server_stopped: true
-            )
+            for shard in instance_pass_shards(inst):
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: shard.check_id,
+                    kind: instance,
+                    instance: inst,
+                    invariants: shard.invariants,
+                    outcome: classify_instance_outcome(shard.expected_raw_status),
+                    raw_status: shard.expected_raw_status,
+                    port: allocate_free_port(shard),
+                    server_stopped: true
+                )
     ensures:
         for inst in project.verify_instances:
             VerifyCheckResult.created(
@@ -1725,6 +1761,7 @@ rule VerifyReportsViolationWithDistinctExitCode {
                 check_id: canary_check_id(inst.name, inst.canary),
                 kind: canary,
                 instance: inst,
+                invariants: {inst.canary},
                 outcome: classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace),
                 raw_status: inst.expected_canary_raw_status,
                 port: allocate_canary_port(inst),
@@ -1738,6 +1775,7 @@ rule VerifyReportsViolationWithDistinctExitCode {
                     check_id: witness_check_id(inst.name, w.name),
                     kind: witness,
                     instance: inst,
+                    invariants: {},
                     outcome: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached),
                     raw_status: w.expected_raw_status,
                     port: allocate_witness_port(w),
@@ -1745,12 +1783,12 @@ rule VerifyReportsViolationWithDistinctExitCode {
                 )
 
     @guidance
-        -- Runs every configured instance, canary, and witness check without
+        -- Runs every configured instance shard, canary, and witness check without
         -- aborting early. Fails with exit 1 (distinct from exit 3 for tool
-        -- errors) when any instance invariant is violated or deadlocked, when
+        -- errors) when any instance shard is violated or deadlocked, when
         -- any canary holds (vacuous instance) or deadlocks instead of finding
         -- a counterexample, or when any witness is not observed or deadlocks,
-        -- naming the exact failing instance, canary, or witness and why.
+        -- naming the exact failing instance or shard, canary, or witness and why.
 }
 
 rule VerifyReportsToolErrorWithDistinctExitCode {
@@ -1763,7 +1801,7 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: exists inst in project.verify_instances with (
-        classify_instance_outcome(inst.expected_raw_status) = tool_error
+        (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = tool_error)
         or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = tool_error
         or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = tool_error)
     )
@@ -1775,16 +1813,18 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
     )
     ensures:
         for inst in project.verify_instances:
-            VerifyCheckResult.created(
-                invocation: inv,
-                check_id: instance_check_id(inst.name),
-                kind: instance,
-                instance: inst,
-                outcome: classify_instance_outcome(inst.expected_raw_status),
-                raw_status: inst.expected_raw_status,
-                port: allocate_free_port(inst),
-                server_stopped: true
-            )
+            for shard in instance_pass_shards(inst):
+                VerifyCheckResult.created(
+                    invocation: inv,
+                    check_id: shard.check_id,
+                    kind: instance,
+                    instance: inst,
+                    invariants: shard.invariants,
+                    outcome: classify_instance_outcome(shard.expected_raw_status),
+                    raw_status: shard.expected_raw_status,
+                    port: allocate_free_port(shard),
+                    server_stopped: true
+                )
     ensures:
         for inst in project.verify_instances:
             VerifyCheckResult.created(
@@ -1792,6 +1832,7 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                 check_id: canary_check_id(inst.name, inst.canary),
                 kind: canary,
                 instance: inst,
+                invariants: {inst.canary},
                 outcome: classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace),
                 raw_status: inst.expected_canary_raw_status,
                 port: allocate_canary_port(inst),
@@ -1805,6 +1846,7 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                     check_id: witness_check_id(inst.name, w.name),
                     kind: witness,
                     instance: inst,
+                    invariants: {},
                     outcome: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached),
                     raw_status: w.expected_raw_status,
                     port: allocate_witness_port(w),
@@ -1856,7 +1898,7 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) = held
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) = held)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = held
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = held)
     requires: for m in project.verify_mutants: m.expected_raw_status = violation and m.expected_has_trace
@@ -1908,14 +1950,14 @@ rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) != tool_error
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) != tool_error)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) != tool_error
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) != tool_error)
     requires: for m in project.verify_mutants: classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) != tool_error
     requires:
         (exists m in project.verify_mutants with classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = violated)
         or (exists inst in project.verify_instances with (
-            classify_instance_outcome(inst.expected_raw_status) = violated
+            (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = violated)
             or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = violated
             or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = violated)
         ))
@@ -1970,7 +2012,7 @@ rule VerifyMutantReportsHeaderPatchOrToolError {
             or classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = tool_error
         ))
         or (exists inst in project.verify_instances with (
-            classify_instance_outcome(inst.expected_raw_status) = tool_error
+            (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = tool_error)
             or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = tool_error
             or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = tool_error)
         ))
@@ -2531,7 +2573,24 @@ invariant VerifyMutantHeldRequiresVerifiedViolationWithTrace {
 
 invariant VerifyInstancesExplicitlyConfigured {
     for inst in VerifyInstances:
-        inst.max_steps >= 0 and inst.invariants.count > 0 and not (inst.canary in inst.invariants)
+        inst.max_steps >= 0
+        and inst.invariants.count > 0
+        and inst.pass_shards >= 1
+        and inst.pass_shards <= inst.invariants.count
+        and not (inst.canary in inst.invariants)
+}
+
+invariant InstancePassShardsContract {
+    for inst in VerifyInstances:
+        instance_pass_shards(inst) = inst.shards
+        and instance_pass_shards(inst).count = inst.pass_shards
+        and (for shard in instance_pass_shards(inst): shard.invariants.count > 0)
+        and (
+            inst.pass_shards = 1 implies
+                for shard in instance_pass_shards(inst):
+                    shard.check_id = instance_check_id(inst.name)
+                    and shard.invariants = inst.invariants
+        )
 }
 
 invariant SupportedInstallRoutes {
@@ -2688,10 +2747,11 @@ surface CliCommands {
         -- `smolquint verify` reads verification instances exclusively from
         -- explicit `[[verify.instances]]` entries in `smolquint.toml` (each
         -- naming its `name`, `spec`, `main`, `init`, `step`, `max_steps`,
-        -- `invariants`, required `canary` distinct from `invariants`, and
-        -- optional `witnesses` as valid Quint identifiers or qualified names,
-        -- rejecting literals and expressions) without relying on naming
-        -- conventions.
+        -- `invariants`, optional integer `pass_shards` defaulting to 1 with
+        -- `1 <= pass_shards <= len(invariants)`, required `canary` distinct
+        -- from `invariants`, and optional `witnesses` as valid Quint
+        -- identifiers or qualified names, rejecting literals and expressions)
+        -- without relying on naming conventions.
 
     @guarantee VerifyPerRunPortAndTeardown
         -- Each verify check (instance, canary, or witness) uses one shared
@@ -2770,40 +2830,52 @@ surface CliCommands {
         -- and `schema_version`); otherwise it refuses with exit 3 and leaves
         -- the file untouched. After config preflight and BEFORE running any
         -- check, `smolquint` captures the pre-run `config_hash` (SHA-256 of
-        -- the normalized effective verify config plus a mapping from each
-        -- configured or discovered relative path — specs, transitive Quint
-        -- imports discovered while stripping comments only outside string
-        -- literals, and mutant patches — to its content SHA-256) and
-        -- `pin_set_hash` (SHA-256 of the full shipped pin set). It
-        -- deterministically partitions all configured instance, canary,
-        -- witness, and mutant checks across machines (independent of OS,
-        -- checkout path, TOML order, or Python hash seed), runs only the
-        -- checks assigned to part `N/M` (allowing empty parts cleanly without
+        -- the normalized effective verify config — omitting `pass_shards` and
+        -- sorting `invariants` when `pass_shards = 1` so unsharded hashes are
+        -- unchanged, and including `pass_shards` plus the ordered `invariants`
+        -- list when `pass_shards > 1` so shard count or membership changes
+        -- invalidate the hash — plus a mapping from each configured or
+        -- discovered relative path — specs, transitive Quint imports
+        -- discovered while stripping comments only outside string literals,
+        -- and mutant patches — to its content SHA-256) and `pin_set_hash`
+        -- (SHA-256 of the full shipped pin set). It deterministically
+        -- partitions all configured instance (expanded into `n` round-robin
+        -- shard checks `invariants[k - 1 :: n]` with IDs
+        -- `instance:<name>:shard-<k>-of-<n>`, `k` zero-padded to `len(str(n))`,
+        -- when `pass_shards = n > 1`, or a single `instance:<name>` check
+        -- when `pass_shards = 1`), canary, witness, and mutant checks across
+        -- machines (independent of OS, checkout path, TOML order for
+        -- unsharded instances, or Python hash seed), runs only the checks
+        -- assigned to part `N/M` (allowing empty parts cleanly without
         -- downloading tools), records `witness_reached` on witnesses, writes a
-        -- versioned JSON receipt atomically (temp file in the same directory
-        -- plus `os.replace`, and only once every check has finished) carrying `format`,
-        -- `schema_version`, `smolquint_version`, `part`, `platform`, the
-        -- pre-run `config_hash`, `pin_set_hash` and `pin_set` versions, every
-        -- check result, and overall `outcome` (even on violation or tool
-        -- error), and exits 0 (held), 1 (violated), 2 (usage error such as bad
-        -- `--part` or missing `--receipt`), or 3 (tool, config, install,
-        -- interruption, or receipt-write error).
+        -- versioned JSON receipt (`schema_version = 1`) atomically (temp file
+        -- in the same directory plus `os.replace`, and only once every check
+        -- has finished) carrying `format`, `schema_version`,
+        -- `smolquint_version`, `part`, `platform`, the pre-run `config_hash`,
+        -- `pin_set_hash` and `pin_set` versions, every check result (with each
+        -- shard's own `invariants` subset), and overall `outcome` (even on
+        -- violation or tool error), and exits 0 (held), 1 (violated), 2 (usage
+        -- error such as bad `--part` or missing `--receipt`), or 3 (tool,
+        -- config, install, interruption, or receipt-write error).
         -- `smolquint verify join <receipt>...` runs offline and read-only
         -- (`SIGINT`, `SIGTERM`, and `SIGHUP` exit 3), treats deeply nested or malformed JSON
         -- (`JSONDecodeError`, `RecursionError`, `ValueError`, non-standard
         -- JSON constants) as receipt errors with exit 3, re-derives every
         -- check's outcome from its raw fields via the verify/mutant
         -- classifiers (including `witness_reached` and `returncode`), verifies
-        -- every mutant's `target` against its patch header in the current
-        -- checkout (`parse_mutant_header`), requires every receipt's
+        -- every instance check's recorded `invariants` against its planned
+        -- shard subset and every mutant's `target` against its patch header in
+        -- the current checkout (`parse_mutant_header`) and the logical
+        -- instance's full invariant list, requires every receipt's
         -- `smolquint_version`, `config_hash`, `pin_set_hash`, and `pin_set`
         -- versions to agree with each other and the running checkout/release,
         -- checks part completeness/uniqueness and part-to-check assignment,
-        -- and exits 0 only when every part `1..M` and every expected check ran
-        -- once and held, 1 when complete and consistent with violations and
-        -- zero tool errors, and 3 on any missing, duplicated, unexpected,
-        -- malformed, inconsistent, mismatched, interrupted, or tool-errored
-        -- check or receipt.
+        -- and exits 0 only when every part `1..M` and every expected check
+        -- (including every shard of every sharded instance) ran once and held,
+        -- 1 when complete and consistent with violations and zero tool errors,
+        -- and 3 on any missing, duplicated, unexpected, malformed,
+        -- inconsistent, mismatched, interrupted, or tool-errored check or
+        -- receipt.
 
     @guarantee DoctorReadOnlyReport
         -- `smolquint doctor` is read-only (never downloads or modifies files,
@@ -2945,6 +3017,7 @@ surface VerifyCheckOutput {
         result.check_id
         result.kind
         result.instance
+        result.invariants
         result.outcome
         result.raw_status
         result.port
@@ -2964,6 +3037,7 @@ surface VerifyInstanceView {
         instance.step_action
         instance.max_steps
         instance.invariants
+        instance.pass_shards
         instance.canary
         instance.witnesses
 }
