@@ -2059,8 +2059,8 @@ rule VerifyFailsOnMutantPreflight {
         -- `///` doc comments, declaration order, constant overrides of an
         -- import/instance, state `var`s, `typedef`s, and local shadowed
         -- bindings). All mutants finish preflight; if any fail, each failed
-        -- stderr as `TOOL_ERROR <label> in <dur>` with its reason indented,
-        -- followed by
+        -- mutant prints in config order on stderr as
+        -- `TOOL_ERROR <label> in <dur>` with its reason indented, followed by
         -- `Error: <K> of <N> mutant(s) failed preflight; no checks were run.`,
         -- and exits 3 with zero Apalache checks, no `Wrote receipt` line, no
         -- summary, and no receipt. Preflight tasks do not enter
