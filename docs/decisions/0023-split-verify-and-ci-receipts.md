@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted — extended by [decision 0027](0027-instance-pass-sharding.md): instances with `pass_shards > 1` expand into `pass_shards` round-robin checks in `plan_verify_checks`, include `pass_shards` and ordered `invariants` in `config_hash`, and match each check's `invariants` against its planned shard subset in `verify join`
 
 ## Context
 
