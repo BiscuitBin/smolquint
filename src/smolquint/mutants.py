@@ -2,9 +2,9 @@
 """Mutant check runner, patch header parser, and unified-diff patch seam (decisions 0022, 0026)."""
 
 import contextlib
+import hashlib
 import os
 import re
-import shutil
 import tempfile
 import time
 from collections import deque
@@ -22,6 +22,11 @@ from smolquint.config import (
 )
 from smolquint.errors import MutantHeaderError, PatchApplyError
 from smolquint.process import PortAllocator, ProcessRunner
+from smolquint.quint import (
+    DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
+    QuintToolchain,
+    typecheck_spec,
+)
 from smolquint.verify import (
     QuintVerifyStatus,
     VerifyCheckKind,
@@ -674,6 +679,7 @@ class _MutantSnapshot:
     copy_root: Path
     canonical_entry: Path
     allowed_targets: frozenset[Path]
+    original_digests: tuple[tuple[Path, bytes], ...] = ()
 
 
 def _strip_quint_comments(source_text: str) -> str:
@@ -828,8 +834,9 @@ def _copy_allowed_specs(
     resolved_copy: Path,
     *,
     allowed_targets: frozenset[Path],
-) -> None:
-    """Copy each allowed spec into `resolved_copy`, checking containment before writing."""
+) -> tuple[tuple[Path, bytes], ...]:
+    """Copy each allowed spec into `resolved_copy` and return `(rel_path, sha256_digest)` pairs."""
+    digests: list[tuple[Path, bytes]] = []
     for canonical_rel in sorted(allowed_targets):
         if canonical_rel.is_absolute() or ".." in canonical_rel.parts:
             msg = f"Canonical spec path {canonical_rel.as_posix()!r} escapes temporary copy root."
@@ -840,7 +847,18 @@ def _copy_allowed_specs(
             msg = f"Destination path {dst} escapes temporary copy root {resolved_copy}."
             raise _CopySetupError(msg)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(resolved_project / canonical_rel, dst)
+        raw_bytes = (resolved_project / canonical_rel).read_bytes()
+        dst.write_bytes(raw_bytes)
+        digests.append((canonical_rel, hashlib.sha256(raw_bytes).digest()))
+    return tuple(digests)
+
+
+def _snapshot_changed(snapshot: _MutantSnapshot) -> bool:
+    """Return True iff applying the mutant patch modified at least one copied spec file."""
+    return any(
+        hashlib.sha256((snapshot.copy_root / rel).read_bytes()).digest() != original_digest
+        for rel, original_digest in snapshot.original_digests
+    )
 
 
 def _ensure_copy_outside_project(resolved_copy: Path, resolved_project: Path) -> None:
@@ -879,7 +897,7 @@ def _mutant_spec_copy(
         resolved_copy = Path(temp_dir.name).resolve()
         _ensure_copy_outside_project(resolved_copy, resolved_project)
         try:
-            _copy_allowed_specs(
+            original_digests = _copy_allowed_specs(
                 resolved_project,
                 resolved_copy,
                 allowed_targets=allowed_targets,
@@ -890,6 +908,7 @@ def _mutant_spec_copy(
             copy_root=resolved_copy,
             canonical_entry=canonical_entry,
             allowed_targets=allowed_targets,
+            original_digests=original_digests,
         )
     except BaseException:
         in_exception = True
@@ -971,6 +990,219 @@ def _read_and_validate_mutant_patch(
     return patch_text, property_name
 
 
+def _apply_patch_to_snapshot(  # noqa: PLR0913  Explicit mutant, snapshot, and applier seam.
+    *,
+    patch_applier: PatchApplier,
+    patch_text: str,
+    snapshot: _MutantSnapshot,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    property_name: str,
+) -> VerifyCheckResult | None:
+    """Apply `patch_text` inside `snapshot`, returning a `TOOL_ERROR` result on failure."""
+    try:
+        patch_applier.apply(
+            patch_text=patch_text,
+            target_root=snapshot.copy_root,
+            patch_path=mutant.patch,
+            allowed_targets=snapshot.allowed_targets,
+        )
+    except PatchApplyError as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
+        )
+    return None
+
+
+def _as_quint_toolchain(toolchain: VerifyToolchain | QuintToolchain) -> QuintToolchain:
+    """Return the Quint-only toolchain view needed for static `typecheck` and `parse` checks."""
+    if isinstance(toolchain, QuintToolchain):
+        return toolchain
+    return QuintToolchain(binary=toolchain.quint_binary, quint_home=toolchain.quint_home)
+
+
+async def _typecheck_mutant_snapshot(  # noqa: PLR0913  Explicit seams and mutant metadata.
+    *,
+    toolchain: QuintToolchain,
+    snapshot: _MutantSnapshot,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    property_name: str,
+    runner: ProcessRunner,
+) -> VerifyCheckResult | None:
+    """Typecheck the patched spec inside `snapshot`, returning a `TOOL_ERROR` on failure."""
+    tc_timeout = min(mutant.timeout_seconds, DEFAULT_TYPECHECK_TIMEOUT_SECONDS)
+    tc_result = await typecheck_spec(
+        toolchain=toolchain,
+        project_root=snapshot.copy_root,
+        spec_relpath=snapshot.canonical_entry,
+        runner=runner,
+        timeout_seconds=tc_timeout,
+    )
+    if tc_result.passed:
+        return None
+    detail = (
+        f"mutant typecheck failed ({mutant.patch.as_posix()}): {tc_result.error}"
+        if tc_result.error
+        else (
+            f"mutant patch {mutant.patch.as_posix()!r} failed quint typecheck "
+            f"(exit {tc_result.returncode})"
+        )
+    )
+    return replace(
+        _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=detail,
+        ),
+        returncode=tc_result.returncode,
+        stdout=tc_result.stdout,
+        stderr=tc_result.stderr,
+    )
+
+
+@dataclass(frozen=True)
+class MutantPreflightResult:
+    """Outcome of static preflight validation for one configured mutant."""
+
+    check_id: str
+    instance: VerifyInstanceConfig
+    mutant: VerifyMutantConfig
+    property_name: str | None = None
+    error: VerifyCheckResult | None = None
+
+    @property
+    def passed(self) -> bool:
+        """Return True iff the mutant passed static preflight."""
+        return self.error is None
+
+
+async def _preflight_mutant_body(  # noqa: PLR0913  Explicit injected seams match `preflight_mutant`.
+    *,
+    check_id: str,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    runner: ProcessRunner,
+    patch_applier: PatchApplier,
+    configured_specs: tuple[Path, ...],
+) -> MutantPreflightResult:
+    """Validate header, membership, patch application, non-empty diff, and typecheck."""
+    loaded = _read_and_validate_mutant_patch(
+        project_root=project_root,
+        instance=instance,
+        mutant=mutant,
+    )
+    if isinstance(loaded, VerifyCheckResult):
+        return MutantPreflightResult(
+            check_id=check_id,
+            instance=instance,
+            mutant=mutant,
+            property_name=loaded.target,
+            error=loaded,
+        )
+    patch_text, property_name = loaded
+
+    error: VerifyCheckResult | None = None
+    try:
+        with _mutant_spec_copy(
+            project_root,
+            entry_spec=instance.spec,
+            configured_specs=configured_specs,
+        ) as snapshot:
+            error = _apply_patch_to_snapshot(
+                patch_applier=patch_applier,
+                patch_text=patch_text,
+                snapshot=snapshot,
+                instance=instance,
+                mutant=mutant,
+                property_name=property_name,
+            )
+            if error is None and not _snapshot_changed(snapshot):
+                error = _make_mutant_error(
+                    instance=instance,
+                    mutant=mutant,
+                    target=property_name,
+                    detail=(
+                        f"mutant patch {mutant.patch.as_posix()!r} made no changes "
+                        "to the copied spec files (no-op patch)"
+                    ),
+                )
+            if error is None:
+                error = await _typecheck_mutant_snapshot(
+                    toolchain=toolchain,
+                    snapshot=snapshot,
+                    instance=instance,
+                    mutant=mutant,
+                    property_name=property_name,
+                    runner=runner,
+                )
+    except _CopySetupError as exc:
+        error = _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"tool error: temporary spec copy setup failed: {exc}",
+        )
+    except _CopyCleanupError as exc:
+        error = _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"tool error: {exc}",
+        )
+
+    return MutantPreflightResult(
+        check_id=check_id,
+        instance=instance,
+        mutant=mutant,
+        property_name=property_name,
+        error=error,
+    )
+
+
+async def preflight_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_mutant`.
+    *,
+    toolchain: VerifyToolchain | QuintToolchain,
+    project_root: Path,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    runner: ProcessRunner,
+    patch_applier: PatchApplier,
+    configured_specs: tuple[Path, ...] = (),
+    command_ctx: CommandContext | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> MutantPreflightResult:
+    """Run static preflight checks for one mutant without modifying project files."""
+    check_id = mutant_check_id(instance.name, mutant.name)
+    ctx_cm = (
+        command_ctx.check_context(check_id)
+        if command_ctx is not None
+        else contextlib.nullcontext()
+    )
+    with ctx_cm:
+        started_at = clock()
+        result = await _preflight_mutant_body(
+            check_id=check_id,
+            toolchain=_as_quint_toolchain(toolchain),
+            project_root=project_root,
+            instance=instance,
+            mutant=mutant,
+            runner=runner,
+            patch_applier=patch_applier,
+            configured_specs=configured_specs,
+        )
+        if result.error is not None:
+            elapsed = round(max(0.0, clock() - started_at), 3)
+            return replace(result, error=replace(result.error, duration_seconds=elapsed))
+        return result
+
+
 async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `verify_mutant`.
     *,
     check_id: str,
@@ -1001,20 +1233,16 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
             entry_spec=instance.spec,
             configured_specs=configured_specs,
         ) as snapshot:
-            try:
-                patch_applier.apply(
-                    patch_text=patch_text,
-                    target_root=snapshot.copy_root,
-                    patch_path=mutant.patch,
-                    allowed_targets=snapshot.allowed_targets,
-                )
-            except PatchApplyError as exc:
-                return _make_mutant_error(
-                    instance=instance,
-                    mutant=mutant,
-                    target=property_name,
-                    detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
-                )
+            apply_error = _apply_patch_to_snapshot(
+                patch_applier=patch_applier,
+                patch_text=patch_text,
+                snapshot=snapshot,
+                instance=instance,
+                mutant=mutant,
+                property_name=property_name,
+            )
+            if apply_error is not None:
+                return apply_error
 
             single_prop_instance = replace(
                 instance,
