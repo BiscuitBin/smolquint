@@ -97,7 +97,12 @@
 --     patch behind a seam, running `quint verify` with only that named property as
 --     `--invariant` (no canary or witness checks), removing the temporary
 --     copy even on failure or `SIGTERM`, and passing the mutant only on a
---     verified violation with a non-empty trace, reports which instance,
+--     verified violation with a non-empty trace, measures each check's
+--     elapsed duration in seconds with a monotonic clock (0.0 for skipped
+--     checks), streams each completed check result immediately upon
+--     completion (so on `SIGINT`, `SIGTERM`, or `SIGHUP`, already-completed
+--     checks have been reported before the cancellation message prints),
+--     reports which instance,
 --     canary, witness, or mutant failed and why, and distinguishes violations
 --     (exit 1) from tool/config/install/patch/header errors (exit 3; skipped
 --     checks contribute nothing to the overall outcome or exit code).
@@ -1636,11 +1641,12 @@ rule VerifyStopsServerOnInterruption {
     )
 
     @guidance
-        -- The first `SIGINT`, `SIGTERM`, or `SIGHUP` cancels the command. The
-        -- Quint and Apalache process groups are stopped before temporary
-        -- directories are removed, further signals cannot cut that short, and
-        -- the signal and active `check_id` (when a check is running) are
-        -- reported to stderr with exit code 3.
+        -- The first `SIGINT`, `SIGTERM`, or `SIGHUP` cancels the command. Any
+        -- check that completed before the signal arrived has already been
+        -- emitted to stdout/stderr. The Quint and Apalache process groups are
+        -- stopped before temporary directories are removed, further signals
+        -- cannot cut that short, and the signal and active `check_id` (when a
+        -- check is running) are reported to stderr with exit code 3.
 }
 
 rule VerifyPassesWhenAllInstancesHold {
@@ -2859,15 +2865,21 @@ surface CliCommands {
         -- that instance's pass and every pass shard running later in the same
         -- process are skipped (`outcome = skipped`, `raw_status = null`,
         -- `returncode = null`, `port = null`, `attempts = 0`,
-        -- `has_trace = false`, `detail` naming the canary and its outcome),
-        -- while witnesses and mutants still run. Results are classified from
-        -- Quint's exit code paired with `--out` JSON, reported through a
-        -- uniform check-kind result model naming which canary, instance, or
-        -- witness failed (or was skipped) and why, and exit 0 when all checks
-        -- hold, 1 when violations occur with no tool errors, and 3 on any tool,
-        -- config, install, setup, or interruption error (reserving 2 for CLI
-        -- usage errors; skipped checks contribute nothing to overall outcome or
-        -- exit code, and summary lines append `, N skipped` only when `N > 0`).
+        -- `has_trace = false`, `duration_seconds = 0.0`, `detail` naming the
+        -- canary and its outcome), while witnesses and mutants still run.
+        -- Each executed check records its non-negative elapsed duration in
+        -- seconds (`duration_seconds`, measured with a monotonic clock) on
+        -- `VerifyCheckResult` (and in `to_dict()`). Results are classified from
+        -- Quint's exit code paired with `--out` JSON, streamed immediately upon
+        -- each check's completion before the next check starts (routing `HELD`
+        -- lines to stdout and `VIOLATED`/`TOOL_ERROR`/`SKIPPED` lines plus
+        -- details to stderr) through a uniform check-kind result model naming
+        -- which canary, instance, or witness failed (or was skipped) and why,
+        -- and exit 0 when all checks hold, 1 when violations occur with no tool
+        -- errors, and 3 on any tool, config, install, setup, or interruption
+        -- error (reserving 2 for CLI usage errors; skipped checks contribute
+        -- nothing to overall outcome or exit code, and summary lines append
+        -- `, N skipped` only when `N > 0`).
 
     @guarantee VerifyMutantChecks
         -- `smolquint verify` reads optional `[[verify.mutants]]` entries from
@@ -3004,7 +3016,9 @@ surface CliCommands {
     @guarantee InterruptionsAreReported
         -- `SIGINT`, `SIGTERM`, and `SIGHUP` print `Error: <Command> interrupted
         -- by <SIG>[ during <check>].` and exit 3 for `verify` and `verify join`
-        -- or `128 + signal` otherwise. Signals the parent process ignores (as
+        -- or `128 + signal` otherwise. For `verify`, every check that finished
+        -- before the signal arrived has already been printed before the
+        -- interruption message. Signals the parent process ignores (as
         -- `nohup` does) stay ignored, and a signal that arrives after the work
         -- is done may be ignored in favour of the completed result.
 

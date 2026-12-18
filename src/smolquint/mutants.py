@@ -6,8 +6,9 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -982,6 +983,7 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
     patch_applier: PatchApplier,
     configured_specs: tuple[Path, ...],
     command_ctx: CommandContext | None,
+    clock: Callable[[], float],
 ) -> VerifyCheckResult:
     """Execute mutant patch loading, temp snapshot, verification, and outcome classification."""
     loaded = _read_and_validate_mutant_patch(
@@ -1028,6 +1030,7 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
                 runner=runner,
                 port_allocator=port_allocator,
                 command_ctx=command_ctx,
+                clock=clock,
             )
     except _CopySetupError as exc:
         return _make_mutant_error(
@@ -1082,6 +1085,7 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
     patch_applier: PatchApplier,
     configured_specs: tuple[Path, ...] = (),
     command_ctx: CommandContext | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> VerifyCheckResult:
     """Verify one configured mutant patch on a disposable copy of the project specs."""
     check_id = mutant_check_id(instance.name, mutant.name)
@@ -1091,7 +1095,8 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
         else contextlib.nullcontext()
     )
     with ctx_cm:
-        return await _verify_mutant_body(
+        started_at = clock()
+        result = await _verify_mutant_body(
             check_id=check_id,
             toolchain=toolchain,
             project_root=project_root,
@@ -1102,4 +1107,6 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
             patch_applier=patch_applier,
             configured_specs=configured_specs,
             command_ctx=command_ctx,
+            clock=clock,
         )
+        return replace(result, duration_seconds=max(0.0, clock() - started_at))

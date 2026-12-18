@@ -217,19 +217,24 @@ _NON_HELD_PREFIXES: dict[VerifyOutcome, str] = {
 }
 
 
+def _emit_verify_check(item: VerifyCheckResult) -> None:
+    """Print one line for a single verify check, plus indented details if it did not hold."""
+    label = f"{item.check_id} ({item.spec.as_posix()} :: {item.main})"
+    if item.outcome is VerifyOutcome.HELD:
+        typer.echo(f"HELD {label}")
+    else:
+        prefix = _NON_HELD_PREFIXES[item.outcome]
+        typer.echo(f"{prefix} {label}", err=True)
+        details = _format_verify_details(item)
+        if details:
+            for line in details.splitlines():
+                typer.echo(f"  {line}", err=True)
+
+
 def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
     """Print one line per check, plus indented details for checks that did not hold."""
     for item in checks:
-        label = f"{item.check_id} ({item.spec.as_posix()} :: {item.main})"
-        if item.outcome is VerifyOutcome.HELD:
-            typer.echo(f"HELD {label}")
-        else:
-            prefix = _NON_HELD_PREFIXES[item.outcome]
-            typer.echo(f"{prefix} {label}", err=True)
-            details = _format_verify_details(item)
-            if details:
-                for line in details.splitlines():
-                    typer.echo(f"  {line}", err=True)
+        _emit_verify_check(item)
 
 
 def _emit_verify_report(
@@ -238,8 +243,7 @@ def _emit_verify_report(
     part: VerifyPart | None = None,
     receipt_path: Path | None = None,
 ) -> int:
-    """Print per-check verify results and the summary, and return the exit code."""
-    _emit_verify_checks(report.checks)
+    """Print receipt confirmation and summary after checks have streamed, returning exit code."""
     if receipt_path is not None:
         typer.echo(f"Wrote receipt {receipt_path}")
 
@@ -436,6 +440,7 @@ def verify_command(
             part=parsed_part,
             receipt_path=receipt,
             command_ctx=command_ctx,
+            on_check_complete=_emit_verify_check,
         )
         return _emit_verify_report(report, part=parsed_part, receipt_path=receipt)
 

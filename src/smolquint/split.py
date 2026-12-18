@@ -201,7 +201,10 @@ class VerifyReceipt:
             "pin_set_hash": self.pin_set_hash,
             "pin_set": self.pin_set.to_dict(),
             "outcome": self.outcome.value,
-            "checks": [check.to_dict() for check in self.checks],
+            "checks": [
+                {key: value for key, value in check.to_dict().items() if key in _CHECK_KEYS}
+                for check in self.checks
+            ],
         }
 
 
