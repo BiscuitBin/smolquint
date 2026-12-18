@@ -72,15 +72,19 @@
 --     waits until that process owns the TCP listener, retries fresh ports on
 --     bind conflicts under one shared monotonic per-check deadline (keeping
 --     teardown separately bounded), runs `quint verify` against that server in
---     an isolated temporary directory for the instance invariants (or, when
+--     an isolated temporary directory: for each configured instance, first its
+--     canary (single `--invariant=<canary>`, passing only on a verified
+--     violation with a non-empty trace — never on a deadlock, missing trace,
+--     or tool error), then the instance invariants (or, when
 --     `pass_shards = n > 1`, `n` disjoint non-empty round-robin shards in
 --     configured order where shard `k` checks `invariants[k - 1 :: n]` under
 --     `instance:<name>:shard-<k>-of-<n>` with `k` zero-padded to the decimal
---     width of `n`), its canary
---     (single `--invariant=<canary>`, passing only on a verified violation with
---     a non-empty trace — never on a deadlock, missing trace, or tool error),
---     and each configured witness (`--no-invariant --observation=<witness>`,
---     passing only when `status == "observed"` and its own name is in `reached`),
+--     width of `n`), and then each configured witness
+--     (`--no-invariant --observation=<witness>`, passing only when
+--     `status == "observed"` and its own name is in `reached`) — TODO (ticket
+--     20 ruling): record whether a failed canary skips that instance's pass
+--     and shards, how any skipped pass is reported, and how split parts order
+--     canaries before passes,
 --     converts port-allocation or temp-workspace setup errors into per-check
 --     tool errors while continuing remaining checks, tears down Quint and
 --     Apalache process groups even when interrupted by a signal, requires a non-empty trace for counterexamples, runs each
@@ -1691,29 +1695,31 @@ rule VerifyPassesWhenAllInstancesHold {
                 )
 
     @guidance
-        -- For each configured instance, runs three check kinds independently:
-        -- the instance invariants (one `instance:<name>` check when
-        -- `pass_shards = 1`, or `n` disjoint non-empty round-robin shard
-        -- checks in configured order where shard `k` checks
-        -- `invariants[k - 1 :: n]` under `instance:<name>:shard-<k>-of-<n>`
-        -- with `k` zero-padded to the decimal width of `n` when
-        -- `pass_shards = n > 1`), its required canary with
-        -- exactly one `--invariant=<canary>`, and each configured witness with
-        -- `--no-invariant --observation=<witness>`. Each check computes one
-        -- shared monotonic deadline (`timeout_seconds`), allocates a fresh
-        -- loopback port, starts the pinned `apalache-mc server --port=<port>`
-        -- directly (JRE first on `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`,
-        -- and the project's managed `QUINT_HOME` in the per-user cache with
+        -- For each configured instance, runs three check kinds independently
+        -- in canary-first order: first its required canary with exactly one
+        -- `--invariant=<canary>`, then the instance invariants (one
+        -- `instance:<name>` check when `pass_shards = 1`, or `n` disjoint
+        -- non-empty round-robin shard checks in configured order where shard
+        -- `k` checks `invariants[k - 1 :: n]` under
+        -- `instance:<name>:shard-<k>-of-<n>` with `k` zero-padded to the
+        -- decimal width of `n` when `pass_shards = n > 1`), and then each
+        -- configured witness with `--no-invariant --observation=<witness>`.
+        -- Each check computes one shared monotonic deadline
+        -- (`timeout_seconds`), allocates a fresh loopback port, starts the
+        -- pinned `apalache-mc server --port=<port>` directly (JRE first on
+        -- `PATH`, dedicated temp `cwd`/`HOME`/`TMPDIR`, and the project's
+        -- managed `QUINT_HOME` in the per-user cache with
         -- `apalache-dist-<version>` linked via `link_into_quint_home`), waits
         -- until that server process group owns the TCP listener, retries
         -- bounded fresh ports on bind conflict while the shared deadline has
         -- time remaining, runs `quint verify --server-endpoint=127.0.0.1:<port>`
         -- while supervising the owned Apalache server, stops both Quint and
         -- Apalache process groups under separately bounded teardown, and exits
-        -- 0 only when every instance shard reports `status == "ok"`, every canary
-        -- reports a verified counterexample violation (`status == "violation"`,
-        -- `"found a counterexample"`, non-empty `trace`), and every witness
-        -- reports `status == "observed"` with its own name in `reached`.
+        -- 0 only when every canary reports a verified counterexample violation
+        -- (`status == "violation"`, `"found a counterexample"`, non-empty
+        -- `trace`), every instance shard reports `status == "ok"`, and every
+        -- witness reports `status == "observed"` with its own name in
+        -- `reached`.
 }
 
 rule VerifyReportsViolationWithDistinctExitCode {
@@ -1783,12 +1789,15 @@ rule VerifyReportsViolationWithDistinctExitCode {
                 )
 
     @guidance
-        -- Runs every configured instance shard, canary, and witness check without
-        -- aborting early. Fails with exit 1 (distinct from exit 3 for tool
-        -- errors) when any instance shard is violated or deadlocked, when
-        -- any canary holds (vacuous instance) or deadlocks instead of finding
-        -- a counterexample, or when any witness is not observed or deadlocks,
-        -- naming the exact failing instance or shard, canary, or witness and why.
+        -- For each instance, executes the canary before the instance pass (and
+        -- before every pass shard), with witnesses after them.
+        -- TODO (ticket 20 ruling): specify whether a failed canary skips that
+        -- instance's pass/shards and how any skipped pass is recorded.
+        -- Fails with exit 1 (distinct from exit 3 for tool errors) when any
+        -- canary holds (vacuous instance) or deadlocks instead of finding a
+        -- counterexample, when any instance shard is violated or deadlocked,
+        -- or when any witness is not observed or deadlocks, naming the exact
+        -- failing canary, instance or shard, or witness and why.
 }
 
 rule VerifyReportsToolErrorWithDistinctExitCode {
@@ -1854,17 +1863,20 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                 )
 
     @guidance
-        -- Runs every configured instance, canary, and witness check without
-        -- aborting early, never counting a tool error in a canary or witness
-        -- run as the expected result. Reports each check's held, violated, or
-        -- tool-error result distinctly (covering setup errors, type/argument
-        -- errors such as missing canary/witness symbols, Apalache failures,
-        -- counterexamples lacking a non-empty trace, `status == "observed"`
-        -- missing the witness's own name from `reached`, unexpected statuses,
-        -- missing/malformed `--out`, timeouts, signal exits, launch errors,
-        -- and exhausted port retries), stops every Apalache server process
-        -- group, and exits 3 so tool errors are never masked as clean
-        -- violations or passing canaries/witnesses.
+        -- For each instance, executes the canary before the instance pass (and
+        -- before every pass shard), with witnesses after them, never counting
+        -- a tool error in a canary or witness run as the expected result.
+        -- TODO (ticket 20 ruling): specify whether a tool-errored canary skips
+        -- that instance's pass/shards and how any skipped pass is recorded.
+        -- Reports each check's held, violated, or tool-error result distinctly
+        -- (covering setup errors, type/argument errors such as missing
+        -- canary/witness symbols, Apalache failures, counterexamples lacking a
+        -- non-empty trace, `status == "observed"` missing the witness's own
+        -- name from `reached`, unexpected statuses, missing/malformed `--out`,
+        -- timeouts, signal exits, launch errors, and exhausted port retries),
+        -- stops every Apalache server process group, and exits 3 so tool
+        -- errors are never masked as clean violations or passing
+        -- canaries/witnesses.
 }
 
 rule VerifyFailsOnMissingMutantPatch {
@@ -2103,7 +2115,13 @@ rule VerifyPartPassesAndWritesReceipt {
         -- when `N` exceeds the check count without downloading tools), records
         -- `witness_reached` on every witness check, writes the versioned JSON
         -- receipt atomically (temp file in the same directory plus
-        -- `os.replace`) carrying that pre-run identity, and exits 0.
+        -- `os.replace`) carrying that pre-run identity, and exits 0. Because a
+        -- canary and its instance pass or pass shards may land in different
+        -- concurrent parts under `--part N/M`, the canary-before-pass ordering
+        -- guarantee holds only within one part.
+        -- TODO (ticket 20 ruling): specify whether split parts get canary-first
+        -- order via plan sort or per-part execution order, and any skipped-pass
+        -- receipt contract if skipping is ruled.
 }
 
 rule VerifyPartReportsViolationAndWritesReceipt {
@@ -2773,18 +2791,21 @@ surface CliCommands {
         -- registration and `SIGKILL` escalation cannot be interrupted.
 
     @guarantee VerifyDistinctViolationAndToolError
-        -- `smolquint verify` runs each canary with a single
-        -- `--invariant=<canary>` (passing only on a verified violation with
-        -- `"found a counterexample"` and a non-empty trace of valid state
-        -- records; never on a deadlock, invalid/missing trace, or tool error)
-        -- and each witness with `--no-invariant --observation=<witness>`
+        -- For each configured instance, `smolquint verify` executes its canary
+        -- with a single `--invariant=<canary>` (passing only on a verified
+        -- violation with `"found a counterexample"` and a non-empty trace of
+        -- valid state records; never on a deadlock, invalid/missing trace, or
+        -- tool error) before its invariant pass (and before every pass shard),
+        -- followed by each witness with `--no-invariant --observation=<witness>`
         -- (passing only when `status == "observed"` and its own name is in
         -- `reached`), classifies results from Quint's exit code paired with
         -- `--out` JSON, reports every check through a uniform check-kind
-        -- result model naming which instance, canary, or witness failed and
+        -- result model naming which canary, instance, or witness failed and
         -- why, and exits 0 when all checks hold, 1 when violations occur with
         -- no tool errors, and 3 on any tool, config, install, setup, or
         -- interruption error (reserving 2 for CLI usage errors).
+        -- TODO (ticket 20 ruling): document failed-canary skip behaviour here
+        -- once ruled.
 
     @guarantee VerifyMutantChecks
         -- `smolquint verify` reads optional `[[verify.mutants]]` entries from
@@ -2847,7 +2868,11 @@ surface CliCommands {
         -- machines (independent of OS, checkout path, TOML order for
         -- unsharded instances, or Python hash seed), runs only the checks
         -- assigned to part `N/M` (allowing empty parts cleanly without
-        -- downloading tools), records `witness_reached` on witnesses, writes a
+        -- downloading tools; because a canary and its instance pass or shards
+        -- may land in different concurrent parts, canary-before-pass ordering
+        -- holds only within one part — TODO (ticket 20 ruling): specify plan
+        -- sort vs. per-part execution order and any skipped-pass receipt
+        -- contract), records `witness_reached` on witnesses, writes a
         -- versioned JSON receipt (`schema_version = 1`) atomically (temp file
         -- in the same directory plus `os.replace`, and only once every check
         -- has finished) carrying `format`, `schema_version`,

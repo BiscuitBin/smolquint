@@ -462,23 +462,25 @@ async def test_unsharded_instance_omitted_and_one_preserve_exact_id_and_run(
     rep_b = await run_verify(proj_one, rt_b)
 
     assert [c.check_id for c in rep_a.checks] == [
-        "instance:alpha",
         "canary:alpha:canary_moves",
+        "instance:alpha",
         "witness:alpha:reached_one",
     ]
     assert [c.check_id for c in rep_b.checks] == [c.check_id for c in rep_a.checks]
-    assert rep_a.checks[0].invariants == ("inv1", "inv2", "inv3", "inv4", "inv5")
-    assert rep_b.checks[0].invariants == rep_a.checks[0].invariants
+    assert rep_a.checks[1].invariants == ("inv1", "inv2", "inv3", "inv4", "inv5")
+    assert rep_b.checks[1].invariants == rep_a.checks[1].invariants
     expected_flag = "inv1,inv2,inv3,inv4,inv5"
-    assert _extract_flag(runner_a.quint_calls[0].argv, "--invariant=") == expected_flag
-    assert _extract_flag(runner_b.quint_calls[0].argv, "--invariant=") == expected_flag
+    assert _extract_flag(runner_a.quint_calls[0].argv, "--invariant=") == "canary_moves"
+    assert _extract_flag(runner_b.quint_calls[0].argv, "--invariant=") == "canary_moves"
+    assert _extract_flag(runner_a.quint_calls[1].argv, "--invariant=") == expected_flag
+    assert _extract_flag(runner_b.quint_calls[1].argv, "--invariant=") == expected_flag
 
 
 @pytest.mark.anyio
-async def test_verify_instance_checks_runs_each_shard_subset_then_canary_and_witnesses(
+async def test_verify_instance_checks_runs_canary_before_each_shard_and_witnesses(
     tmp_path: Path,
 ) -> None:
-    """`verify_instance_checks` runs all `n` shard checks with disjoint invariant subsets."""
+    """`verify_instance_checks` runs canary before all `n` pass shards, then witnesses."""
     project = _make_sharded_project(tmp_path / "proj", shards=3, include_mutants=False)
     inst = load_config(project).verify.instances[0]
     expected_shards = instance_pass_shards(inst)
@@ -498,7 +500,9 @@ async def test_verify_instance_checks_runs_each_shard_subset_then_canary_and_wit
     )
 
     assert len(results) == EXPECTED_FIVE_CHECKS
-    shard_results = results[:EXPECTED_THREE_SHARDS]
+    assert results[0].kind is VerifyCheckKind.CANARY
+    assert results[0].check_id == "canary:alpha:canary_moves"
+    shard_results = results[1 : 1 + EXPECTED_THREE_SHARDS]
     assert [r.check_id for r in shard_results] == [
         "instance:alpha:shard-1-of-3",
         "instance:alpha:shard-2-of-3",
@@ -511,12 +515,13 @@ async def test_verify_instance_checks_runs_each_shard_subset_then_canary_and_wit
     ]
     assert all(r.kind is VerifyCheckKind.INSTANCE and r.instance == "alpha" for r in shard_results)
     assert all(r.target is None and r.outcome is VerifyOutcome.HELD for r in shard_results)
+    assert _extract_flag(runner.quint_calls[0].argv, "--invariant=") == "canary_moves"
     assert [
         _extract_flag(call.argv, "--invariant=")
-        for call in runner.quint_calls[:EXPECTED_THREE_SHARDS]
+        for call in runner.quint_calls[1 : 1 + EXPECTED_THREE_SHARDS]
     ] == ["inv1,inv4", "inv2,inv5", "inv3"]
-    assert results[3].kind is VerifyCheckKind.CANARY
     assert results[4].kind is VerifyCheckKind.WITNESS
+    assert _extract_flag(runner.quint_calls[4].argv, "--observation=") == "reached_one"
 
 
 def test_cli_verify_sharded_violation_reports_failing_shard_and_check_counts(

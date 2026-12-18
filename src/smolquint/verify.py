@@ -1040,21 +1040,8 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> tuple[VerifyCheckResult, ...]:
-    """Run the instance pass (or every pass shard), canary, and each witness for one instance."""
+    """Run the canary, instance pass (or every pass shard), and each witness for one instance."""
     results = [
-        await verify_instance(
-            toolchain=toolchain,
-            project_root=project_root,
-            instance=instance,
-            runner=runner,
-            port_allocator=port_allocator,
-            check_id=shard.check_id,
-            invariants=shard.invariants,
-            command_ctx=command_ctx,
-        )
-        for shard in instance_pass_shards(instance)
-    ]
-    results.append(
         await verify_canary(
             toolchain=toolchain,
             project_root=project_root,
@@ -1063,6 +1050,21 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
             port_allocator=port_allocator,
             command_ctx=command_ctx,
         )
+    ]
+    results.extend(
+        [
+            await verify_instance(
+                toolchain=toolchain,
+                project_root=project_root,
+                instance=instance,
+                runner=runner,
+                port_allocator=port_allocator,
+                check_id=shard.check_id,
+                invariants=shard.invariants,
+                command_ctx=command_ctx,
+            )
+            for shard in instance_pass_shards(instance)
+        ]
     )
     results.extend(
         [

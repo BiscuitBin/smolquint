@@ -1308,8 +1308,8 @@ async def test_verify_mutant_surviving_or_wrong_property_fails_verify_and_cleans
 
     report = await run_verify(project, runtime)
     assert [check.kind for check in report.checks] == [
-        VerifyCheckKind.INSTANCE,
         VerifyCheckKind.CANARY,
+        VerifyCheckKind.INSTANCE,
         VerifyCheckKind.MUTANT,
     ]
     assert report.checks[0].outcome is VerifyOutcome.HELD
