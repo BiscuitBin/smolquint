@@ -113,7 +113,7 @@ class VerifyCheckResult:
     stderr: str = ""
     has_trace: bool = False
     witness_reached: bool | None = None
-    duration_seconds: float = 0.0
+    duration_seconds: float | None = 0.0
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serializable representation suitable for CI receipts."""
@@ -133,8 +133,33 @@ class VerifyCheckResult:
             "attempts": self.attempts,
             "has_trace": self.has_trace,
             "witness_reached": self.witness_reached,
-            "duration_seconds": self.duration_seconds,
+            "duration_seconds": (
+                None if self.duration_seconds is None else round(float(self.duration_seconds), 3)
+            ),
         }
+
+
+_SECONDS_PER_MINUTE = 60
+_SECONDS_PER_HOUR = 3600
+
+
+def format_duration(seconds: float) -> str:
+    """Format an elapsed duration for verify check lines and summaries (decision 0029).
+
+    Under 60 s: one decimal place (`4.2s`). From 60 s: rounded whole seconds with
+    zero-padded seconds (`1m 05s`, `19m 36s`). From 1 h: zero-padded minutes and
+    seconds (`2h 02m 22s`).
+    """
+    clamped = max(0.0, seconds)
+    if round(clamped, 1) < _SECONDS_PER_MINUTE:
+        return f"{clamped:.1f}s"
+    whole = round(clamped)
+    if whole < _SECONDS_PER_HOUR:
+        minutes, secs = divmod(whole, _SECONDS_PER_MINUTE)
+        return f"{minutes}m {secs:02d}s"
+    hours, remainder = divmod(whole, _SECONDS_PER_HOUR)
+    minutes, secs = divmod(remainder, _SECONDS_PER_MINUTE)
+    return f"{hours}h {minutes:02d}m {secs:02d}s"
 
 
 @dataclass(frozen=True)
@@ -142,6 +167,7 @@ class VerifyReport:
     """Aggregated outcome of `smolquint verify` across all verification checks."""
 
     checks: tuple[VerifyCheckResult, ...]
+    duration_seconds: float = 0.0
 
     @property
     def held_count(self) -> int:
@@ -162,11 +188,6 @@ class VerifyReport:
     def skipped_count(self) -> int:
         """Return the number of checks that were skipped."""
         return sum(1 for item in self.checks if item.outcome is VerifyOutcome.SKIPPED)
-
-    @property
-    def total_duration_seconds(self) -> float:
-        """Return the sum of elapsed durations across all checks in seconds."""
-        return sum(item.duration_seconds for item in self.checks)
 
     @property
     def outcome(self) -> VerifyOutcome:
@@ -861,7 +882,7 @@ async def run_verify_check(  # noqa: PLR0913  Explicit injected seams plus optio
             runner=runner,
             port_allocator=port_allocator,
         )
-        return replace(result, duration_seconds=max(0.0, clock() - started_at))
+        return replace(result, duration_seconds=round(max(0.0, clock() - started_at), 3))
 
 
 async def _run_verify_check_attempts(
@@ -1080,7 +1101,7 @@ def make_skipped_instance_result(
         stderr="",
         has_trace=False,
         witness_reached=None,
-        duration_seconds=0.0,
+        duration_seconds=None,
     )
 
 

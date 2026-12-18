@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import io
 import json
+import re
 import tarfile
 from collections.abc import Callable
 from dataclasses import replace
@@ -556,7 +557,10 @@ def test_cli_verify_sharded_violation_reports_failing_shard_and_check_counts(
     assert "VIOLATED instance:alpha:shard-2-of-3" in res.stderr
     assert "invariants: inv2, inv5" in res.stderr
     assert "inv1" not in res.stderr
-    assert "Verified 5 check(s): 4 held, 1 violated, 0 tool error(s)." in res.stderr
+    assert re.search(
+        r"Verified 5 check\(s\) in \d+\.\ds: 4 held, 1 violated, 0 tool error\(s\)\.",
+        res.stderr,
+    )
 
 
 @pytest.mark.parametrize(

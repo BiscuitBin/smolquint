@@ -3,7 +3,7 @@
 
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from smolquint.cache import ToolCache, ensure_cache_outside_project, resolve_cache_dir
@@ -405,6 +405,7 @@ async def run_verify(  # noqa: PLR0913  Explicit split, receipt, signal, and str
     on_check_complete: Callable[[VerifyCheckResult], None] | None = None,
 ) -> VerifyReport:
     """Validate verify config, cache tools, run all (or one part's) checks, and emit a receipt."""
+    started_at = runtime.clock()
     if part is not None and receipt_path is None:
         msg = "`--part` requires a receipt output path (`--receipt PATH`)."
         raise ReceiptError(msg)
@@ -487,7 +488,7 @@ async def run_verify(  # noqa: PLR0913  Explicit split, receipt, signal, and str
                 report=report,
             ),
         )
-    return report
+    return replace(report, duration_seconds=max(0.0, runtime.clock() - started_at))
 
 
 async def run_verify_join(

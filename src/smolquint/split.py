@@ -4,6 +4,7 @@
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -96,6 +97,7 @@ _CHECK_KEYS = frozenset(
         "attempts",
         "has_trace",
         "witness_reached",
+        "duration_seconds",
     }
 )
 
@@ -201,10 +203,7 @@ class VerifyReceipt:
             "pin_set_hash": self.pin_set_hash,
             "pin_set": self.pin_set.to_dict(),
             "outcome": self.outcome.value,
-            "checks": [
-                {key: value for key, value in check.to_dict().items() if key in _CHECK_KEYS}
-                for check in self.checks
-            ],
+            "checks": [check.to_dict() for check in self.checks],
         }
 
 
@@ -740,6 +739,20 @@ def _require_optional_bool(value: object, *, label: str) -> bool | None:
     return value
 
 
+def _require_optional_duration(value: object, *, label: str) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        msg = f"Invalid {label}: expected a non-negative finite number or null."
+        raise ReceiptError(msg)
+    return float(value)
+
+
 def _require_sha256(value: object, *, label: str) -> str:
     if not isinstance(value, str) or _SHA256_HEX_RE.fullmatch(value) is None:
         msg = f"Invalid {label}: expected a 64-character lowercase SHA-256 hex digest."
@@ -865,6 +878,7 @@ def _validate_skipped_check_shape(check: VerifyCheckResult, *, path: Path) -> No
         (check.attempts != 0, "attempts must be 0"),
         (check.has_trace, "has_trace must be false"),
         (check.witness_reached is not None, "witness_reached must be null"),
+        (check.duration_seconds is not None, "duration_seconds must be null"),
         (check.detail is None or not check.detail.strip(), "detail must be a non-empty string"),
     )
     problems = [reason for invalid, reason in rules if invalid]
@@ -920,6 +934,12 @@ def _validate_check_consistency(check: VerifyCheckResult, *, path: Path) -> None
         msg = (
             f"Inconsistent check {check.check_id!r} in receipt {path}: "
             f"outcome={check.outcome.value!r} requires a non-null raw_status."
+        )
+        raise ReceiptError(msg)
+    if check.duration_seconds is None:
+        msg = (
+            f"Inconsistent check {check.check_id!r} in receipt {path}: "
+            f"outcome={check.outcome.value!r} requires a non-null duration_seconds."
         )
         raise ReceiptError(msg)
     _validate_raw_check_fields(check, raw_status=check.raw_status, path=path)
@@ -995,6 +1015,10 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
         raw["witness_reached"],
         label=f"{label}.witness_reached",
     )
+    duration_seconds = _require_optional_duration(
+        raw["duration_seconds"],
+        label=f"{label}.duration_seconds",
+    )
 
     result = VerifyCheckResult(
         check_id=check_id,
@@ -1012,6 +1036,7 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
         attempts=attempts,
         has_trace=raw_has_trace,
         witness_reached=witness_reached,
+        duration_seconds=duration_seconds,
     )
     _validate_check_consistency(result, path=path)
     return result

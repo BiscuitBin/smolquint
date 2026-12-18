@@ -86,7 +86,8 @@
 --     that instance's pass and every pass shard running later in the same
 --     process (unsplit run or same `--part`) are recorded as `skipped`
 --     (`raw_status = null`, `returncode = null`, `port = null`, `attempts = 0`,
---     `has_trace = false`, `detail` naming the canary and its outcome) without
+--     `has_trace = false`, `duration_seconds = null`, `detail` naming the
+--     canary and its outcome) without
 --     starting Apalache, while witnesses and mutants still run,
 --     converts port-allocation or temp-workspace setup errors into per-check
 --     tool errors while continuing remaining checks, tears down Quint and
@@ -97,11 +98,15 @@
 --     patch behind a seam, running `quint verify` with only that named property as
 --     `--invariant` (no canary or witness checks), removing the temporary
 --     copy even on failure or `SIGTERM`, and passing the mutant only on a
---     verified violation with a non-empty trace, measures each check's
---     elapsed duration in seconds with a monotonic clock (0.0 for skipped
---     checks), streams each completed check result immediately upon
---     completion (so on `SIGINT`, `SIGTERM`, or `SIGHUP`, already-completed
---     checks have been reported before the cancellation message prints),
+--     verified violation with a non-empty trace, measures each executed check's
+--     elapsed duration in seconds with a monotonic clock (3 decimal places;
+--     `null` for skipped checks) and measures total wall-clock duration of the
+--     whole `verify` run (including tool install), streams each completed check
+--     result immediately upon completion (appending ` in <dur>` to `HELD`,
+--     `VIOLATED`, and `TOOL_ERROR` lines, leaving `SKIPPED` lines without a
+--     time, and formatting the summary with total wall-clock elapsed time; on
+--     `SIGINT`, `SIGTERM`, or `SIGHUP`, already-completed checks have been
+--     reported before the cancellation message prints with no summary),
 --     reports which instance,
 --     canary, witness, or mutant failed and why, and distinguishes violations
 --     (exit 1) from tool/config/install/patch/header errors (exit 3; skipped
@@ -116,18 +121,24 @@
 --     selected instance passes while witnesses and mutants keep their relative
 --     order (allowing empty parts when `N` exceeds the check count without
 --     downloading tools; ordering and failed-canary skipping hold only within
---     one part), writes a versioned JSON receipt (schema version 2) naming the
---     checks run (and any skipped instance passes), their outcomes,
+--     one part), streams each check as it completes (printing `Wrote receipt`
+--     between the last check line and the timed summary), writes a versioned
+--     JSON receipt (schema version 2) naming the
+--     checks run (and any skipped instance passes), their outcomes and
+--     `duration_seconds` (`null` on skipped checks),
 --     the part `N/M`, the platform, the SHA-256 hash of the effective verify
 --     config, and the SHA-256 hash and tool versions of the shipped pin set
 --     (writing receipts even when a check fails with a violation or tool error,
 --     and failing with exit 3 if receipt output fails), and provides a
 --     read-only offline join step (`smolquint verify join`) that validates
 --     every receipt against the current effective config and shipped pin set
---     (verifying each instance shard check's recorded invariants against its
---     planned shard subset and rejecting any skipped check unless its kind is
---     `instance` and the same receipt holds that instance's canary with a
---     non-`held` outcome) and fails on unreadable/malformed/tampered receipts, config or pin-set
+--     (requiring `duration_seconds` on every receipt check, verifying each
+--     instance shard check's recorded invariants against its planned shard
+--     subset, rejecting any skipped check unless its kind is `instance` with
+--     `duration_seconds = null` and the same receipt holds that instance's
+--     canary with a non-`held` outcome, printing per-check times from the
+--     receipt on non-skipped check lines, and keeping the join summary
+--     unchanged with no total) and fails on unreadable/malformed/tampered receipts, config or pin-set
 --     mismatches, missing/duplicate/inconsistent parts, wrong-part checks,
 --     missing/duplicate/unexpected checks, or failed checks (exiting 0 when
 --     every expected check ran once and held, 1 when all receipts are complete
@@ -2865,21 +2876,28 @@ surface CliCommands {
         -- that instance's pass and every pass shard running later in the same
         -- process are skipped (`outcome = skipped`, `raw_status = null`,
         -- `returncode = null`, `port = null`, `attempts = 0`,
-        -- `has_trace = false`, `duration_seconds = 0.0`, `detail` naming the
+        -- `has_trace = false`, `duration_seconds = null`, `detail` naming the
         -- canary and its outcome), while witnesses and mutants still run.
         -- Each executed check records its non-negative elapsed duration in
-        -- seconds (`duration_seconds`, measured with a monotonic clock) on
-        -- `VerifyCheckResult` (and in `to_dict()`). Results are classified from
-        -- Quint's exit code paired with `--out` JSON, streamed immediately upon
-        -- each check's completion before the next check starts (routing `HELD`
-        -- lines to stdout and `VIOLATED`/`TOOL_ERROR`/`SKIPPED` lines plus
-        -- details to stderr) through a uniform check-kind result model naming
-        -- which canary, instance, or witness failed (or was skipped) and why,
-        -- and exit 0 when all checks hold, 1 when violations occur with no tool
-        -- errors, and 3 on any tool, config, install, setup, or interruption
-        -- error (reserving 2 for CLI usage errors; skipped checks contribute
-        -- nothing to overall outcome or exit code, and summary lines append
-        -- `, N skipped` only when `N > 0`).
+        -- seconds rounded to 3 decimal places (`duration_seconds`, measured
+        -- with a monotonic clock) on `VerifyCheckResult` (and in `to_dict()`),
+        -- while skipped checks record `duration_seconds = null`. One shared
+        -- duration formatter formats elapsed times under 60 s with one decimal
+        -- (`4.2s`), from 60 s as rounded whole seconds (`1m 05s`, `19m 36s`),
+        -- and from 1 h as zero-padded hours/minutes/seconds (`2h 02m 22s`).
+        -- Results are classified from Quint's exit code paired with `--out`
+        -- JSON, streamed immediately upon each check's completion before the
+        -- next check starts — appending ` in <dur>` after the check label for
+        -- `HELD` (stdout) and `VIOLATED`/`TOOL_ERROR` (stderr, detail lines
+        -- unchanged), while leaving `SKIPPED` lines without a time (stderr) —
+        -- followed by a summary line carrying the whole `verify` run's
+        -- wall-clock duration including tool install (`Verified N check(s) in
+        -- <dur>: ...` or `Verified part N/M (K check(s)) in <dur>: ...`, with
+        -- `, N skipped` appended only when `N > 0`), exiting 0 when all checks
+        -- hold, 1 when violations occur with no tool errors, and 3 on any tool,
+        -- config, install, setup, or interruption error (reserving 2 for CLI
+        -- usage errors; skipped checks contribute nothing to overall outcome or
+        -- exit code).
 
     @guarantee VerifyMutantChecks
         -- `smolquint verify` reads optional `[[verify.mutants]]` entries from
@@ -2922,9 +2940,10 @@ surface CliCommands {
         -- FIFO, or a non-directory parent) and removes any pre-existing file
         -- at that path ONLY if it is a regular file that parses as a
         -- `smolquint` verify receipt (`format = "smolquint.verify.receipt"`
-        -- and `schema_version`); otherwise it refuses with exit 3 and leaves
-        -- the file untouched. After config preflight and BEFORE running any
-        -- check, `smolquint` captures the pre-run `config_hash` (SHA-256 of
+        -- and `schema_version` with exact required keys); otherwise it refuses
+        -- with exit 3 and leaves the file untouched. After config preflight and
+        -- BEFORE running any check, `smolquint` captures the pre-run
+        -- `config_hash` (SHA-256 of
         -- the normalized effective verify config — omitting `pass_shards` and
         -- sorting `invariants` when `pass_shards = 1` so unsharded hashes are
         -- unchanged, and including `pass_shards` plus the ordered `invariants`
@@ -2947,17 +2966,22 @@ surface CliCommands {
         -- that instance's pass/shards in the same part; allowing empty parts
         -- cleanly without downloading tools; because a canary and its instance
         -- pass or shards may land in different concurrent parts, canary-first
-        -- ordering and skipping hold only within one part), records
-        -- `witness_reached` on witnesses, writes a
-        -- versioned JSON receipt (`schema_version = 2`) atomically (temp file
+        -- ordering and skipping hold only within one part), streams each check
+        -- as it completes (printing `Wrote receipt <path>` between the last
+        -- check line and the timed summary), records `witness_reached` on
+        -- witnesses and `duration_seconds` (3-decimal float, `null` on skipped
+        -- checks) on every check, writes a
+        -- versioned JSON receipt (`schema_version = 2`, no schema bump)
+        -- atomically (temp file
         -- in the same directory plus `os.replace`, and only once every check
         -- has finished) carrying `format`, `schema_version`,
         -- `smolquint_version`, `part`, `platform`, the pre-run `config_hash`,
         -- `pin_set_hash` and `pin_set` versions, every check result (with each
-        -- shard's own `invariants` subset, and any skipped pass recorded with
-        -- `kind = "instance"`, `outcome = "skipped"`, `raw_status = null`,
-        -- `returncode = null`, `port = null`, `attempts = 0`,
-        -- `has_trace = false`, and non-empty `detail`), and overall `outcome`
+        -- shard's own `invariants` subset, `duration_seconds`, and any skipped
+        -- pass recorded with `kind = "instance"`, `outcome = "skipped"`,
+        -- `raw_status = null`, `returncode = null`, `port = null`,
+        -- `attempts = 0`, `has_trace = false`, `duration_seconds = null`, and
+        -- non-empty `detail`), and overall `outcome`
         -- (even on violation or tool error; skipped contributes nothing), and
         -- exits 0 (held), 1 (violated), 2 (usage
         -- error such as bad `--part` or missing `--receipt`), or 3 (tool,
@@ -2965,8 +2989,13 @@ surface CliCommands {
         -- `smolquint verify join <receipt>...` runs offline and read-only
         -- (`SIGINT`, `SIGTERM`, and `SIGHUP` exit 3), treats deeply nested or malformed JSON
         -- (`JSONDecodeError`, `RecursionError`, `ValueError`, non-standard
-        -- JSON constants) as receipt errors with exit 3, accepts a skipped
-        -- check only with its exact `instance` shape, adds a `JOIN_ERROR` for
+        -- JSON constants) as receipt errors with exit 3, requires
+        -- `duration_seconds` on every receipt check (non-negative finite number
+        -- for executed checks, `null` for skipped checks) and still rejects
+        -- unknown keys with no fallback for older receipts missing
+        -- `duration_seconds`, accepts a skipped
+        -- check only with its exact `instance` shape (including
+        -- `duration_seconds = null`), adds a `JOIN_ERROR` for
         -- any skipped check unless its kind is `instance` and the same receipt
         -- holds that instance's canary with a non-`held` outcome, re-derives every
         -- non-skipped check's outcome from its raw fields via the verify/mutant
@@ -2978,8 +3007,11 @@ surface CliCommands {
         -- `smolquint_version`, `config_hash`, `pin_set_hash`, and `pin_set`
         -- versions to agree with each other and the running checkout/release,
         -- checks part completeness/uniqueness and part-to-check membership (not
-        -- execution order), prints checks in canonical plan order (so a joined
-        -- report lists a skipped pass above its failed canary), and exits 0
+        -- execution order), prints checks in canonical plan order with each
+        -- non-skipped check's recorded time (` in <dur>`) from the receipt (so
+        -- a joined report lists a skipped pass without a time above its failed
+        -- canary), keeps the join summary unchanged with no total elapsed time,
+        -- and exits 0
         -- only when every part `1..M` and every expected check
         -- (including every shard of every sharded instance) ran once and held,
         -- 1 when complete and consistent with violations and zero tool errors,

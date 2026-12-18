@@ -1109,4 +1109,4 @@ async def verify_mutant(  # noqa: PLR0913  Explicit injected seams match `verify
             command_ctx=command_ctx,
             clock=clock,
         )
-        return replace(result, duration_seconds=max(0.0, clock() - started_at))
+        return replace(result, duration_seconds=round(max(0.0, clock() - started_at), 3))

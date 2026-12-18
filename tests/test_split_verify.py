@@ -2760,6 +2760,7 @@ async def test_receipt_load_and_join_validate_skipped_checks_strictly(tmp_path: 
         "attempts": 0,
         "has_trace": False,
         "witness_reached": None,
+        "duration_seconds": None,
     }
 
     # 1. Receipt load rejects top-level skipped, null raw_status/zero attempts on non-skipped,
@@ -2773,6 +2774,7 @@ async def test_receipt_load_and_join_validate_skipped_checks_strictly(tmp_path: 
 
     bad_check_variants: list[tuple[str, dict[str, object]]] = [
         ("non_skipped_null_raw_status", {**inst_entry, "raw_status": None}),
+        ("non_skipped_null_duration", {**inst_entry, "duration_seconds": None}),
         ("non_skipped_zero_attempts", {**inst_entry, "attempts": 0}),
         (
             "skipped_canary_kind",
@@ -2789,6 +2791,7 @@ async def test_receipt_load_and_join_validate_skipped_checks_strictly(tmp_path: 
         ("skipped_with_attempts_1", {**valid_skipped_inst, "attempts": 1}),
         ("skipped_with_has_trace", {**valid_skipped_inst, "has_trace": True}),
         ("skipped_with_witness_reached", {**valid_skipped_inst, "witness_reached": False}),
+        ("skipped_with_duration", {**valid_skipped_inst, "duration_seconds": 0.0}),
         ("skipped_with_null_detail", {**valid_skipped_inst, "detail": None}),
         ("skipped_with_blank_detail", {**valid_skipped_inst, "detail": "   "}),
     ]

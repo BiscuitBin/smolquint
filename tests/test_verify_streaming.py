@@ -1,5 +1,5 @@
 # Copyright 2026 Steven Cutting
-"""Offline tests for `smolquint verify` streaming progress, per-check durations, and signals."""
+"""Offline tests for `smolquint verify` streaming progress, timings, receipts, and signals."""
 
 import gzip
 import hashlib
@@ -23,6 +23,7 @@ from smolquint.config import (
     VerifyInstanceConfig,
     VerifyMutantConfig,
 )
+from smolquint.errors import ReceiptError
 from smolquint.fakes import (
     FakeDownloader,
     FakeManagedProcess,
@@ -33,16 +34,21 @@ from smolquint.fakes import (
 from smolquint.mutants import verify_mutant
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
-from smolquint.split import VerifyPart, join_verify_receipts
+from smolquint.split import (
+    RECEIPT_SCHEMA_VERSION,
+    VerifyPart,
+    join_verify_receipts,
+    load_verify_receipt,
+)
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
     VERIFY_EXIT_VIOLATION,
     VerifyCheckResult,
     VerifyOutcome,
-    VerifyReport,
     VerifyToolchain,
     WitnessTarget,
+    format_duration,
     make_skipped_instance_result,
     verify_canary,
     verify_instance,
@@ -264,13 +270,24 @@ def _make_runtime(
     tmp_path: Path,
     *,
     runner: FakeProcessRunner,
-    clock: Callable[[], float],
+    clock: _FakeClock,
+    download_seconds: float = 0.0,
 ) -> tuple[Runtime, PinSet]:
     pins, payloads = _test_pin_set()
+    if download_seconds > 0.0:
+
+        def timed_download(url: str, destination: Path) -> None:
+            clock.advance(download_seconds)
+            destination.write_bytes(payloads[url])
+
+        downloader = FakeDownloader(handler=timed_download)
+    else:
+        downloader = FakeDownloader(payloads=payloads)
+
     runtime = Runtime(
         platform=Platform.LINUX_X86_64,
         cache_dir=tmp_path / "user-cache",
-        downloader=FakeDownloader(payloads=payloads),
+        downloader=downloader,
         process_runner=runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=45_000),
@@ -325,11 +342,51 @@ def _install_echo_spy(
     monkeypatch.setattr(typer, "echo", spy_echo)
 
 
+# ---------------------------------------------------------------------------
+# 1. Shared duration formatter
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (-0.5, "0.0s"),
+        (0.0, "0.0s"),
+        (0.04, "0.0s"),
+        (4.2, "4.2s"),
+        (41.34, "41.3s"),
+        (59.94, "59.9s"),
+        (59.95, "1m 00s"),
+        (60.0, "1m 00s"),
+        (65.0, "1m 05s"),
+        (65.4, "1m 05s"),
+        (65.6, "1m 06s"),
+        (1176.0, "19m 36s"),
+        (3599.4, "59m 59s"),
+        (3599.6, "1h 00m 00s"),
+        (3600.0, "1h 00m 00s"),
+        (7342.0, "2h 02m 22s"),
+        (36_000.0, "10h 00m 00s"),
+    ],
+)
+def test_format_duration_handles_seconds_minutes_hours_and_boundaries(
+    seconds: float,
+    expected: str,
+) -> None:
+    """One formatter covers <60s (1 decimal), >=60s (zero-padded s), and >=1h (zero-padded m/s)."""
+    assert format_duration(seconds) == expected
+
+
+# ---------------------------------------------------------------------------
+# 2. Per-check monotonic duration recording & serialization
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.anyio
 async def test_verify_check_result_records_monotonic_duration_and_serializes_it(
     tmp_path: Path,
 ) -> None:
-    """Every check kind records non-negative monotonic duration_seconds and exposes it in dict."""
+    """Executed checks record 3-decimal monotonic durations; skipped checks record None."""
     project = _make_project(tmp_path, "", include_patch=True)
     toolchain = _make_direct_toolchain(tmp_path)
     clock = _FakeClock(start=50.0)
@@ -346,9 +403,9 @@ async def test_verify_check_result_records_monotonic_duration_and_serializes_it(
         timeout_seconds=30.0,
     )
     deltas = {
-        "inv:canary_moves": 1.25,
+        "inv:canary_moves": 1.23456,
         "inv:ok": 2.5,
-        "obs:reached_one": 0.75,
+        "obs:reached_one": 0.7501,
     }
 
     def handle_quint(request: ProcessRequest) -> ManagedProcess:
@@ -433,24 +490,33 @@ async def test_verify_check_result_records_monotonic_duration_and_serializes_it(
         canary_outcome=VerifyOutcome.VIOLATED,
     )
 
-    assert canary_res.duration_seconds == pytest.approx(1.25)
-    assert inst_res.duration_seconds == pytest.approx(2.5)
-    assert witness_res.duration_seconds == pytest.approx(0.75)
-    assert mutant_res.duration_seconds == pytest.approx(2.5)
-    assert mutant_err_res.duration_seconds == pytest.approx(0.0)
-    assert skipped_res.duration_seconds == pytest.approx(0.0)
+    expected_canary_dur = 1.235
+    expected_inst_dur = 2.5
+    expected_witness_dur = 0.75
+    assert canary_res.duration_seconds == expected_canary_dur
+    assert inst_res.duration_seconds == expected_inst_dur
+    assert witness_res.duration_seconds == expected_witness_dur
+    assert mutant_res.duration_seconds == expected_inst_dur
+    assert mutant_err_res.duration_seconds == 0.0
+    assert skipped_res.duration_seconds is None
 
-    for res in (canary_res, inst_res, witness_res, mutant_res, mutant_err_res, skipped_res):
+    for res in (canary_res, inst_res, witness_res, mutant_res, mutant_err_res):
+        assert isinstance(res.duration_seconds, float)
         assert res.duration_seconds >= 0.0
         assert res.to_dict()["duration_seconds"] == res.duration_seconds
+    assert skipped_res.to_dict()["duration_seconds"] is None
 
-    report = VerifyReport(checks=(canary_res, inst_res, witness_res, mutant_res, skipped_res))
-    assert report.total_duration_seconds == pytest.approx(7.0)
+
+# ---------------------------------------------------------------------------
+# 3. Workflow streaming and wall-clock duration (including tool install)
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.anyio
-async def test_run_verify_unsplit_streams_each_check_before_next_starts(tmp_path: Path) -> None:
-    """Unsplit `run_verify` calls `on_check_complete` once per check before the next starts."""
+async def test_run_verify_unsplit_streams_each_check_and_tracks_wall_clock_including_install(
+    tmp_path: Path,
+) -> None:
+    """Unsplit `run_verify` streams each check before the next and measures full wall clock."""
     project = _make_project(
         tmp_path,
         (
@@ -491,10 +557,12 @@ async def test_run_verify_unsplit_streams_each_check_before_next_starts(tmp_path
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return _exit_proc(0)
 
+    # 4 pinned tool downloads * 5.0s = 20.0s install + 7 executed checks * 1.5s = 30.5s wall clock.
     runtime, _pins = _make_runtime(
         tmp_path,
         runner=_StreamingFakeRunner(handle_quint),
         clock=clock,
+        download_seconds=5.0,
     )
     streamed: list[VerifyCheckResult] = []
 
@@ -524,14 +592,50 @@ async def test_run_verify_unsplit_streams_each_check_before_next_starts(tmp_path
     ]
     skipped = [c for c in report.checks if c.outcome is VerifyOutcome.SKIPPED]
     assert len(skipped) == 1
-    assert skipped[0].duration_seconds == 0.0
-    executed_count = 7
-    assert report.total_duration_seconds == pytest.approx(executed_count * 1.5)
+    assert skipped[0].duration_seconds is None
+    assert report.duration_seconds == pytest.approx(30.5)
+
+
+# ---------------------------------------------------------------------------
+# 4. Split receipts (schema 2, duration_seconds) and offline join
+# ---------------------------------------------------------------------------
+
+
+def _assert_invalid_receipt_durations_rejected(
+    receipt_1: Path,
+    receipt_2: Path,
+    *,
+    project: Path,
+    pins: PinSet,
+) -> None:
+    receipts_dir = receipt_1.parent
+    tampered = json.loads(receipt_1.read_text(encoding="utf-8"))
+    tampered["checks"][0]["unexpected_extra"] = 123
+    tampered_path = receipts_dir / "tampered-1.json"
+    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+    bad_join = join_verify_receipts(project, [tampered_path, receipt_2], pins=pins)
+    assert bad_join.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("unknown keys: unexpected_extra" in issue for issue in bad_join.issues)
+
+    for bad_val, expected_err in (
+        (None, "requires a non-null duration_seconds"),
+        (-1.0, "non-negative finite number"),
+        (True, "non-negative finite number"),
+        ("4.2", "non-negative finite number"),
+    ):
+        bad_doc = json.loads(receipt_1.read_text(encoding="utf-8"))
+        bad_doc["checks"][0]["duration_seconds"] = bad_val
+        bad_path = receipts_dir / f"bad-{type(bad_val).__name__}.json"
+        bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+        with pytest.raises(ReceiptError, match=expected_err):
+            load_verify_receipt(bad_path)
 
 
 @pytest.mark.anyio
-async def test_run_verify_split_streams_and_round_trips_through_join(tmp_path: Path) -> None:
-    """Split `run_verify` streams each check before the next starts and joins cleanly."""
+async def test_run_verify_split_streams_records_receipt_durations_and_validates_on_join(
+    tmp_path: Path,
+) -> None:
+    """Receipts stay schema 2 with duration_seconds; join requires it and rejects unknown keys."""
     project = _make_project(
         tmp_path,
         (
@@ -553,7 +657,7 @@ async def test_run_verify_split_streams_and_round_trips_through_join(tmp_path: P
         label = _quint_target_label(request)
         is_mutant = "smolquint-mutant-" in request.argv[-1]
         events.append(f"start:{'mutant:' if is_mutant else ''}{label}")
-        clock.advance(2.0)
+        clock.advance(4.2346 if label == "inv:ok" else 65.0)
         if label == "inv:canary_ok" or is_mutant:
             return _write_violation_out(request)
         if label == "obs:w_ok":
@@ -597,17 +701,131 @@ async def test_run_verify_split_streams_and_round_trips_through_join(tmp_path: P
         "done:mutant:demo:break_ok",
     ]
 
+    raw_1 = json.loads(receipt_1.read_text(encoding="utf-8"))
+    expected_schema = 2
+    expected_first_dur = 4.235
+    expected_second_dur = 65.0
+    assert raw_1["schema_version"] == RECEIPT_SCHEMA_VERSION == expected_schema
+    assert raw_1["checks"][0]["duration_seconds"] == expected_first_dur
+    assert raw_1["checks"][1]["duration_seconds"] == expected_second_dur
+
     join_report = join_verify_receipts(project, [receipt_1, receipt_2], pins=pins)
     assert join_report.exit_code == VERIFY_EXIT_OK
     assert join_report.issues == ()
 
-    tampered = json.loads(receipt_1.read_text(encoding="utf-8"))
-    tampered["checks"][0]["unexpected_extra"] = 123
-    tampered_path = receipts_dir / "tampered-1.json"
-    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
-    bad_join = join_verify_receipts(project, [tampered_path, receipt_2], pins=pins)
-    assert bad_join.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert any("unknown keys: unexpected_extra" in issue for issue in bad_join.issues)
+    # Missing duration_seconds (older unreleased receipt) is refused with no tolerance.
+    old_doc = json.loads(receipt_1.read_text(encoding="utf-8"))
+    del old_doc["checks"][0]["duration_seconds"]
+    old_path = receipts_dir / "old-no-duration.json"
+    old_path.write_text(json.dumps(old_doc), encoding="utf-8")
+    with pytest.raises(ReceiptError, match="missing keys: duration_seconds"):
+        load_verify_receipt(old_path)
+    old_join = join_verify_receipts(project, [old_path, receipt_2], pins=pins)
+    assert old_join.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("missing keys: duration_seconds" in issue for issue in old_join.issues)
+    with pytest.raises(ReceiptError, match="Refusing to overwrite"):
+        await run_verify(project, runtime, part=VerifyPart(1, 2), receipt_path=old_path)
+
+    _assert_invalid_receipt_durations_rejected(receipt_1, receipt_2, project=project, pins=pins)
+
+
+def test_skipped_receipt_check_requires_null_duration_and_join_prints_times_without_total(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipped receipt checks store null duration; join prints check times but no summary total."""
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "vac"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 2\ninvariants = ["ok"]\n'
+            'canary = "canary_vac"\nwitnesses = ["w_ok"]\n'
+        ),
+    )
+    clock = _FakeClock()
+
+    def handle_quint(request: ProcessRequest) -> ManagedProcess:
+        label = _quint_target_label(request)
+        if label == "inv:canary_vac":
+            clock.advance(4.2)
+            _write_json_out(request, {"stage": "verifying", "status": "ok"})
+            return _exit_proc(0)
+        clock.advance(65.0)
+        _write_json_out(request, {"stage": "verifying", "status": "observed", "reached": ["w_ok"]})
+        return _exit_proc(0)
+
+    runtime, pins = _make_runtime(
+        tmp_path,
+        runner=_StreamingFakeRunner(handle_quint),
+        clock=clock,
+    )
+    receipt_path = tmp_path / "receipts" / "part-1.json"
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+    monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
+
+    verify_res = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "1/1", "--receipt", str(receipt_path)],
+        prog_name="smolquint",
+    )
+    assert verify_res.exit_code == VERIFY_EXIT_VIOLATION
+    assert (
+        "VIOLATED canary:vac:canary_vac (specs/counter.qnt :: counter) in 4.2s"
+        in verify_res.stderr
+    )
+    assert "SKIPPED instance:vac (specs/counter.qnt :: counter)\n" in verify_res.stderr
+    assert "SKIPPED instance:vac (specs/counter.qnt :: counter) in " not in verify_res.stderr
+    assert "HELD witness:vac:w_ok (specs/counter.qnt :: counter) in 1m 05s" in verify_res.stdout
+    assert f"Wrote receipt {receipt_path}" in verify_res.stdout
+    assert (
+        "Verified part 1/1 (3 check(s)) in 1m 09s: "
+        "1 held, 1 violated, 0 tool error(s), 1 skipped." in verify_res.stderr
+    )
+
+    raw_doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    by_id = {entry["check_id"]: entry for entry in raw_doc["checks"]}
+    expected_canary_dur = 4.2
+    expected_witness_dur = 65.0
+    assert by_id["canary:vac:canary_vac"]["duration_seconds"] == expected_canary_dur
+    assert by_id["instance:vac"]["duration_seconds"] is None
+    assert by_id["witness:vac:w_ok"]["duration_seconds"] == expected_witness_dur
+
+    # Mutating skipped check's duration_seconds to 0.0 is rejected by skipped-shape validator.
+    bad_skipped = json.loads(receipt_path.read_text(encoding="utf-8"))
+    for entry in bad_skipped["checks"]:
+        if entry["outcome"] == "skipped":
+            entry["duration_seconds"] = 0.0
+    bad_path = tmp_path / "receipts" / "bad-skipped.json"
+    bad_path.write_text(json.dumps(bad_skipped), encoding="utf-8")
+    with pytest.raises(ReceiptError, match="duration_seconds must be null"):
+        load_verify_receipt(bad_path)
+
+    # `verify join` prints check times from receipt (none on SKIPPED) and unchanged summary.
+    join_res = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "join", str(receipt_path)],
+        prog_name="smolquint",
+    )
+    assert join_res.exit_code == VERIFY_EXIT_VIOLATION
+    assert "SKIPPED instance:vac (specs/counter.qnt :: counter)\n" in join_res.stderr
+    assert "SKIPPED instance:vac (specs/counter.qnt :: counter) in " not in join_res.stderr
+    assert (
+        "VIOLATED canary:vac:canary_vac (specs/counter.qnt :: counter) in 4.2s" in join_res.stderr
+    )
+    assert "HELD witness:vac:w_ok (specs/counter.qnt :: counter) in 1m 05s" in join_res.stdout
+    assert (
+        "Joined 1 receipt(s), 3/3 check(s): "
+        "1 held, 1 violated, 0 tool error(s), 1 skipped, 0 join error(s)." in join_res.stderr
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI streaming format, ordering, routing, and exit codes
+# ---------------------------------------------------------------------------
 
 
 def _handle_cli_mode_quint(
@@ -619,13 +837,14 @@ def _handle_cli_mode_quint(
 ) -> ManagedProcess:
     label = _quint_target_label(request)
     timeline.append(("start", label))
-    clock.advance(1.0)
     if label == "inv:canary_ok":
+        clock.advance(4.2)
         if mode == "violated":
             _write_json_out(request, {"stage": "verifying", "status": "ok"})
             return _exit_proc(0)
         return _write_violation_out(request)
     if label == "obs:w_ok":
+        clock.advance(7342.0 if mode == "tool_error" else 65.0)
         if mode == "tool_error":
             _write_json_out(
                 request,
@@ -634,6 +853,7 @@ def _handle_cli_mode_quint(
             return _exit_proc(1)
         _write_json_out(request, {"stage": "verifying", "status": "observed", "reached": ["w_ok"]})
         return _exit_proc(0)
+    clock.advance(1176.0)
     if mode == "tool_error":
         return _write_violation_out(request)
     _write_json_out(request, {"stage": "verifying", "status": "ok"})
@@ -645,47 +865,59 @@ _CLI_MODE_EXPECTATIONS: dict[str, tuple[int, list[tuple[str, str]]]] = {
         VERIFY_EXIT_OK,
         [
             ("start", "inv:canary_ok"),
-            ("stdout", "HELD canary:demo:canary_ok"),
+            ("stdout", "HELD canary:demo:canary_ok (specs/counter.qnt :: counter) in 4.2s"),
             ("start", "inv:ok"),
-            ("stdout", "HELD instance:demo"),
+            ("stdout", "HELD instance:demo (specs/counter.qnt :: counter) in 19m 36s"),
             ("start", "obs:w_ok"),
-            ("stdout", "HELD witness:demo:w_ok"),
-            ("stdout", "Verified 3 check(s): 3 held, 0 violated, 0 tool error(s)."),
+            ("stdout", "HELD witness:demo:w_ok (specs/counter.qnt :: counter) in 1m 05s"),
+            (
+                "stdout",
+                "Verified 3 check(s) in 20m 45s: 3 held, 0 violated, 0 tool error(s).",
+            ),
         ],
     ),
     "violated": (
         VERIFY_EXIT_VIOLATION,
         [
             ("start", "inv:canary_ok"),
-            ("stderr", "VIOLATED canary:demo:canary_ok"),
-            ("stderr", "SKIPPED instance:demo"),
+            ("stderr", "VIOLATED canary:demo:canary_ok (specs/counter.qnt :: counter) in 4.2s"),
+            ("stderr", "SKIPPED instance:demo (specs/counter.qnt :: counter)"),
             ("start", "obs:w_ok"),
-            ("stdout", "HELD witness:demo:w_ok"),
-            ("stderr", "Verified 3 check(s): 1 held, 1 violated, 0 tool error(s), 1 skipped."),
+            ("stdout", "HELD witness:demo:w_ok (specs/counter.qnt :: counter) in 1m 05s"),
+            (
+                "stderr",
+                "Verified 3 check(s) in 1m 09s: 1 held, 1 violated, 0 tool error(s), 1 skipped.",
+            ),
         ],
     ),
     "tool_error": (
         VERIFY_EXIT_TOOL_ERROR,
         [
             ("start", "inv:canary_ok"),
-            ("stdout", "HELD canary:demo:canary_ok"),
+            ("stdout", "HELD canary:demo:canary_ok (specs/counter.qnt :: counter) in 4.2s"),
             ("start", "inv:ok"),
-            ("stderr", "VIOLATED instance:demo"),
+            ("stderr", "VIOLATED instance:demo (specs/counter.qnt :: counter) in 19m 36s"),
             ("start", "obs:w_ok"),
-            ("stderr", "TOOL_ERROR witness:demo:w_ok"),
-            ("stderr", "Verified 3 check(s): 1 held, 1 violated, 1 tool error(s)."),
+            (
+                "stderr",
+                "TOOL_ERROR witness:demo:w_ok (specs/counter.qnt :: counter) in 2h 02m 22s",
+            ),
+            (
+                "stderr",
+                "Verified 3 check(s) in 2h 22m 02s: 1 held, 1 violated, 1 tool error(s).",
+            ),
         ],
     ),
 }
 
 
 @pytest.mark.parametrize("mode", ["held", "violated", "tool_error"])
-def test_cli_verify_streams_lines_once_before_next_check_and_keeps_routing_and_exit_codes(
+def test_cli_verify_streams_timed_lines_once_before_next_check_and_keeps_routing_and_exits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """CLI prints each check once before the next starts and preserves routing and exit codes."""
+    """CLI prints each timed check once before the next starts and preserves routing and exits."""
     project = _make_project(
         tmp_path,
         (
@@ -714,7 +946,7 @@ def test_cli_verify_streams_lines_once_before_next_check_and_keeps_routing_and_e
         lambda err, text: (
             None
             if text.startswith("  ")
-            else timeline.append(("stderr" if err else "stdout", text.split(" (", 1)[0]))
+            else timeline.append(("stderr" if err else "stdout", text))
         ),
     )
 
@@ -724,6 +956,74 @@ def test_cli_verify_streams_lines_once_before_next_check_and_keeps_routing_and_e
     assert timeline == expected_timeline
     if mode == "held":
         assert res.stderr == ""
+
+
+def test_cli_verify_split_streams_checks_then_wrote_receipt_then_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Split CLI streams checks before `Wrote receipt`, then prints timed part summary."""
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "demo"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\ninit = "init"\nstep = "step"\n'
+            'max_steps = 2\ninvariants = ["ok"]\n'
+            'canary = "canary_ok"\nwitnesses = ["w_ok"]\n'
+        ),
+    )
+    monkeypatch.chdir(project)
+    clock = _FakeClock()
+    timeline: list[tuple[str, str]] = []
+
+    def handle_quint(request: ProcessRequest) -> ManagedProcess:
+        label = _quint_target_label(request)
+        timeline.append(("start", label))
+        clock.advance(20.65)
+        if label == "obs:w_ok":
+            _write_json_out(
+                request, {"stage": "verifying", "status": "observed", "reached": ["w_ok"]}
+            )
+            return _exit_proc(0)
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return _exit_proc(0)
+
+    runtime, _pins = _make_runtime(
+        tmp_path,
+        runner=_StreamingFakeRunner(handle_quint),
+        clock=clock,
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+    _install_echo_spy(
+        monkeypatch,
+        lambda err, text: timeline.append(("stderr" if err else "stdout", text)),
+    )
+    receipt_path = tmp_path / "receipts" / "part-1.json"
+
+    res = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "1/2", "--receipt", str(receipt_path)],
+        prog_name="smolquint",
+    )
+    assert res.exit_code == VERIFY_EXIT_OK
+    assert timeline == [
+        ("start", "inv:ok"),
+        ("stdout", "HELD instance:demo (specs/counter.qnt :: counter) in 20.6s"),
+        ("start", "obs:w_ok"),
+        ("stdout", "HELD witness:demo:w_ok (specs/counter.qnt :: counter) in 20.6s"),
+        ("stdout", f"Wrote receipt {receipt_path}"),
+        (
+            "stdout",
+            "Verified part 1/2 (2 check(s)) in 41.3s: 2 held, 0 violated, 0 tool error(s).",
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 6. Interruption on SIGINT / SIGTERM
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
@@ -751,7 +1051,7 @@ def test_cli_verify_interrupted_prints_completed_checks_before_message_and_exits
     def handle_quint(request: ProcessRequest) -> ManagedProcess:
         label = _quint_target_label(request)
         if label == "inv:canary_ok":
-            clock.advance(0.5)
+            clock.advance(4.2)
             return _write_violation_out(request)
 
         async def interrupt_on_wait(_proc: FakeManagedProcess) -> ProcessResult:
@@ -775,14 +1075,11 @@ def test_cli_verify_interrupted_prints_completed_checks_before_message_and_exits
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert emitted == [
-        ("stdout", "HELD canary:demo:canary_ok (specs/counter.qnt :: counter)"),
+        ("stdout", "HELD canary:demo:canary_ok (specs/counter.qnt :: counter) in 4.2s"),
         ("stderr", f"Error: Verification interrupted by {sig.name} during instance:demo."),
     ]
-    assert "HELD canary:demo:canary_ok" in res.stdout
-    assert "instance:demo (" not in res.stdout
     assert "Verified " not in res.stdout
     assert "Verified " not in res.stderr
-    assert f"Error: Verification interrupted by {sig.name} during instance:demo." in res.stderr
 
 
 def test_cli_verify_split_interrupted_orders_stderr_and_leaves_no_receipt(
@@ -834,8 +1131,10 @@ def test_cli_verify_split_interrupted_orders_stderr_and_leaves_no_receipt(
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert not receipt_path.exists()
     assert res.stdout == ""
-    violated_idx = res.stderr.index("VIOLATED canary:demo:canary_vac")
-    skipped_idx = res.stderr.index("SKIPPED instance:demo")
+    violated_idx = res.stderr.index(
+        "VIOLATED canary:demo:canary_vac (specs/counter.qnt :: counter) in 0.2s"
+    )
+    skipped_idx = res.stderr.index("SKIPPED instance:demo (specs/counter.qnt :: counter)\n")
     error_idx = res.stderr.index(
         "Error: Verification interrupted by SIGTERM during witness:demo:w_hang."
     )
