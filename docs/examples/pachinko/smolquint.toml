@@ -11,9 +11,10 @@ schema_version = 1
 specs = ["quint/pachinko.qnt"]
 
 [verify]
-# The 7200 s timeout now applies to each pass shard; unsharded, the 36-invariant
-# pass timed out at 7200 s on a 2-CPU Linux x86_64 host; on that host shard 1
-# took 1108 s.
+# The 7200 s timeout now applies to each pass shard. Unsharded, the 36-invariant
+# pass timed out at 7200 s on a 2-CPU Linux x86_64 host; on that host pachinko's
+# own tool took 1108 s for shard 1, and smolquint's control run of the same four
+# invariants held in 1175.67 s including its canary.
 timeout_seconds = 7200
 
 [[verify.instances]]

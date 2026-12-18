@@ -26,6 +26,7 @@
 - Shard check ID `instance:<name>:shard-<k>-of-<n>`, with k zero-padded to the width of n (`shard-1-of-4`, `shard-01-of-10`), and `instance:<name>` when `pass_shards` is absent or 1. Chosen after prior-art research by an independent agy (`gemini-4-carbon-high`) and separate reviews by Codex (`gpt-6-astra`) and Claude, which all recommended it: it carries the count, as pachinko's `pass-3of10` does, and the padding keeps the planner's string sort in numeric order.
 - In `docs/split-verify-ci.md`, "shard" is reworded to "part" where it meant a CI `--part` job. Decision 0023 is unchanged.
 - No real Apalache run of a shard.
+- `verify join` now requires an instance check's recorded invariants to match its planned list by length as well as by set, for unsharded instances too. Only a hand-edited receipt that repeats an invariant name is affected (it joined on `main`; it is now a join error). The maintainer kept the stricter check.
 
 **Review:** one Codex `gpt-6-astra` read and one `/code-review` (medium), then a scoped Astra re-read of the first fix commit; the manager checked the second, spec-only fix against the code and the spec gate.
 
