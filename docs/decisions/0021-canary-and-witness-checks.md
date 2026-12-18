@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted — amended by [decision 0028](0028-canary-before-instance-pass.md): each instance's canary now runs before its invariant pass (and pass shards)
+Accepted — amended by [decision 0028](0028-canary-before-instance-pass.md): each instance's canary now runs before its invariant pass (and pass shards) and skips them when the canary does not hold
 
 ## Context
 

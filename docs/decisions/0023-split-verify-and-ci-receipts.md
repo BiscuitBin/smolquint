@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted — amended by [decision 0028](0028-canary-before-instance-pass.md): each part executes its selected canaries before its selected instance passes (skipping passes in the same part when their canary does not hold), receipts use `schema_version = 2` to record skipped passes, and `verify join` validates skipped checks against a failed canary in the same receipt
 
 ## Context
 

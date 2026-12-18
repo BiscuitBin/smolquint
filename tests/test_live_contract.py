@@ -476,10 +476,11 @@ class _FakeLiveSmokeRunner:
             ),
             ("vacuous_counter",): (
                 1,
-                "HELD instance:vacuous_counter\n",
+                "",
                 (
                     "VIOLATED canary:vacuous_counter:canary_reaches_one: "
                     "canary 'canary_reaches_one' held instead of failing\n"
+                    "SKIPPED instance:vacuous_counter\n"
                 ),
             ),
             ("deadlock_counter",): (

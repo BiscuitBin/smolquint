@@ -91,7 +91,7 @@ Each gap discovered during this acceptance run has a dedicated follow-up ticket 
 - **[Ticket 17](../../../.scratch/quint-and-studio/issues/17-instance-pass-sharding.md) (fixed):** Added optional `pass_shards` round-robin invariant sharding ([decision 0027](../../decisions/0027-instance-pass-sharding.md)), splitting `pachinko_walk` into ten shards (`instance:pachinko_walk:shard-01-of-10` to `shard-10-of-10`) without duplicating the instance or breaking mutant attachment.
 - **[Ticket 18](../../../.scratch/quint-and-studio/issues/18-mutant-static-preflight-and-property-integrity.md):** Run mutant header, patch-apply, non-empty diff, typecheck, and AST property-integrity checks up front before launching Apalache, rejecting mutants that edit the property they name or change nothing.
 - **[Ticket 19](../../../.scratch/quint-and-studio/issues/19-verify-streaming-progress-and-timings.md):** Stream per-check results and elapsed durations as checks complete instead of buffering all output until `smolquint verify` finishes.
-- **[Ticket 20](../../../.scratch/quint-and-studio/issues/20-run-canary-before-instance-pass.md):** Execute each instance's canary check before its invariant pass so vacuous specs fail in seconds rather than after a multi-hour pass.
+- **[Ticket 20](../../../.scratch/quint-and-studio/issues/20-run-canary-before-instance-pass.md) (fixed):** Runs each instance's canary check before its invariant pass (and every pass shard), skipping that instance's pass/shards when the canary does not hold ([decision 0028](../../decisions/0028-canary-before-instance-pass.md)).
 
 ### Differences intentionally not filed as new gaps
 

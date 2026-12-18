@@ -47,9 +47,11 @@ from smolquint.split import (
 from smolquint.verify import (
     VerifyCheckKind,
     VerifyCheckResult,
+    VerifyOutcome,
     VerifyReport,
     VerifyToolchain,
     WitnessTarget,
+    make_skipped_instance_result,
     verify_canary,
     verify_instance,
     verify_instance_checks,
@@ -335,6 +337,56 @@ async def _run_planned_verify_check(
     )
 
 
+_EXECUTION_KIND_RANK: dict[VerifyCheckKind, int] = {
+    VerifyCheckKind.CANARY: 0,
+    VerifyCheckKind.INSTANCE: 1,
+    VerifyCheckKind.WITNESS: 2,
+    VerifyCheckKind.MUTANT: 3,
+}
+
+
+def _order_part_checks_for_execution(
+    selected: Sequence[PlannedVerifyCheck],
+) -> tuple[PlannedVerifyCheck, ...]:
+    """Run a part's selected canaries before passes while keeping witnesses/mutants in order."""
+    return tuple(sorted(selected, key=lambda check: _EXECUTION_KIND_RANK[check.kind]))
+
+
+async def _run_verify_part_checks(
+    selected: Sequence[PlannedVerifyCheck],
+    *,
+    toolchain: VerifyToolchain,
+    config: ProjectConfig,
+    runtime: Runtime,
+    command_ctx: CommandContext | None = None,
+) -> tuple[VerifyCheckResult, ...]:
+    """Execute one part's checks canary-first, skipping same-part passes whose canary failed."""
+    failed_canaries: dict[str, VerifyOutcome] = {}
+    results: list[VerifyCheckResult] = []
+    for check in _order_part_checks_for_execution(selected):
+        if check.kind is VerifyCheckKind.INSTANCE and check.instance.name in failed_canaries:
+            results.append(
+                make_skipped_instance_result(
+                    instance=check.instance,
+                    check_id=check.check_id,
+                    invariants=check.invariants,
+                    canary_outcome=failed_canaries[check.instance.name],
+                )
+            )
+            continue
+        result = await _run_planned_verify_check(
+            check,
+            toolchain=toolchain,
+            config=config,
+            runtime=runtime,
+            command_ctx=command_ctx,
+        )
+        if check.kind is VerifyCheckKind.CANARY and result.outcome is not VerifyOutcome.HELD:
+            failed_canaries[check.instance.name] = result.outcome
+        results.append(result)
+    return tuple(results)
+
+
 async def run_verify(
     project_dir: Path,
     runtime: Runtime,
@@ -367,17 +419,12 @@ async def run_verify(
             report = VerifyReport(checks=())
         else:
             toolchain = await _prepare_verify_toolchain(config.root, runtime)
-            results = tuple(
-                [
-                    await _run_planned_verify_check(
-                        check,
-                        toolchain=toolchain,
-                        config=config,
-                        runtime=runtime,
-                        command_ctx=command_ctx,
-                    )
-                    for check in selected
-                ]
+            results = await _run_verify_part_checks(
+                selected,
+                toolchain=toolchain,
+                config=config,
+                runtime=runtime,
+                command_ctx=command_ctx,
             )
             report = VerifyReport(checks=results)
         effective_part = part

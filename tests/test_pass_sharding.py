@@ -559,6 +559,89 @@ def test_cli_verify_sharded_violation_reports_failing_shard_and_check_counts(
     assert "Verified 5 check(s): 4 held, 1 violated, 0 tool error(s)." in res.stderr
 
 
+@pytest.mark.parametrize(
+    ("canary_mode", "expected_exit", "expected_outcome_label"),
+    [
+        ("violated", VERIFY_EXIT_VIOLATION, "violated"),
+        ("tool_error", VERIFY_EXIT_TOOL_ERROR, "tool_error"),
+    ],
+)
+def test_failed_canary_skips_all_pass_shards_while_witnesses_and_mutants_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    canary_mode: str,
+    expected_exit: int,
+    expected_outcome_label: str,
+) -> None:
+    """When a canary fails (violated or tool_error), every shard is skipped; witness/mutant run."""
+    project = _make_sharded_project(tmp_path / "proj", shards=3, include_mutants=True)
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        if any(arg == "--invariant=canary_moves" for arg in request.argv):
+            if canary_mode == "violated":
+                _write_json_out(request, {"stage": "verifying", "status": "ok"})
+                return ProcessResult(returncode=0, stdout="", stderr="")
+            _write_json_out(request, {"stage": "typechecking", "message": "bad canary"})
+            return ProcessResult(returncode=1, stdout="", stderr="")
+        if any(arg.startswith("--invariant=inv") for arg in request.argv) and (
+            "smolquint-mutant-" not in request.argv[-1]
+        ):
+            msg = f"shard pass should have been skipped: {request.argv!r}"
+            raise AssertionError(msg)
+        return _default_passing_quint_handler(request)
+
+    receipt_path = tmp_path / "unsplit.json"
+    cli_rt, runner = _make_runtime(tmp_path / "cli-rt", runner=_ShardVerifyFakeRunner(handle))
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: cli_rt)
+    cli_res = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--receipt", str(receipt_path)],
+        prog_name="smolquint",
+    )
+
+    assert cli_res.exit_code == expected_exit
+    # Only canary (1) + witness (1) + mutants (2) = 4 quint calls; all 3 shards skipped.
+    expected_executed_calls = 4
+    assert len(runner.quint_calls) == expected_executed_calls
+    loaded = load_verify_receipt(receipt_path)
+    skipped_checks = [c for c in loaded.checks if c.outcome is VerifyOutcome.SKIPPED]
+    assert [c.check_id for c in skipped_checks] == [
+        "instance:alpha:shard-1-of-3",
+        "instance:alpha:shard-2-of-3",
+        "instance:alpha:shard-3-of-3",
+    ]
+    assert [c.invariants for c in skipped_checks] == [
+        ("inv1", "inv4"),
+        ("inv2", "inv5"),
+        ("inv3",),
+    ]
+    expected_detail = f"skipped: canary 'canary_moves' did not hold ({expected_outcome_label})"
+    for item in skipped_checks:
+        assert item.kind is VerifyCheckKind.INSTANCE
+        assert item.raw_status is None
+        assert item.target is None
+        assert item.returncode is None
+        assert item.port is None
+        assert item.attempts == 0
+        assert item.has_trace is False
+        assert item.witness_reached is None
+        assert item.detail == expected_detail
+
+    assert [c.check_id for c in loaded.checks if c.outcome is VerifyOutcome.HELD] == [
+        "witness:alpha:reached_one",
+        "mutant:alpha:mut_inv2",
+        "mutant:alpha:mut_inv3",
+    ]
+    assert "HELD witness:alpha:reached_one" in cli_res.stdout
+    assert "HELD mutant:alpha:mut_inv2" in cli_res.stdout
+    assert "HELD mutant:alpha:mut_inv3" in cli_res.stdout
+    for shard_idx in (1, 2, 3):
+        assert f"SKIPPED instance:alpha:shard-{shard_idx}-of-3" in cli_res.stderr
+    assert f"  {expected_detail}" in cli_res.stderr
+    assert ", 3 skipped." in cli_res.stderr
+
+
 # ---------------------------------------------------------------------------
 # 3. Mutant attachment against logical instance and full invariant list
 # ---------------------------------------------------------------------------

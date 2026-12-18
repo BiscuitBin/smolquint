@@ -47,7 +47,8 @@ from smolquint.verify import (
 )
 
 RECEIPT_FORMAT = "smolquint.verify.receipt"
-RECEIPT_SCHEMA_VERSION = 1
+RECEIPT_SCHEMA_VERSION = 2
+_REMOVABLE_RECEIPT_SCHEMA_VERSIONS = frozenset({1, RECEIPT_SCHEMA_VERSION})
 _PART_RE = re.compile(r"^(?P<index>[1-9][0-9]*)/(?P<total>[1-9][0-9]*)$")
 _MAX_PART_DIGITS = 6
 _MAX_PART_VALUE = 100_000
@@ -229,6 +230,11 @@ class VerifyJoinReport:
     def tool_error_count(self) -> int:
         """Return the number of joined checks that hit a tool error."""
         return sum(1 for item in self.checks if item.outcome is VerifyOutcome.TOOL_ERROR)
+
+    @property
+    def skipped_count(self) -> int:
+        """Return the number of joined checks that were skipped."""
+        return sum(1 for item in self.checks if item.outcome is VerifyOutcome.SKIPPED)
 
     @property
     def outcome(self) -> VerifyOutcome:
@@ -580,7 +586,11 @@ def _check_existing_output_target(path: Path) -> bool:
         raise ReceiptError(msg)
 
     try:
-        load_verify_receipt(path, follow_symlinks=False)
+        _load_verify_receipt(
+            path,
+            follow_symlinks=False,
+            allowed_schema_versions=_REMOVABLE_RECEIPT_SCHEMA_VERSIONS,
+        )
     except ReceiptError as exc:
         msg = f"Refusing to overwrite {path}: existing file is not a smolquint verify receipt."
         raise ReceiptError(msg) from exc
@@ -774,30 +784,40 @@ _EXIT_ONE_STATUSES = frozenset(
 )
 
 
-def _validate_raw_check_fields(check: VerifyCheckResult, *, path: Path) -> None:
+def _validate_raw_check_fields(
+    check: VerifyCheckResult,
+    *,
+    raw_status: QuintVerifyStatus,
+    path: Path,
+) -> None:
     """Validate raw Quint fields (`returncode`, `has_trace`, `witness_reached`, `target`)."""
-    if check.raw_status in _EXIT_ZERO_STATUSES and check.returncode != 0:
+    if raw_status in _EXIT_ZERO_STATUSES and check.returncode != 0:
         msg = (
             f"Inconsistent check {check.check_id!r} in receipt {path}: "
-            f"raw_status={check.raw_status.value!r} requires returncode=0, got {check.returncode}."
+            f"raw_status={raw_status.value!r} requires returncode=0, got {check.returncode}."
         )
         raise ReceiptError(msg)
-    if check.raw_status in _EXIT_ONE_STATUSES and check.returncode != 1:
+    if raw_status in _EXIT_ONE_STATUSES and check.returncode != 1:
         msg = (
             f"Inconsistent check {check.check_id!r} in receipt {path}: "
-            f"raw_status={check.raw_status.value!r} requires returncode=1, got {check.returncode}."
+            f"raw_status={raw_status.value!r} requires returncode=1, got {check.returncode}."
         )
         raise ReceiptError(msg)
-    if check.raw_status is QuintVerifyStatus.VIOLATION and not check.has_trace:
+    if raw_status is QuintVerifyStatus.VIOLATION and not check.has_trace:
         msg = (
             f"Inconsistent check {check.check_id!r} in receipt {path}: "
             "raw_status='violation' requires has_trace=True."
         )
         raise ReceiptError(msg)
-    _validate_kind_specific_raw_fields(check, path=path)
+    _validate_kind_specific_raw_fields(check, raw_status=raw_status, path=path)
 
 
-def _validate_kind_specific_raw_fields(check: VerifyCheckResult, *, path: Path) -> None:
+def _validate_kind_specific_raw_fields(
+    check: VerifyCheckResult,
+    *,
+    raw_status: QuintVerifyStatus,
+    path: Path,
+) -> None:
     """Validate kind-dependent `witness_reached` and `target` raw fields."""
     if check.kind is VerifyCheckKind.WITNESS:
         if check.witness_reached is None:
@@ -806,10 +826,10 @@ def _validate_kind_specific_raw_fields(check: VerifyCheckResult, *, path: Path) 
                 "witness check requires boolean `witness_reached`."
             )
             raise ReceiptError(msg)
-        if check.witness_reached and check.raw_status is not QuintVerifyStatus.OBSERVED:
+        if check.witness_reached and raw_status is not QuintVerifyStatus.OBSERVED:
             msg = (
                 f"Inconsistent check {check.check_id!r} in receipt {path}: "
-                f"witness_reached=True conflicts with raw_status={check.raw_status.value!r}."
+                f"witness_reached=True conflicts with raw_status={raw_status.value!r}."
             )
             raise ReceiptError(msg)
     elif check.witness_reached is not None:
@@ -820,19 +840,44 @@ def _validate_kind_specific_raw_fields(check: VerifyCheckResult, *, path: Path) 
         raise ReceiptError(msg)
 
     needs_target = check.kind in {VerifyCheckKind.CANARY, VerifyCheckKind.WITNESS} or (
-        check.kind is VerifyCheckKind.MUTANT
-        and check.raw_status is not QuintVerifyStatus.TOOL_ERROR
+        check.kind is VerifyCheckKind.MUTANT and raw_status is not QuintVerifyStatus.TOOL_ERROR
     )
     if needs_target and check.target is None:
         msg = (
             f"Inconsistent check {check.check_id!r} in receipt {path}: "
-            f"kind={check.kind.value!r} with raw_status={check.raw_status.value!r} "
+            f"kind={check.kind.value!r} with raw_status={raw_status.value!r} "
             "requires a target property."
         )
         raise ReceiptError(msg)
 
 
-def _derive_check_outcome(check: VerifyCheckResult) -> VerifyOutcome:
+def _validate_skipped_check_shape(check: VerifyCheckResult, *, path: Path) -> None:
+    """Reject any skipped check whose fields deviate from the exact skipped-pass contract."""
+    rules: tuple[tuple[bool, str], ...] = (
+        (check.kind is not VerifyCheckKind.INSTANCE, "kind must be 'instance'"),
+        (check.raw_status is not None, "raw_status must be null"),
+        (check.target is not None, "target must be null"),
+        (check.returncode is not None, "returncode must be null"),
+        (check.port is not None, "port must be null"),
+        (check.attempts != 0, "attempts must be 0"),
+        (check.has_trace, "has_trace must be false"),
+        (check.witness_reached is not None, "witness_reached must be null"),
+        (check.detail is None or not check.detail.strip(), "detail must be a non-empty string"),
+    )
+    problems = [reason for invalid, reason in rules if invalid]
+    if problems:
+        msg = (
+            f"Inconsistent skipped check {check.check_id!r} in receipt {path}: "
+            f"{'; '.join(problems)}."
+        )
+        raise ReceiptError(msg)
+
+
+def _derive_check_outcome(
+    check: VerifyCheckResult,
+    *,
+    raw_status: QuintVerifyStatus,
+) -> VerifyOutcome:
     """Re-derive `VerifyOutcome` from recorded raw fields via the verify/mutant classifiers."""
     reached = (
         (check.target,)
@@ -844,7 +889,7 @@ def _derive_check_outcome(check: VerifyCheckResult) -> VerifyOutcome:
         else ()
     )
     parsed = ParsedQuintVerify(
-        status=check.raw_status,
+        status=raw_status,
         detail=check.detail,
         reached=reached,
         has_trace=check.has_trace,
@@ -856,7 +901,7 @@ def _derive_check_outcome(check: VerifyCheckResult) -> VerifyOutcome:
     if check.kind is VerifyCheckKind.WITNESS:
         return classify_witness_outcome(parsed, witness=check.target or "")[0]
     return classify_mutant_outcome(
-        check.raw_status,
+        raw_status,
         has_trace=check.has_trace,
         property_name=check.target or "",
         raw_detail=check.detail,
@@ -865,8 +910,17 @@ def _derive_check_outcome(check: VerifyCheckResult) -> VerifyOutcome:
 
 def _validate_check_consistency(check: VerifyCheckResult, *, path: Path) -> None:
     """Reject any receipt check whose recorded outcome disagrees with its raw fields."""
-    _validate_raw_check_fields(check, path=path)
-    derived = _derive_check_outcome(check)
+    if check.outcome is VerifyOutcome.SKIPPED:
+        _validate_skipped_check_shape(check, path=path)
+        return
+    if check.raw_status is None:
+        msg = (
+            f"Inconsistent check {check.check_id!r} in receipt {path}: "
+            f"outcome={check.outcome.value!r} requires a non-null raw_status."
+        )
+        raise ReceiptError(msg)
+    _validate_raw_check_fields(check, raw_status=check.raw_status, path=path)
+    derived = _derive_check_outcome(check, raw_status=check.raw_status)
     if check.outcome is not derived:
         msg = (
             f"Inconsistent check {check.check_id!r} in receipt {path}: "
@@ -910,7 +964,12 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
     spec_str = _require_non_empty_str(raw["spec"], label=f"{label}.spec")
     main = _require_non_empty_str(raw["main"], label=f"{label}.main")
     outcome = _parse_enum(VerifyOutcome, raw["outcome"], label=f"{label}.outcome")
-    raw_status = _parse_enum(QuintVerifyStatus, raw["raw_status"], label=f"{label}.raw_status")
+    raw_status_value = raw["raw_status"]
+    raw_status = (
+        None
+        if raw_status_value is None
+        else _parse_enum(QuintVerifyStatus, raw_status_value, label=f"{label}.raw_status")
+    )
     target = _require_optional_str(raw["target"], label=f"{label}.target")
 
     raw_invariants = raw["invariants"]
@@ -923,7 +982,8 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
     detail = _require_optional_str(raw["detail"], label=f"{label}.detail")
     returncode = _require_optional_int(raw["returncode"], label=f"{label}.returncode")
     port = _require_optional_int(raw["port"], label=f"{label}.port")
-    attempts = _require_int(raw["attempts"], label=f"{label}.attempts", minimum=1)
+    min_attempts = 0 if outcome is VerifyOutcome.SKIPPED else 1
+    attempts = _require_int(raw["attempts"], label=f"{label}.attempts", minimum=min_attempts)
     raw_has_trace = raw["has_trace"]
     if not isinstance(raw_has_trace, bool):
         msg = f"Invalid {label}.has_trace: expected a boolean."
@@ -954,8 +1014,13 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
     return result
 
 
-def load_verify_receipt(path: Path, *, follow_symlinks: bool = True) -> VerifyReceipt:
-    """Load and strictly validate a JSON verification receipt from `path`."""
+def _load_verify_receipt(
+    path: Path,
+    *,
+    follow_symlinks: bool,
+    allowed_schema_versions: frozenset[int],
+) -> VerifyReceipt:
+    """Load and validate a JSON verification receipt whose schema_version is allowed."""
     raw_text = _read_regular_file_utf8(path, follow_symlinks=follow_symlinks)
     try:
         parsed: object = json.loads(raw_text, parse_constant=_reject_json_constant)
@@ -977,7 +1042,7 @@ def load_verify_receipt(path: Path, *, follow_symlinks: bool = True) -> VerifyRe
         raise ReceiptError(msg)
 
     schema_version = _require_int(parsed["schema_version"], label=f"`schema_version` in {path}")
-    if schema_version != RECEIPT_SCHEMA_VERSION:
+    if schema_version not in allowed_schema_versions:
         msg = (
             f"Unsupported receipt schema_version {schema_version} in {path}: "
             f"expected {RECEIPT_SCHEMA_VERSION}."
@@ -1020,6 +1085,15 @@ def load_verify_receipt(path: Path, *, follow_symlinks: bool = True) -> VerifyRe
         pin_set=pin_set,
         outcome=outcome,
         checks=checks,
+    )
+
+
+def load_verify_receipt(path: Path, *, follow_symlinks: bool = True) -> VerifyReceipt:
+    """Load and strictly validate a JSON verification receipt from `path`."""
+    return _load_verify_receipt(
+        path,
+        follow_symlinks=follow_symlinks,
+        allowed_schema_versions=frozenset({RECEIPT_SCHEMA_VERSION}),
     )
 
 
@@ -1259,6 +1333,32 @@ def _validate_check_coverage(
     return issues, ordered
 
 
+def _validate_skipped_checks(loaded: Sequence[tuple[Path, VerifyReceipt]]) -> list[str]:
+    """Ensure every skipped instance check pairs with a failed canary in the same receipt."""
+    issues: list[str] = []
+    for path, receipt in loaded:
+        canaries_by_instance = {
+            check.instance: check
+            for check in receipt.checks
+            if check.kind is VerifyCheckKind.CANARY
+        }
+        for check in receipt.checks:
+            if check.outcome is not VerifyOutcome.SKIPPED:
+                continue
+            canary = canaries_by_instance.get(check.instance)
+            if canary is None:
+                issues.append(
+                    f"Check {check.check_id} in {path} was skipped without a failed canary "
+                    f"for instance {check.instance!r} in the same receipt."
+                )
+            elif canary.outcome is VerifyOutcome.HELD:
+                issues.append(
+                    f"Check {check.check_id} in {path} was skipped even though canary "
+                    f"{canary.check_id} held."
+                )
+    return issues
+
+
 def join_verify_receipts(
     project_dir: Path,
     receipt_paths: Sequence[Path],
@@ -1304,6 +1404,7 @@ def join_verify_receipts(
             expected_config_hash=expected.config_hash,
         )
     )
+    issues.extend(_validate_skipped_checks(loaded))
     coverage_issues, ordered_checks = _validate_check_coverage(
         loaded,
         planned=planned,

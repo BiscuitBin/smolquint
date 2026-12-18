@@ -905,7 +905,7 @@ def test_cli_verify_fails_when_canary_holds_on_vacuous_instance_and_names_why(
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    runtime, _dl, _runner, _ports = _make_runtime(
+    runtime, _dl, runner, _ports = _make_runtime(
         tmp_path,
         process_runner=_VerifyFakeRunner(handle),
     )
@@ -914,10 +914,13 @@ def test_cli_verify_fails_when_canary_holds_on_vacuous_instance_and_names_why(
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
     assert res.exit_code == VERIFY_EXIT_VIOLATION
-    assert "HELD instance:vacuous_inst" in res.stdout
+    assert res.stdout == ""
+    assert len(runner.quint_calls) == 1
     assert "VIOLATED canary:vacuous_inst:canary_moves" in res.stderr
     assert "canary 'canary_moves' held instead of failing" in res.stderr
-    assert "1 held, 1 violated, 0 tool error(s)" in res.stderr
+    assert "SKIPPED instance:vacuous_inst" in res.stderr
+    assert "  skipped: canary 'canary_moves' did not hold (violated)" in res.stderr
+    assert "0 held, 1 violated, 0 tool error(s), 1 skipped." in res.stderr
 
 
 def test_cli_verify_fails_when_witness_is_not_observed_and_names_why(
@@ -989,14 +992,14 @@ def test_cli_verify_fails_when_witness_is_not_observed_and_names_why(
     assert "HELD witness:counter_w:reached_one" in res.stdout
     assert "VIOLATED witness:counter_w:unreachable_ten" in res.stderr
     assert "witness 'unreachable_ten' was not observed" in res.stderr
-    assert "3 held, 1 violated, 0 tool error(s)" in res.stderr
+    assert "3 held, 1 violated, 0 tool error(s)." in res.stderr
 
 
 def test_cli_verify_tool_errors_in_canary_and_witness_never_count_as_expected_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tool errors in canary or witness runs (type error, wrong reached, signal, launch) exit 3."""
+    """Tool errors in canary or witness runs exit 3; a tool-errored canary skips its pass."""
     project = _make_project(
         tmp_path,
         (
@@ -1036,8 +1039,8 @@ def test_cli_verify_tool_errors_in_canary_and_witness_never_count_as_expected_re
                 {"stage": "typechecking", "message": "Argument error"},
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
-        _write_json_out(request, {"stage": "verifying", "status": "ok"})
-        return ProcessResult(returncode=0, stdout="", stderr="")
+        msg = f"instance pass should have been skipped: {request.argv!r}"
+        raise AssertionError(msg)
 
     runtime, _dl, runner, _ports = _make_runtime(
         tmp_path,
@@ -1048,14 +1051,16 @@ def test_cli_verify_tool_errors_in_canary_and_witness_never_count_as_expected_re
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "HELD instance:bad_canary" in res.stdout
+    assert res.stdout == ""
     assert "TOOL_ERROR canary:bad_canary:missing_canary" in res.stderr
     assert "Argument error" in res.stderr
+    assert "SKIPPED instance:bad_canary" in res.stderr
+    assert "  skipped: canary 'missing_canary' did not hold (tool_error)" in res.stderr
     assert "TOOL_ERROR witness:bad_canary:wrong_reached" in res.stderr
     assert "not listed in reached" in res.stderr
     assert "TOOL_ERROR witness:bad_canary:signal_witness" in res.stderr
     assert "TOOL_ERROR witness:bad_canary:launch_witness" in res.stderr
-    assert "1 held, 0 violated, 4 tool error(s)" in res.stderr
+    assert "0 held, 0 violated, 4 tool error(s), 1 skipped." in res.stderr
     assert all(h.terminated for h in runner.server_handles)
 
 
@@ -1160,10 +1165,10 @@ def test_canary_rejects_null_empty_and_mixed_trace_elements_as_tool_error(
                 },
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
-        _write_json_out(request, {"stage": "verifying", "status": "ok"})
-        return ProcessResult(returncode=0, stdout="", stderr="")
+        msg = f"instance pass should have been skipped: {request.argv!r}"
+        raise AssertionError(msg)
 
-    runtime, _dl, _runner, _ports = _make_runtime(
+    runtime, _dl, runner, _ports = _make_runtime(
         tmp_path,
         process_runner=_VerifyFakeRunner(handle),
     )
@@ -1171,9 +1176,11 @@ def test_canary_rejects_null_empty_and_mixed_trace_elements_as_tool_error(
 
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "HELD instance:bad_trace_inst" in res.stdout
+    assert res.stdout == ""
+    assert len(runner.quint_calls) == 1
     assert "TOOL_ERROR canary:bad_trace_inst:canary_moves" in res.stderr
-    assert "1 held, 0 violated, 1 tool error(s)" in res.stderr
+    assert "SKIPPED instance:bad_trace_inst" in res.stderr
+    assert "0 held, 0 violated, 1 tool error(s), 1 skipped." in res.stderr
 
 
 def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_tears_down(
