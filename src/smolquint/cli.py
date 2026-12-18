@@ -210,6 +210,13 @@ def _format_verify_details(result: VerifyCheckResult) -> str:
     return "\n".join(parts)
 
 
+_NON_HELD_PREFIXES: dict[VerifyOutcome, str] = {
+    VerifyOutcome.VIOLATED: "VIOLATED",
+    VerifyOutcome.TOOL_ERROR: "TOOL_ERROR",
+    VerifyOutcome.SKIPPED: "SKIPPED",
+}
+
+
 def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
     """Print one line per check, plus indented details for checks that did not hold."""
     for item in checks:
@@ -217,7 +224,7 @@ def _emit_verify_checks(checks: Sequence[VerifyCheckResult]) -> None:
         if item.outcome is VerifyOutcome.HELD:
             typer.echo(f"HELD {label}")
         else:
-            prefix = "VIOLATED" if item.outcome is VerifyOutcome.VIOLATED else "TOOL_ERROR"
+            prefix = _NON_HELD_PREFIXES[item.outcome]
             typer.echo(f"{prefix} {label}", err=True)
             details = _format_verify_details(item)
             if details:
@@ -236,17 +243,18 @@ def _emit_verify_report(
     if receipt_path is not None:
         typer.echo(f"Wrote receipt {receipt_path}")
 
+    skipped_suffix = f", {report.skipped_count} skipped" if report.skipped_count > 0 else ""
     if part is None:
         summary = (
             f"Verified {len(report.checks)} check(s): "
             f"{report.held_count} held, {report.violated_count} violated, "
-            f"{report.tool_error_count} tool error(s)."
+            f"{report.tool_error_count} tool error(s){skipped_suffix}."
         )
     else:
         summary = (
             f"Verified part {part.label} ({len(report.checks)} check(s)): "
             f"{report.held_count} held, {report.violated_count} violated, "
-            f"{report.tool_error_count} tool error(s)."
+            f"{report.tool_error_count} tool error(s){skipped_suffix}."
         )
     typer.echo(summary, err=report.exit_code != VERIFY_EXIT_OK)
     return report.exit_code
@@ -258,11 +266,13 @@ def _emit_verify_join_report(report: VerifyJoinReport) -> int:
     for issue in report.issues:
         typer.echo(f"JOIN_ERROR {issue}", err=True)
 
+    skipped_suffix = f", {report.skipped_count} skipped" if report.skipped_count > 0 else ""
     summary = (
         f"Joined {len(report.receipts)} receipt(s), "
         f"{len(report.checks)}/{report.expected_check_count} check(s): "
         f"{report.held_count} held, {report.violated_count} violated, "
-        f"{report.tool_error_count} tool error(s), {len(report.issues)} join error(s)."
+        f"{report.tool_error_count} tool error(s){skipped_suffix}, "
+        f"{len(report.issues)} join error(s)."
     )
     typer.echo(summary, err=report.exit_code != VERIFY_EXIT_OK)
     return report.exit_code

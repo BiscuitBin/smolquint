@@ -65,6 +65,7 @@ class VerifyOutcome(StrEnum):
     HELD = "held"
     VIOLATED = "violated"
     TOOL_ERROR = "tool_error"
+    SKIPPED = "skipped"
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ class VerifyCheckResult:
     spec: Path
     main: str
     outcome: VerifyOutcome
-    raw_status: QuintVerifyStatus
+    raw_status: QuintVerifyStatus | None
     target: str | None = None
     invariants: tuple[str, ...] = ()
     detail: str | None = None
@@ -121,7 +122,7 @@ class VerifyCheckResult:
             "spec": self.spec.as_posix(),
             "main": self.main,
             "outcome": self.outcome.value,
-            "raw_status": self.raw_status.value,
+            "raw_status": None if self.raw_status is None else self.raw_status.value,
             "target": self.target,
             "invariants": list(self.invariants),
             "detail": self.detail,
@@ -153,6 +154,11 @@ class VerifyReport:
     def tool_error_count(self) -> int:
         """Return the number of checks that hit a tool error."""
         return sum(1 for item in self.checks if item.outcome is VerifyOutcome.TOOL_ERROR)
+
+    @property
+    def skipped_count(self) -> int:
+        """Return the number of checks that were skipped."""
+        return sum(1 for item in self.checks if item.outcome is VerifyOutcome.SKIPPED)
 
     @property
     def outcome(self) -> VerifyOutcome:
@@ -1031,6 +1037,35 @@ async def verify_witness(  # noqa: PLR0913  Explicit injected seams plus optiona
     )
 
 
+def make_skipped_instance_result(
+    *,
+    instance: VerifyInstanceConfig,
+    check_id: str,
+    invariants: tuple[str, ...],
+    canary_outcome: VerifyOutcome,
+) -> VerifyCheckResult:
+    """Build a `SKIPPED` result for an instance pass or shard whose canary did not hold."""
+    return VerifyCheckResult(
+        check_id=check_id,
+        kind=VerifyCheckKind.INSTANCE,
+        instance=instance.name,
+        spec=instance.spec,
+        main=instance.main,
+        outcome=VerifyOutcome.SKIPPED,
+        raw_status=None,
+        target=None,
+        invariants=invariants,
+        detail=f"skipped: canary {instance.canary!r} did not hold ({canary_outcome.value})",
+        returncode=None,
+        port=None,
+        attempts=0,
+        stdout="",
+        stderr="",
+        has_trace=False,
+        witness_reached=None,
+    )
+
+
 async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional CommandContext.
     *,
     toolchain: VerifyToolchain,
@@ -1040,30 +1075,42 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> tuple[VerifyCheckResult, ...]:
-    """Run the instance pass (or every pass shard), canary, and each witness for one instance."""
-    results = [
-        await verify_instance(
-            toolchain=toolchain,
-            project_root=project_root,
-            instance=instance,
-            runner=runner,
-            port_allocator=port_allocator,
-            check_id=shard.check_id,
-            invariants=shard.invariants,
-            command_ctx=command_ctx,
-        )
-        for shard in instance_pass_shards(instance)
-    ]
-    results.append(
-        await verify_canary(
-            toolchain=toolchain,
-            project_root=project_root,
-            instance=instance,
-            runner=runner,
-            port_allocator=port_allocator,
-            command_ctx=command_ctx,
-        )
+    """Run canary, instance pass (or shards, skipped if canary fails), and witnesses."""
+    canary_result = await verify_canary(
+        toolchain=toolchain,
+        project_root=project_root,
+        instance=instance,
+        runner=runner,
+        port_allocator=port_allocator,
+        command_ctx=command_ctx,
     )
+    results: list[VerifyCheckResult] = [canary_result]
+    if canary_result.outcome is VerifyOutcome.HELD:
+        results.extend(
+            [
+                await verify_instance(
+                    toolchain=toolchain,
+                    project_root=project_root,
+                    instance=instance,
+                    runner=runner,
+                    port_allocator=port_allocator,
+                    check_id=shard.check_id,
+                    invariants=shard.invariants,
+                    command_ctx=command_ctx,
+                )
+                for shard in instance_pass_shards(instance)
+            ]
+        )
+    else:
+        results.extend(
+            make_skipped_instance_result(
+                instance=instance,
+                check_id=shard.check_id,
+                invariants=shard.invariants,
+                canary_outcome=canary_result.outcome,
+            )
+            for shard in instance_pass_shards(instance)
+        )
     results.extend(
         [
             await verify_witness(

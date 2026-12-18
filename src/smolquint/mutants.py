@@ -1044,6 +1044,7 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
             detail=f"tool error: {exc}",
         )
 
+    assert raw_result.raw_status is not None  # noqa: S101  Executed mutant check sets raw_status.
     outcome, detail = classify_mutant_outcome(
         raw_result.raw_status,
         has_trace=raw_result.has_trace,

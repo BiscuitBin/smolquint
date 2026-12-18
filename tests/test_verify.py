@@ -637,9 +637,9 @@ def test_cli_verify_installs_tools_starts_owned_server_reuses_cache_and_isolates
     assert len(set(ports.allocated)) == expected_four_checks
     _assert_owned_server_and_quint_invocation(
         project=project,
-        srv_call=proc_runner.server_calls[0],
-        quint_call=proc_runner.quint_calls[0],
-        port=ports.allocated[0],
+        srv_call=proc_runner.server_calls[1],
+        quint_call=proc_runner.quint_calls[1],
+        port=ports.allocated[1],
     )
 
     # Second run reuses all four cached tools with zero downloads.
@@ -1279,13 +1279,16 @@ def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_e
     )
     monkeypatch.chdir(project)
 
+    port_err_call = 2
+    tempdir_err_call = 3
+
     class _FlakyPortAllocator:
         def __init__(self) -> None:
             self.calls = 0
 
         def allocate(self) -> int:
             self.calls += 1
-            if self.calls == 1:
+            if self.calls == port_err_call:
                 msg = "ephemeral ports exhausted"
                 raise OSError(msg)
             return 46_000 + self.calls
@@ -1302,7 +1305,7 @@ def test_cli_verify_port_allocation_and_tempdir_oserrors_are_per_instance_tool_e
     ) -> _tempfile.TemporaryDirectory[str]:
         if prefix is not None and prefix.startswith("smolquint-verify-"):
             tempdir_calls[0] += 1
-            if tempdir_calls[0] == EXPECTED_TWO_CHECKS:
+            if tempdir_calls[0] == tempdir_err_call:
                 msg = "no space left on device"
                 raise OSError(msg)
         return real_tempdir(

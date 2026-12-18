@@ -769,7 +769,8 @@ def test_load_receipt_rejects_missing_dir_fifo_bad_json_and_tampered_fields(
         ("missing_key", {}, ("config_hash",)),
         ("bad_format", {"format": "other.receipt"}, ()),
         ("bad_schema_bool", {"schema_version": True}, ()),
-        ("bad_schema_ver", {"schema_version": 2}, ()),
+        ("bad_schema_ver_old", {"schema_version": 1}, ()),
+        ("bad_schema_ver_new", {"schema_version": 3}, ()),
         ("empty_smolquint_ver", {"smolquint_version": ""}, ()),
         ("bad_part_type", {"part": "1/2"}, ()),
         ("bad_part_keys", {"part": {"index": 1}}, ()),
@@ -2559,3 +2560,309 @@ async def test_quint_import_discovery_preserves_double_slash_in_quoted_paths(
     join_rep = join_verify_receipts(project, [receipt_path], pins=pins)
     assert join_rep.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert any("Config mismatch" in msg for msg in join_rep.issues)
+
+
+def _failing_canary_handler(canary_mode: str) -> Callable[[ProcessRequest], ProcessResult]:
+    def handle(request: ProcessRequest) -> ProcessResult:
+        if any(arg == "--invariant=canary_moves" for arg in request.argv):
+            if canary_mode == "violated":
+                _write_json_out(request, {"stage": "verifying", "status": "ok"})
+                return ProcessResult(returncode=0, stdout="", stderr="")
+            _write_json_out(request, {"stage": "typechecking", "message": "bad canary"})
+            return ProcessResult(returncode=1, stdout="", stderr="")
+        return _default_passing_quint_handler(request)
+
+    return handle
+
+
+@pytest.mark.parametrize(
+    ("canary_mode", "expected_exit", "expected_outcome_label"),
+    [
+        ("violated", VERIFY_EXIT_VIOLATION, "violated"),
+        ("tool_error", VERIFY_EXIT_TOOL_ERROR, "tool_error"),
+    ],
+)
+def test_split_part_runs_canary_before_shard_skips_same_part_shard_and_joins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    canary_mode: str,
+    expected_exit: int,
+    expected_outcome_label: str,
+) -> None:
+    """Split part runs canaries first, skips same-part shards on failure, and round-trips join."""
+    project = _make_full_project(
+        tmp_path / "proj",
+        verify_toml=(
+            "[[verify.instances]]\n"
+            'name = "alpha"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\n'
+            'init = "init"\n'
+            'step = "step"\n'
+            "max_steps = 5\n"
+            'invariants = ["bounded_ok", "non_negative"]\n'
+            "pass_shards = 2\n"
+            'canary = "canary_moves"\n'
+            'witnesses = ["reached_one", "reached_three"]\n'
+            "\n"
+            "[[verify.mutants]]\n"
+            'name = "mut_a"\n'
+            'instance = "alpha"\n'
+            'patch = "mutants/mut_a.patch"\n'
+            "\n"
+            "[[verify.mutants]]\n"
+            'name = "mut_b"\n'
+            'instance = "alpha"\n'
+            'patch = "mutants/mut_b.patch"\n'
+        ),
+    )
+    # plan_verify_checks and select_verify_part stay unchanged (no check moves between parts).
+    planned = plan_verify_checks(load_config(project))
+    assert [c.check_id for c in select_verify_part(planned, VerifyPart(index=1, total=2))] == [
+        "instance:alpha:shard-1-of-2",
+        "canary:alpha:canary_moves",
+        "witness:alpha:reached_three",
+        "mutant:alpha:mut_b",
+    ]
+    assert [c.check_id for c in select_verify_part(planned, VerifyPart(index=2, total=2))] == [
+        "instance:alpha:shard-2-of-2",
+        "witness:alpha:reached_one",
+        "mutant:alpha:mut_a",
+    ]
+
+    pins, payloads = _test_pin_set()
+    part1_receipt, part2_receipt = tmp_path / "part-1.json", tmp_path / "part-2.json"
+    monkeypatch.chdir(project)
+
+    runner1 = _SplitVerifyFakeRunner(_failing_canary_handler(canary_mode))
+    rt1, _, _, _ = _make_runtime(tmp_path / "rt-1", pins=pins, payloads=payloads, runner=runner1)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt1)
+    res1 = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "1/2", "--receipt", str(part1_receipt)],
+        prog_name="smolquint",
+    )
+
+    assert res1.exit_code == expected_exit, res1.output
+    assert [
+        next(arg for arg in call.argv if arg.startswith(("--invariant=", "--observation=")))
+        for call in runner1.quint_calls
+    ] == ["--invariant=canary_moves", "--observation=reached_three", "--invariant=non_negative"]
+    assert "SKIPPED instance:alpha:shard-1-of-2" in res1.stderr
+    assert (
+        f"  skipped: canary 'canary_moves' did not hold ({expected_outcome_label})" in res1.stderr
+    )
+    assert ", 1 skipped." in res1.stderr
+
+    # Part 2/2 runs without alpha's canary, so shard-2-of-2 still executes and holds.
+    runner2 = _SplitVerifyFakeRunner(_failing_canary_handler(canary_mode))
+    rt2, _, _, _ = _make_runtime(tmp_path / "rt-2", pins=pins, payloads=payloads, runner=runner2)
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: rt2)
+    res2 = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "--part", "2/2", "--receipt", str(part2_receipt)],
+        prog_name="smolquint",
+    )
+    assert res2.exit_code == VERIFY_EXIT_OK, res2.output
+    assert "HELD instance:alpha:shard-2-of-2" in res2.stdout
+    assert "skipped" not in res2.stdout
+
+    # Receipt round-trip: schema_version 2, exact skipped fields, and clean offline join.
+    loaded1 = load_verify_receipt(part1_receipt)
+    assert loaded1.schema_version == RECEIPT_SCHEMA_VERSION == EXPECTED_TWO_PARTS
+    skipped = next(c for c in loaded1.checks if c.check_id == "instance:alpha:shard-1-of-2")
+    assert (
+        skipped.outcome,
+        skipped.raw_status,
+        skipped.returncode,
+        skipped.port,
+        skipped.attempts,
+        skipped.has_trace,
+        skipped.witness_reached,
+    ) == (VerifyOutcome.SKIPPED, None, None, None, 0, False, None)
+
+    monkeypatch.setattr(cli_module, "_build_pin_set", lambda: pins)
+    join_res = _cli_runner().invoke(
+        cli_module.app,
+        ["verify", "join", str(part1_receipt), str(part2_receipt)],
+        prog_name="smolquint",
+    )
+    assert join_res.exit_code == expected_exit, join_res.output
+    assert "JOIN_ERROR" not in join_res.stderr
+    skipped_line = "SKIPPED instance:alpha:shard-1-of-2"
+    canary_prefix = "VIOLATED" if canary_mode == "violated" else "TOOL_ERROR"
+    canary_line = f"{canary_prefix} canary:alpha:canary_moves"
+    assert join_res.stderr.index(skipped_line) < join_res.stderr.index(canary_line)
+    assert ", 1 skipped, 0 join error(s)." in join_res.stderr
+
+
+@pytest.mark.anyio
+async def test_split_part_executes_selected_canaries_before_passes_when_canary_holds(
+    tmp_path: Path,
+) -> None:
+    """When canaries hold in a split part, canaries run before passes; witnesses/mutants stay."""
+    project = _make_full_project(tmp_path / "proj", FULL_VERIFY_TOML)
+    pins, payloads = _test_pin_set()
+    receipt_path = tmp_path / "part-1of2.json"
+    # In FULL_VERIFY_TOML with total=2:
+    # planned = [inst:alpha, inst:beta, canary:alpha, canary:beta,
+    #            witness:alpha:reached_one, witness:alpha:reached_three,
+    #            mutant:alpha:mut_a, mutant:beta:mut_b]
+    # part 1/2 selects indices 0,2,4,6 -> [inst:alpha, canary:alpha, witness:reached_one, mut_a]
+    rt, _, runner, _ = _make_runtime(tmp_path / "rt", pins=pins, payloads=payloads)
+    rep = await run_verify(
+        project,
+        rt,
+        part=VerifyPart(index=1, total=2),
+        receipt_path=receipt_path,
+    )
+    assert rep.exit_code == VERIFY_EXIT_OK
+    assert rep.skipped_count == 0
+    assert [c.check_id for c in rep.checks] == [
+        "canary:alpha:canary_moves",
+        "instance:alpha",
+        "witness:alpha:reached_one",
+        "mutant:alpha:mut_a",
+    ]
+    assert [
+        next(arg for arg in call.argv if arg.startswith(("--invariant=", "--observation=")))
+        for call in runner.quint_calls
+    ] == [
+        "--invariant=canary_moves",
+        "--invariant=non_negative,bounded_ok",
+        "--observation=reached_one",
+        "--invariant=bounded_ok",
+    ]
+
+
+@pytest.mark.anyio
+async def test_receipt_load_and_join_validate_skipped_checks_strictly(tmp_path: Path) -> None:
+    """Receipt load enforces skipped shape; join refuses skipped pass without failed canary."""
+    project = _make_full_project(tmp_path / "proj", FULL_VERIFY_TOML)
+    pins, payloads = _test_pin_set()
+
+    # Create a passing 1/1 unsplit receipt to tamper with.
+    passing_receipt = tmp_path / "passing-1of1.json"
+    rt, _, _, _ = _make_runtime(tmp_path / "rt-pass", pins=pins, payloads=payloads)
+    rep = await run_verify(project, rt, receipt_path=passing_receipt)
+    assert rep.exit_code == VERIFY_EXIT_OK
+    base_data = json.loads(passing_receipt.read_text(encoding="utf-8"))
+    inst_entry = next(c for c in base_data["checks"] if c["check_id"] == "instance:alpha")
+
+    valid_skipped_inst: dict[str, object] = {
+        **inst_entry,
+        "outcome": "skipped",
+        "raw_status": None,
+        "target": None,
+        "detail": "skipped: canary 'canary_moves' did not hold (violated)",
+        "returncode": None,
+        "port": None,
+        "attempts": 0,
+        "has_trace": False,
+        "witness_reached": None,
+    }
+
+    # 1. Receipt load rejects top-level skipped, null raw_status/zero attempts on non-skipped,
+    #    and any invalid skipped check shape.
+    bad_top_skipped = json.loads(json.dumps(base_data))
+    bad_top_skipped["outcome"] = "skipped"
+    top_path = tmp_path / "bad_top_skipped.json"
+    top_path.write_text(json.dumps(bad_top_skipped), encoding="utf-8")
+    with pytest.raises(ReceiptError, match="Inconsistent receipt outcome"):
+        load_verify_receipt(top_path)
+
+    bad_check_variants: list[tuple[str, dict[str, object]]] = [
+        ("non_skipped_null_raw_status", {**inst_entry, "raw_status": None}),
+        ("non_skipped_zero_attempts", {**inst_entry, "attempts": 0}),
+        (
+            "skipped_canary_kind",
+            {
+                **valid_skipped_inst,
+                "check_id": "canary:alpha:canary_moves",
+                "kind": "canary",
+            },
+        ),
+        ("skipped_with_raw_status", {**valid_skipped_inst, "raw_status": "ok"}),
+        ("skipped_with_target", {**valid_skipped_inst, "target": "canary_moves"}),
+        ("skipped_with_returncode", {**valid_skipped_inst, "returncode": 0}),
+        ("skipped_with_port", {**valid_skipped_inst, "port": 45_000}),
+        ("skipped_with_attempts_1", {**valid_skipped_inst, "attempts": 1}),
+        ("skipped_with_has_trace", {**valid_skipped_inst, "has_trace": True}),
+        ("skipped_with_witness_reached", {**valid_skipped_inst, "witness_reached": False}),
+        ("skipped_with_null_detail", {**valid_skipped_inst, "detail": None}),
+        ("skipped_with_blank_detail", {**valid_skipped_inst, "detail": "   "}),
+    ]
+    for label, mutated_check in bad_check_variants:
+        doc = json.loads(json.dumps(base_data))
+        doc["checks"] = [
+            mutated_check if c["check_id"] == "instance:alpha" else c for c in doc["checks"]
+        ]
+        bad_path = tmp_path / f"bad_{label}.json"
+        bad_path.write_text(json.dumps(doc), encoding="utf-8")
+        with pytest.raises(ReceiptError, match=r".+"):
+            load_verify_receipt(bad_path)
+
+    # 2. Join refuses a valid-shaped skipped pass whose canary in the same receipt HELD.
+    skipped_while_held = json.loads(json.dumps(base_data))
+    skipped_while_held["checks"] = [
+        valid_skipped_inst if c["check_id"] == "instance:alpha" else c
+        for c in skipped_while_held["checks"]
+    ]
+    held_canary_path = tmp_path / "skipped_with_held_canary.json"
+    held_canary_path.write_text(json.dumps(skipped_while_held), encoding="utf-8")
+    load_verify_receipt(held_canary_path)  # Shape itself is valid.
+    joined_held = join_verify_receipts(project, [held_canary_path], pins=pins)
+    assert joined_held.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any(
+        "canary:alpha:canary_moves" in issue and "held" in issue for issue in joined_held.issues
+    )
+
+    # 3. Join refuses a skipped pass whose canary lives in a DIFFERENT part's receipt.
+    # In FULL_VERIFY_TOML with total=3: instance:alpha is in part 1/3, canary:alpha is in part 3/3.
+    part_paths = [tmp_path / f"p3-{i}.json" for i in range(1, 4)]
+    for idx, ppath in enumerate(part_paths, start=1):
+        prt, _, _, _ = _make_runtime(tmp_path / f"rt-p3-{idx}", pins=pins, payloads=payloads)
+        await run_verify(project, prt, part=VerifyPart(index=idx, total=3), receipt_path=ppath)
+
+    p1_data = json.loads(part_paths[0].read_text(encoding="utf-8"))
+    p1_data["checks"] = [
+        valid_skipped_inst if c["check_id"] == "instance:alpha" else c for c in p1_data["checks"]
+    ]
+    p1_forged = tmp_path / "p3-1-forged-skip.json"
+    p1_forged.write_text(json.dumps(p1_data), encoding="utf-8")
+    joined_cross_part = join_verify_receipts(
+        project, [p1_forged, part_paths[1], part_paths[2]], pins=pins
+    )
+    assert joined_cross_part.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("same receipt" in issue for issue in joined_cross_part.issues)
+
+
+@pytest.mark.anyio
+async def test_run_verify_replaces_stale_schema_1_receipt_while_join_refuses_schema_1(
+    tmp_path: Path,
+) -> None:
+    """Stale schema-1 receipts at `--receipt` are replaced, while `verify join` refuses them."""
+    project = _make_full_project(tmp_path / "proj", FULL_VERIFY_TOML)
+    pins, payloads = _test_pin_set()
+    receipt_path = tmp_path / "part-1.json"
+
+    # Write a genuine receipt, then downgrade its schema_version to 1 to simulate a prior release.
+    rt_seed, _, _, _ = _make_runtime(tmp_path / "rt-seed", pins=pins, payloads=payloads)
+    await run_verify(project, rt_seed, receipt_path=receipt_path)
+    v1_doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    v1_doc["schema_version"] = 1
+    receipt_path.write_text(json.dumps(v1_doc, indent=2) + "\n", encoding="utf-8")
+
+    # Join and load_verify_receipt still refuse schema_version 1.
+    with pytest.raises(ReceiptError, match="Unsupported receipt schema_version 1"):
+        load_verify_receipt(receipt_path)
+    v1_join = join_verify_receipts(project, [receipt_path], pins=pins)
+    assert v1_join.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert any("Unsupported receipt schema_version 1" in issue for issue in v1_join.issues)
+
+    # Running verify with `--receipt` pointing at that schema-1 receipt removes and replaces it.
+    rt_next, _, _, _ = _make_runtime(tmp_path / "rt-next", pins=pins, payloads=payloads)
+    rep = await run_verify(project, rt_next, receipt_path=receipt_path)
+    assert rep.exit_code == VERIFY_EXIT_OK
+    replaced = load_verify_receipt(receipt_path)
+    assert replaced.schema_version == RECEIPT_SCHEMA_VERSION == EXPECTED_TWO_PARTS

@@ -639,10 +639,10 @@ async def test_verify_witness_runs_single_observation_flag_and_checks_reached(
 
 
 @pytest.mark.anyio
-async def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_order(
+async def test_verify_instance_checks_runs_canary_before_instance_and_witnesses_in_order(
     tmp_path: Path,
 ) -> None:
-    """`verify_instance_checks` emits instance, canary, and each witness result in order."""
+    """`verify_instance_checks` runs canary before instance pass, then each witness in order."""
     inst = _sample_instance(witnesses=("w_one", "w_two"))
     toolchain = _make_toolchain(tmp_path)
 
@@ -680,16 +680,25 @@ async def test_verify_instance_checks_runs_instance_canary_and_each_witness_in_o
     )
 
     assert [r.check_id for r in results] == [
-        "instance:counter_safe",
         "canary:counter_safe:canary_moves",
+        "instance:counter_safe",
         "witness:counter_safe:w_one",
         "witness:counter_safe:w_two",
     ]
     assert [r.kind for r in results] == [
-        VerifyCheckKind.INSTANCE,
         VerifyCheckKind.CANARY,
+        VerifyCheckKind.INSTANCE,
         VerifyCheckKind.WITNESS,
         VerifyCheckKind.WITNESS,
+    ]
+    assert [
+        next(arg for arg in call.argv if arg.startswith(("--invariant=", "--observation=")))
+        for call in runner.quint_calls
+    ] == [
+        "--invariant=canary_moves",
+        "--invariant=non_negative,bounded",
+        "--observation=w_one",
+        "--observation=w_two",
     ]
     assert all(r.outcome is VerifyOutcome.HELD for r in results)
     assert len(ports.allocated) == len(results)
@@ -701,7 +710,7 @@ def test_cli_verify_passes_when_instance_canary_and_witnesses_all_succeed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`smolquint verify` exits 0 when instance, canary, and all witnesses succeed."""
+    """`smolquint verify` exits 0 and runs canary before instance pass and witnesses."""
     project = _make_project(
         tmp_path,
         (
@@ -758,13 +767,116 @@ def test_cli_verify_passes_when_instance_canary_and_witnesses_all_succeed(
 
     assert res.exit_code == VERIFY_EXIT_OK, res.output
     assert res.stderr == ""
-    assert "HELD instance:counter_ok" in res.stdout
-    assert "HELD canary:counter_ok:canary_moves" in res.stdout
-    assert "HELD witness:counter_ok:reached_one" in res.stdout
-    assert "HELD witness:counter_ok:reached_three" in res.stdout
+    canary_line = "HELD canary:counter_ok:canary_moves"
+    instance_line = "HELD instance:counter_ok"
+    w1_line = "HELD witness:counter_ok:reached_one"
+    w2_line = "HELD witness:counter_ok:reached_three"
+    assert canary_line in res.stdout
+    assert instance_line in res.stdout
+    assert w1_line in res.stdout
+    assert w2_line in res.stdout
+    assert (
+        res.stdout.index(canary_line)
+        < res.stdout.index(instance_line)
+        < res.stdout.index(w1_line)
+        < res.stdout.index(w2_line)
+    )
     assert "Verified 4 check(s): 4 held, 0 violated, 0 tool error(s)." in res.stdout
     assert len(runner.server_calls) == len(ports.allocated) == len(runner.quint_calls)
     assert all(h.terminated for h in runner.server_handles)
+
+
+def test_cli_verify_runs_each_instance_canary_before_its_pass_and_shards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Across multiple instances, each canary runs before its pass/shards, with witnesses after."""
+    project = _make_project(
+        tmp_path,
+        (
+            "[[verify.instances]]\n"
+            'name = "first_inst"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\n'
+            'init = "init"\n'
+            'step = "step"\n'
+            "max_steps = 5\n"
+            'invariants = ["inv_a"]\n'
+            'canary = "canary_first"\n'
+            'witnesses = ["w_first"]\n'
+            "\n"
+            "[[verify.instances]]\n"
+            'name = "sharded_inst"\n'
+            'spec = "specs/counter.qnt"\n'
+            'main = "counter"\n'
+            'init = "init"\n'
+            'step = "step"\n'
+            "max_steps = 5\n"
+            'invariants = ["inv_1", "inv_2", "inv_3"]\n'
+            "pass_shards = 2\n"
+            'canary = "canary_second"\n'
+            'witnesses = ["w_second"]\n'
+        ),
+    )
+    monkeypatch.chdir(project)
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        if _has_flag_prefix(request.argv, "--observation="):
+            obs = _extract_flag(request.argv, "--observation=")
+            _write_json_out(
+                request,
+                {"stage": "verifying", "status": "observed", "reached": [obs]},
+            )
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        inv = _extract_flag(request.argv, "--invariant=")
+        if inv.startswith("canary_"):
+            _write_json_out(
+                request,
+                {
+                    "stage": "verifying",
+                    "status": "violation",
+                    "message": "found a counterexample",
+                    "trace": NON_EMPTY_TRACE,
+                },
+            )
+            return ProcessResult(returncode=1, stdout="", stderr="")
+        _write_json_out(request, {"stage": "verifying", "status": "ok"})
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runtime, _dl, runner, _ports = _make_runtime(
+        tmp_path,
+        process_runner=_VerifyFakeRunner(handle),
+    )
+    monkeypatch.setattr(cli_module, "_build_runtime", lambda: runtime)
+
+    res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
+
+    assert res.exit_code == VERIFY_EXIT_OK, res.output
+    assert res.stderr == ""
+    assert [
+        next(arg for arg in call.argv if arg.startswith(("--invariant=", "--observation=")))
+        for call in runner.quint_calls
+    ] == [
+        "--invariant=canary_first",
+        "--invariant=inv_a",
+        "--observation=w_first",
+        "--invariant=canary_second",
+        "--invariant=inv_1,inv_3",
+        "--invariant=inv_2",
+        "--observation=w_second",
+    ]
+    lines = [
+        line.split(" (", 1)[0] for line in res.stdout.splitlines() if line.startswith("HELD ")
+    ]
+    assert lines == [
+        "HELD canary:first_inst:canary_first",
+        "HELD instance:first_inst",
+        "HELD witness:first_inst:w_first",
+        "HELD canary:sharded_inst:canary_second",
+        "HELD instance:sharded_inst:shard-1-of-2",
+        "HELD instance:sharded_inst:shard-2-of-2",
+        "HELD witness:sharded_inst:w_second",
+    ]
 
 
 def test_cli_verify_fails_when_canary_holds_on_vacuous_instance_and_names_why(
@@ -793,7 +905,7 @@ def test_cli_verify_fails_when_canary_holds_on_vacuous_instance_and_names_why(
         _write_json_out(request, {"stage": "verifying", "status": "ok"})
         return ProcessResult(returncode=0, stdout="", stderr="")
 
-    runtime, _dl, _runner, _ports = _make_runtime(
+    runtime, _dl, runner, _ports = _make_runtime(
         tmp_path,
         process_runner=_VerifyFakeRunner(handle),
     )
@@ -802,10 +914,13 @@ def test_cli_verify_fails_when_canary_holds_on_vacuous_instance_and_names_why(
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
     assert res.exit_code == VERIFY_EXIT_VIOLATION
-    assert "HELD instance:vacuous_inst" in res.stdout
+    assert res.stdout == ""
+    assert len(runner.quint_calls) == 1
     assert "VIOLATED canary:vacuous_inst:canary_moves" in res.stderr
     assert "canary 'canary_moves' held instead of failing" in res.stderr
-    assert "1 held, 1 violated, 0 tool error(s)" in res.stderr
+    assert "SKIPPED instance:vacuous_inst" in res.stderr
+    assert "  skipped: canary 'canary_moves' did not hold (violated)" in res.stderr
+    assert "0 held, 1 violated, 0 tool error(s), 1 skipped." in res.stderr
 
 
 def test_cli_verify_fails_when_witness_is_not_observed_and_names_why(
@@ -877,14 +992,14 @@ def test_cli_verify_fails_when_witness_is_not_observed_and_names_why(
     assert "HELD witness:counter_w:reached_one" in res.stdout
     assert "VIOLATED witness:counter_w:unreachable_ten" in res.stderr
     assert "witness 'unreachable_ten' was not observed" in res.stderr
-    assert "3 held, 1 violated, 0 tool error(s)" in res.stderr
+    assert "3 held, 1 violated, 0 tool error(s)." in res.stderr
 
 
 def test_cli_verify_tool_errors_in_canary_and_witness_never_count_as_expected_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tool errors in canary or witness runs (type error, wrong reached, signal, launch) exit 3."""
+    """Tool errors in canary or witness runs exit 3; a tool-errored canary skips its pass."""
     project = _make_project(
         tmp_path,
         (
@@ -924,8 +1039,8 @@ def test_cli_verify_tool_errors_in_canary_and_witness_never_count_as_expected_re
                 {"stage": "typechecking", "message": "Argument error"},
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
-        _write_json_out(request, {"stage": "verifying", "status": "ok"})
-        return ProcessResult(returncode=0, stdout="", stderr="")
+        msg = f"instance pass should have been skipped: {request.argv!r}"
+        raise AssertionError(msg)
 
     runtime, _dl, runner, _ports = _make_runtime(
         tmp_path,
@@ -936,14 +1051,16 @@ def test_cli_verify_tool_errors_in_canary_and_witness_never_count_as_expected_re
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
 
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "HELD instance:bad_canary" in res.stdout
+    assert res.stdout == ""
     assert "TOOL_ERROR canary:bad_canary:missing_canary" in res.stderr
     assert "Argument error" in res.stderr
+    assert "SKIPPED instance:bad_canary" in res.stderr
+    assert "  skipped: canary 'missing_canary' did not hold (tool_error)" in res.stderr
     assert "TOOL_ERROR witness:bad_canary:wrong_reached" in res.stderr
     assert "not listed in reached" in res.stderr
     assert "TOOL_ERROR witness:bad_canary:signal_witness" in res.stderr
     assert "TOOL_ERROR witness:bad_canary:launch_witness" in res.stderr
-    assert "1 held, 0 violated, 4 tool error(s)" in res.stderr
+    assert "0 held, 0 violated, 4 tool error(s), 1 skipped." in res.stderr
     assert all(h.terminated for h in runner.server_handles)
 
 
@@ -1048,10 +1165,10 @@ def test_canary_rejects_null_empty_and_mixed_trace_elements_as_tool_error(
                 },
             )
             return ProcessResult(returncode=1, stdout="", stderr="")
-        _write_json_out(request, {"stage": "verifying", "status": "ok"})
-        return ProcessResult(returncode=0, stdout="", stderr="")
+        msg = f"instance pass should have been skipped: {request.argv!r}"
+        raise AssertionError(msg)
 
-    runtime, _dl, _runner, _ports = _make_runtime(
+    runtime, _dl, runner, _ports = _make_runtime(
         tmp_path,
         process_runner=_VerifyFakeRunner(handle),
     )
@@ -1059,9 +1176,11 @@ def test_canary_rejects_null_empty_and_mixed_trace_elements_as_tool_error(
 
     res = _cli_runner().invoke(cli_module.app, ["verify"], prog_name="smolquint")
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
-    assert "HELD instance:bad_trace_inst" in res.stdout
+    assert res.stdout == ""
+    assert len(runner.quint_calls) == 1
     assert "TOOL_ERROR canary:bad_trace_inst:canary_moves" in res.stderr
-    assert "1 held, 0 violated, 1 tool error(s)" in res.stderr
+    assert "SKIPPED instance:bad_trace_inst" in res.stderr
+    assert "0 held, 0 violated, 1 tool error(s), 1 skipped." in res.stderr
 
 
 def test_cli_verify_interruption_during_witness_reports_check_id_and_signal_and_tears_down(

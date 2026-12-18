@@ -787,7 +787,7 @@ def _check_canary_and_witness_live(
     vacuous_proc = _run_smolquint(smolquint_bin, ["verify"], cwd=vacuous_copy, env=offline_env)
     if (
         vacuous_proc.returncode != VERIFY_EXIT_VIOLATION
-        or "HELD instance:vacuous_counter" not in vacuous_proc.stdout
+        or "SKIPPED instance:vacuous_counter" not in vacuous_proc.stderr
         or "VIOLATED canary:vacuous_counter:canary_reaches_one" not in vacuous_proc.stderr
         or "held instead of failing" not in vacuous_proc.stderr
     ):
