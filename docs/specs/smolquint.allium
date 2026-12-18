@@ -360,10 +360,17 @@ entity VerifyInstance {
     invariants: Set<String>
     pass_shards: Integer
     canary: String
-    expected_raw_status: VerifyRawStatus
     expected_canary_raw_status: VerifyRawStatus
     canary_has_trace: Boolean
+    shards: Set<VerifyPassShard>
     witnesses: Set<VerifyWitness>
+}
+
+-- One planned invariant pass shard of a verify instance.
+entity VerifyPassShard {
+    check_id: String
+    invariants: Set<String>
+    expected_raw_status: VerifyRawStatus
 }
 
 -- An explicitly configured witness observation on a verify instance.
@@ -644,6 +651,11 @@ rule InitProject {
         expected_outcome: passed,
         failed_test_names: {}
     )
+    ensures: starter_shard = VerifyPassShard.created(
+        check_id: instance_check_id("counter_non_negative"),
+        invariants: {"non_negative"},
+        expected_raw_status: ok
+    )
     ensures: starter_witness = VerifyWitness.created(
         name: "reached_three",
         expected_raw_status: observed,
@@ -660,9 +672,9 @@ rule InitProject {
         invariants: {"non_negative"},
         pass_shards: 1,
         canary: "canary_counter_moves",
-        expected_raw_status: ok,
         expected_canary_raw_status: violation,
         canary_has_trace: true,
+        shards: {starter_shard},
         witnesses: {starter_witness}
     )
     ensures: project.specs = {starter}
@@ -1627,7 +1639,7 @@ rule VerifyPassesWhenAllInstancesHold {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) = held
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) = held)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = held
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = held)
     ensures: inv = VerifyInvocation.created(
@@ -1646,7 +1658,7 @@ rule VerifyPassesWhenAllInstancesHold {
                     instance: inst,
                     invariants: shard.invariants,
                     outcome: held,
-                    raw_status: inst.expected_raw_status,
+                    raw_status: shard.expected_raw_status,
                     port: allocate_free_port(shard),
                     server_stopped: true
                 )
@@ -1714,11 +1726,11 @@ rule VerifyReportsViolationWithDistinctExitCode {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) != tool_error
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) != tool_error)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) != tool_error
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) != tool_error)
     requires: exists inst in project.verify_instances with (
-        classify_instance_outcome(inst.expected_raw_status) = violated
+        (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = violated)
         or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = violated
         or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = violated)
     )
@@ -1737,8 +1749,8 @@ rule VerifyReportsViolationWithDistinctExitCode {
                     kind: instance,
                     instance: inst,
                     invariants: shard.invariants,
-                    outcome: classify_instance_outcome(inst.expected_raw_status),
-                    raw_status: inst.expected_raw_status,
+                    outcome: classify_instance_outcome(shard.expected_raw_status),
+                    raw_status: shard.expected_raw_status,
                     port: allocate_free_port(shard),
                     server_stopped: true
                 )
@@ -1789,7 +1801,7 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: exists inst in project.verify_instances with (
-        classify_instance_outcome(inst.expected_raw_status) = tool_error
+        (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = tool_error)
         or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = tool_error
         or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = tool_error)
     )
@@ -1808,8 +1820,8 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                     kind: instance,
                     instance: inst,
                     invariants: shard.invariants,
-                    outcome: classify_instance_outcome(inst.expected_raw_status),
-                    raw_status: inst.expected_raw_status,
+                    outcome: classify_instance_outcome(shard.expected_raw_status),
+                    raw_status: shard.expected_raw_status,
                     port: allocate_free_port(shard),
                     server_stopped: true
                 )
@@ -1886,7 +1898,7 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) = held
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) = held)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = held
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = held)
     requires: for m in project.verify_mutants: m.expected_raw_status = violation and m.expected_has_trace
@@ -1938,14 +1950,14 @@ rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
     requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
     requires: for inst in project.verify_instances:
-        classify_instance_outcome(inst.expected_raw_status) != tool_error
+        (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) != tool_error)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) != tool_error
         and (for w in inst.witnesses: classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) != tool_error)
     requires: for m in project.verify_mutants: classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) != tool_error
     requires:
         (exists m in project.verify_mutants with classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = violated)
         or (exists inst in project.verify_instances with (
-            classify_instance_outcome(inst.expected_raw_status) = violated
+            (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = violated)
             or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = violated
             or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = violated)
         ))
@@ -2000,7 +2012,7 @@ rule VerifyMutantReportsHeaderPatchOrToolError {
             or classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = tool_error
         ))
         or (exists inst in project.verify_instances with (
-            classify_instance_outcome(inst.expected_raw_status) = tool_error
+            (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = tool_error)
             or classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = tool_error
             or (exists w in inst.witnesses with classify_witness_outcome(w.expected_raw_status, w.observed_in_reached) = tool_error)
         ))
@@ -2570,7 +2582,8 @@ invariant VerifyInstancesExplicitlyConfigured {
 
 invariant InstancePassShardsContract {
     for inst in VerifyInstances:
-        instance_pass_shards(inst).count = inst.pass_shards
+        instance_pass_shards(inst) = inst.shards
+        and instance_pass_shards(inst).count = inst.pass_shards
         and (for shard in instance_pass_shards(inst): shard.invariants.count > 0)
         and (
             inst.pass_shards = 1 implies
