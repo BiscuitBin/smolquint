@@ -1138,6 +1138,115 @@ async def test_resolved_declaration_in_another_module_is_compared_and_rebind_ref
     )
 
 
+@pytest.mark.anyio
+async def test_r1_tupled_lambda_param_id_shift_passes_and_body_change_refused(
+    tmp_path: Path,
+) -> None:
+    """Shifted `quintTupledLambdaParam<id>` suffixes pass; editing the lambda body is refused."""
+    project = _make_project(tmp_path / "tupled", [("m", GOOD_PATCH)])
+
+    def _make_handler(*, mutate_body: bool) -> Callable[[ProcessRequest], ProcessResult]:
+        def _handler(request: ProcessRequest) -> ProcessResult:
+            mutated = _spec_contains(request, "n - 1")
+            o = 500 if mutated else 0
+            param_name = f"quintTupledLambdaParam{o + 17}"
+            opcode = "ilt" if (mutated and mutate_body) else "igte"
+            prop_expr: dict[str, object] = {
+                "id": o + 10,
+                "kind": "app",
+                "opcode": "forall",
+                "args": [
+                    {"id": o + 11, "kind": "name", "name": "pairs"},
+                    {
+                        "id": o + 12,
+                        "kind": "lambda",
+                        "qualifier": "val",
+                        "params": [{"id": o + 17, "kind": "param", "name": param_name}],
+                        "expr": {
+                            "id": o + 18,
+                            "kind": "app",
+                            "opcode": opcode,
+                            "args": [
+                                {"id": o + 19, "kind": "name", "name": param_name},
+                                {"id": o + 20, "kind": "int", "value": 0},
+                            ],
+                        },
+                    },
+                ],
+            }
+            decls = [
+                _val_decl(o + 5, "NonNegative", prop_expr),
+                _probe_decl(o + 30, o + 31, "NonNegative"),
+            ]
+            table = {
+                str(o + 19): {"id": o + 17, "kind": "param", "name": param_name},
+                str(o + 31): {"id": o + 5, "kind": "def", "name": "NonNegative", "depth": 0},
+            }
+            _write_out_json(
+                request,
+                _ir_doc([{"id": o + 1, "name": "counter", "declarations": decls}], table),
+            )
+            return ProcessResult(returncode=0, stdout="", stderr="")
+
+        return _handler
+
+    ok_res = await _run_preflight(tmp_path, project, _make_handler(mutate_body=False))
+    assert ok_res[0].passed is True
+
+    bad_res = await _run_preflight(tmp_path, project, _make_handler(mutate_body=True))
+    assert bad_res[0].passed is False
+    assert bad_res[0].error is not None
+    assert (
+        bad_res[0].error.detail
+        == "mutant patch 'mutants/m.patch' changes the property it names: 'NonNegative'"
+    )
+
+
+@pytest.mark.anyio
+async def test_r1_user_helper_with_probe_prefix_is_still_checked(tmp_path: Path) -> None:
+    """Only exact injected `(module, smolquint_probe_<k>)` probes are skipped, not user helpers."""
+    project = _make_project(tmp_path / "probe_prefix", [("m", GOOD_PATCH)])
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        mutated = _spec_contains(request, "n - 1")
+        o = 100 if mutated else 0
+        decls = [
+            _val_decl(
+                o + 1,
+                "smolquint_probe_helper",
+                {"id": o + 2, "kind": "int", "value": 99 if mutated else 10},
+            ),
+            _val_decl(
+                o + 3,
+                "NonNegative",
+                {"id": o + 4, "kind": "name", "name": "smolquint_probe_helper"},
+            ),
+            _probe_decl(o + 5, o + 6, "NonNegative"),
+        ]
+        table = {
+            str(o + 4): {
+                "id": o + 1,
+                "kind": "def",
+                "name": "smolquint_probe_helper",
+                "depth": 0,
+            },
+            str(o + 6): {"id": o + 3, "kind": "def", "name": "NonNegative", "depth": 0},
+        }
+        _write_out_json(
+            request,
+            _ir_doc([{"id": o + 10, "name": "counter", "declarations": decls}], table),
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    res = await _run_preflight(tmp_path, project, handle)
+    assert res[0].passed is False
+    assert res[0].error is not None
+    assert res[0].error.detail == (
+        "mutant patch 'mutants/m.patch' changes 'smolquint_probe_helper', "
+        "which property 'NonNegative' uses"
+    )
+
+
 # ----------------------------------------------------------- R2 + R4 CLI ---
 
 

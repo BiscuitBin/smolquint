@@ -1027,6 +1027,7 @@ def _apply_patch_to_snapshot(  # noqa: PLR0913  Explicit mutant, snapshot, and a
 _PROPERTY_DECL_KINDS = frozenset({"def", "var", "const"})
 _IGNORED_IR_KEYS = frozenset({"id", "doc"})
 _PROBE_NAME_PREFIX = "smolquint_probe_"
+_TUPLED_LAMBDA_PARAM_RE = re.compile(r"quintTupledLambdaParam\d+")
 
 
 @dataclass(frozen=True)
@@ -1051,7 +1052,7 @@ class _IndexedTypecheckIr:
 
 
 def _find_module_brace_offset(source_text: str, main_module: str) -> int | None:
-    """Return the offset just after `module <main_module> {` outside comments and strings."""
+    """Return offset after `module <main_module> {` outside comments and single-line strings."""
     masked = _QUINT_COMMENT_OR_STRING_RE.sub(lambda m: " " * len(m.group(0)), source_text)
     match = re.search(rf"(?<![A-Za-z0-9_:])module\s+{re.escape(main_module)}\s*\{{", masked)
     return None if match is None else match.end()
@@ -1100,7 +1101,7 @@ def _index_typecheck_ir(
     data: dict[str, object],
     probe_map: Mapping[tuple[str, str], str],
 ) -> _IndexedTypecheckIr:
-    """Index top-level declarations, resolve probes via `table`, and exclude probes."""
+    """Index top-level declarations, resolve injected probes via `table`, and exclude only them."""
     decls_by_id: dict[int, _TopLevelDecl] = {}
     defs_by_id: dict[int, _TopLevelDecl] = {}
     defs_by_key: dict[tuple[str, str], _TopLevelDecl] = {}
@@ -1113,9 +1114,10 @@ def _index_typecheck_ir(
             if kind not in _PROPERTY_DECL_KINDS:
                 continue
             decl_name = cast("str", decl["name"])
-            if decl_name.startswith(_PROBE_NAME_PREFIX):
+            prop_name = probe_map.get((mod_name, decl_name))
+            if prop_name is not None:
                 expr = cast("dict[str, object]", decl["expr"])
-                probe_expr_ids.append((mod_name, decl_name, cast("int", expr["id"])))
+                probe_expr_ids.append((mod_name, prop_name, cast("int", expr["id"])))
                 continue
             decl_id = cast("int", decl["id"])
             entry = _TopLevelDecl(mod_name, decl_name, kind, decl_id, decl)
@@ -1126,18 +1128,17 @@ def _index_typecheck_ir(
 
     table = cast("dict[str, dict[str, object]]", data["table"])
     probe_targets: dict[tuple[str, str], _TopLevelDecl] = {}
-    for mod_name, probe_name, expr_id in probe_expr_ids:
-        prop_name = probe_map.get((mod_name, probe_name))
+    for mod_name, prop_name, expr_id in probe_expr_ids:
         resolved = table.get(str(expr_id))
         target = decls_by_id.get(cast("int", resolved["id"])) if resolved is not None else None
-        if prop_name is not None and target is not None:
+        if target is not None:
             probe_targets[(mod_name, prop_name)] = target
 
     return _IndexedTypecheckIr(defs_by_id, defs_by_key, probe_targets, table)
 
 
 def _normalize_ir_node(node: object) -> object:
-    """Return a structural copy of a Quint IR subtree with `"id"` and `"doc"` keys removed."""
+    """Copy a Quint IR subtree without `"id"`/`"doc"` keys or tuple-lambda param id suffixes."""
     if isinstance(node, dict):
         return {
             key: _normalize_ir_node(val)
@@ -1146,6 +1147,8 @@ def _normalize_ir_node(node: object) -> object:
         }
     if isinstance(node, list):
         return [_normalize_ir_node(item) for item in node]
+    if isinstance(node, str) and _TUPLED_LAMBDA_PARAM_RE.fullmatch(node):
+        return "quintTupledLambdaParam"
     return node
 
 
