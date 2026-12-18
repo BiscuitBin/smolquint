@@ -25,7 +25,7 @@ from smolquint.fakes import (
     FakePortAllocator,
     FakeProcessRunner,
 )
-from smolquint.mutants import verify_mutant
+from smolquint.mutants import UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.split import (
@@ -236,6 +236,34 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _default_sharded_typecheck_ir() -> dict[str, object]:
+    """Minimal valid Quint 0.35 `typecheck --out` IR declaring sharded counter invariants."""
+    return {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": [
+            {
+                "id": 1,
+                "name": "counter",
+                "declarations": [
+                    {
+                        "id": idx + 2,
+                        "kind": "def",
+                        "name": f"inv{idx}",
+                        "qualifier": "val",
+                        "expr": {"id": idx + 20, "kind": "bool", "value": True},
+                    }
+                    for idx in range(1, 6)
+                ],
+            }
+        ],
+        "table": {},
+        "types": {},
+        "effects": {},
+        "errors": [],
+    }
+
+
 class _ShardVerifyFakeRunner(FakeProcessRunner):
     """Fake async runner handling Apalache server + Quint verify invocations."""
 
@@ -245,7 +273,12 @@ class _ShardVerifyFakeRunner(FakeProcessRunner):
     ) -> None:
         self._quint_handler = quint_handler
         self.quint_calls: list[ProcessRequest] = []
-        super().__init__(start_handler=self._dispatch_start)
+        super().__init__(handler=self._dispatch_run, start_handler=self._dispatch_start)
+
+    def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
+        if len(request.argv) > 1 and request.argv[1] == "typecheck":
+            _write_json_out(request, _default_sharded_typecheck_ir())
+        return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
@@ -306,7 +339,7 @@ def _make_runtime(
         process_runner=active_runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=45_000),
-        patch_applier=FakePatchApplier(),
+        patch_applier=UnifiedDiffPatchApplier(),
     )
     return rt, active_runner
 

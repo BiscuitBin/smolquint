@@ -20,7 +20,6 @@ from smolquint.process import (
 )
 
 DEFAULT_TYPECHECK_TIMEOUT_SECONDS = 120.0
-DEFAULT_PARSE_TIMEOUT_SECONDS = 120.0
 DEFAULT_TEST_TIMEOUT_SECONDS = 120.0
 MINIMAL_POSIX_PATH = ("/usr/bin", "/bin")
 SIGNAL_EXIT_OFFSET = 128
@@ -52,8 +51,8 @@ class TypecheckSpecResult:
 
 
 @dataclass(frozen=True)
-class ParseSpecResult:
-    """Outcome of running `quint parse --out=<json>` on one spec."""
+class TypecheckIrResult:
+    """Outcome of running `quint typecheck --out=<json>` on one spec."""
 
     spec: Path
     passed: bool
@@ -228,33 +227,62 @@ def _interpret_test_report(
     )
 
 
-def _interpret_parse_report(
+def _extract_typecheck_errors(report: dict[str, object]) -> str | None:
+    """Extract human-readable error text from Quint's `--out` JSON (`errors[].explanation`)."""
+    raw_errors = report.get("errors")
+    explanations: list[str] = []
+    if isinstance(raw_errors, list):
+        for entry in raw_errors:
+            if not isinstance(entry, dict):
+                continue
+            raw_text = entry.get("explanation") or entry.get("message")
+            if isinstance(raw_text, str) and raw_text.strip():
+                explanations.append(raw_text.strip())
+    if explanations:
+        return "\n".join(explanations)
+    message = report.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    return None
+
+
+def _is_valid_typecheck_ir(report: dict[str, object]) -> bool:
+    """Return True iff `report` has the Quint `typecheck --out` IR keys and no errors."""
+    stage = report.get("stage")
+    modules = report.get("modules")
+    table = report.get("table")
+    errors = report.get("errors", [])
+    return (
+        stage == "typechecking"
+        and isinstance(modules, list)
+        and all(isinstance(module, dict) for module in modules)
+        and isinstance(table, dict)
+        and isinstance(errors, list)
+        and not errors
+    )
+
+
+def _interpret_typecheck_ir_report(
     *,
     spec: Path,
     result: ProcessResult,
     out_json: Path,
-) -> ParseSpecResult:
-    """Decide `quint parse --out` pass/fail from exit code and parsed JSON payload."""
+) -> TypecheckIrResult:
+    """Decide `quint typecheck --out` pass/fail from exit code and `--out` JSON payload."""
     report = _read_out_json(out_json)
     if result.returncode == 0:
         if report is None:
-            return ParseSpecResult(
+            return TypecheckIrResult(
                 spec=spec,
                 passed=False,
                 returncode=0,
                 stdout=result.stdout,
                 stderr=result.stderr,
-                error="tool error: quint parse did not produce a valid --out JSON report",
+                error="tool error: quint typecheck did not produce a valid --out JSON report",
                 tool_error=True,
             )
-        stage = report.get("stage")
-        modules = report.get("modules")
-        if (
-            stage == "parsing"
-            and isinstance(modules, list)
-            and all(isinstance(module, dict) for module in modules)
-        ):
-            return ParseSpecResult(
+        if _is_valid_typecheck_ir(report):
+            return TypecheckIrResult(
                 spec=spec,
                 passed=True,
                 returncode=0,
@@ -262,39 +290,48 @@ def _interpret_parse_report(
                 stderr=result.stderr,
                 data=report,
             )
-        return ParseSpecResult(
+        return TypecheckIrResult(
             spec=spec,
             passed=False,
             returncode=0,
             stdout=result.stdout,
             stderr=result.stderr,
-            error="tool error: quint parse exited 0 with unexpected --out JSON report",
+            error="tool error: quint typecheck exited 0 with unexpected --out JSON report",
             tool_error=True,
         )
 
     if report is not None:
         stage = report.get("stage")
-        message = report.get("message")
-        message_text = message.strip() if isinstance(message, str) and message.strip() else None
         stage_label = stage if isinstance(stage, str) and stage else "unknown"
-        detail = message_text or f"quint parse exited {result.returncode} in stage {stage_label!r}"
-        return ParseSpecResult(
+        extracted = _extract_typecheck_errors(report)
+        if extracted is not None:
+            return TypecheckIrResult(
+                spec=spec,
+                passed=False,
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                error=extracted,
+                tool_error=result.returncode != 1,
+            )
+        return TypecheckIrResult(
             spec=spec,
             passed=False,
             returncode=result.returncode,
             stdout=result.stdout,
             stderr=result.stderr,
-            error=f"tool error ({stage_label}): {detail}",
+            error=f"quint typecheck exited {result.returncode} in stage {stage_label!r}",
             tool_error=True,
         )
-    return ParseSpecResult(
+    return TypecheckIrResult(
         spec=spec,
         passed=False,
         returncode=result.returncode,
         stdout=result.stdout,
         stderr=result.stderr,
         error=(
-            f"tool error: quint parse exited {result.returncode} without a valid --out JSON report"
+            f"tool error: quint typecheck exited {result.returncode} "
+            "without a valid --out JSON report"
         ),
         tool_error=True,
     )
@@ -345,7 +382,7 @@ def _build_typecheck_request(
     )
 
 
-def _build_parse_request(
+def _build_typecheck_ir_request(
     *,
     toolchain: QuintToolchain,
     project_root: Path,
@@ -353,13 +390,13 @@ def _build_parse_request(
     scratch: str,
     timeout_seconds: float,
 ) -> tuple[ProcessRequest, Path]:
-    """Create isolated scratch dirs and build the `quint parse` ProcessRequest and `--out` path."""
+    """Create isolated scratch dirs and build `quint typecheck --out=<json>` request."""
     scratch_root, env = _prepare_quint_scratch(scratch, quint_home=toolchain.quint_home)
-    out_json = scratch_root / "parse-out.json"
+    out_json = scratch_root / "typecheck-out.json"
     request = ProcessRequest(
         argv=(
             normalize_path(toolchain.binary),
-            "parse",
+            "typecheck",
             f"--out={normalize_path(out_json)}",
             normalize_path(project_root / spec_relpath),
         ),
@@ -466,17 +503,17 @@ async def typecheck_spec(
     )
 
 
-async def parse_spec(
+async def typecheck_spec_ir(
     *,
     toolchain: QuintToolchain,
     project_root: Path,
     spec_relpath: Path,
     runner: ProcessRunner,
-    timeout_seconds: float = DEFAULT_PARSE_TIMEOUT_SECONDS,
-) -> ParseSpecResult:
-    """Run `quint parse --out=<json>` on one spec inside an isolated temporary child env."""
+    timeout_seconds: float = DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
+) -> TypecheckIrResult:
+    """Run `quint typecheck --out=<json>` on one spec inside an isolated temporary child env."""
     with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        request, out_json = _build_parse_request(
+        request, out_json = _build_typecheck_ir_request(
             toolchain=toolchain,
             project_root=project_root,
             spec_relpath=spec_relpath,
@@ -486,7 +523,7 @@ async def parse_spec(
         try:
             result = await runner.run(request)
         except ToolExecutionError as exc:
-            return ParseSpecResult(
+            return TypecheckIrResult(
                 spec=spec_relpath,
                 passed=False,
                 returncode=None,
@@ -497,19 +534,19 @@ async def parse_spec(
             )
 
         if result.timed_out:
-            return ParseSpecResult(
+            return TypecheckIrResult(
                 spec=spec_relpath,
                 passed=False,
                 returncode=result.returncode,
                 stdout=result.stdout,
                 stderr=result.stderr,
-                error=f"tool error: quint parse timed out after {timeout_seconds:g}s",
+                error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
                 tool_error=True,
             )
 
         if result.returncode < 0:
             sig_desc = describe_signal(-result.returncode)
-            return ParseSpecResult(
+            return TypecheckIrResult(
                 spec=spec_relpath,
                 passed=False,
                 returncode=result.returncode,
@@ -519,7 +556,11 @@ async def parse_spec(
                 tool_error=True,
             )
 
-        return _interpret_parse_report(spec=spec_relpath, result=result, out_json=out_json)
+        return _interpret_typecheck_ir_report(
+            spec=spec_relpath,
+            result=result,
+            out_json=out_json,
+        )
 
 
 async def run_spec_test(

@@ -229,6 +229,47 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
 _CANARY = "canary_reaches_one"
 
 
+def _default_counter_typecheck_ir() -> dict[str, object]:
+    """Minimal valid Quint 0.35 `typecheck --out` IR declaring counter properties."""
+    return {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": [
+            {
+                "id": 1,
+                "name": "counter",
+                "declarations": [
+                    {
+                        "id": 2,
+                        "kind": "def",
+                        "name": "bounded_ok",
+                        "qualifier": "val",
+                        "expr": {"id": 3, "kind": "bool", "value": True},
+                    },
+                    {
+                        "id": 4,
+                        "kind": "def",
+                        "name": "non_negative",
+                        "qualifier": "val",
+                        "expr": {"id": 5, "kind": "bool", "value": True},
+                    },
+                    {
+                        "id": 6,
+                        "kind": "def",
+                        "name": "canary_reaches_one",
+                        "qualifier": "val",
+                        "expr": {"id": 7, "kind": "bool", "value": False},
+                    },
+                ],
+            }
+        ],
+        "table": {},
+        "types": {},
+        "effects": {},
+        "errors": [],
+    }
+
+
 class _VerifyFakeRunner(FakeProcessRunner):
     """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
@@ -240,7 +281,12 @@ class _VerifyFakeRunner(FakeProcessRunner):
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
         self.canary_calls: list[ProcessRequest] = []
-        super().__init__(start_handler=self._dispatch_start)
+        super().__init__(handler=self._dispatch_run, start_handler=self._dispatch_start)
+
+    def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
+        if len(request.argv) > 1 and request.argv[1] == "typecheck":
+            _write_json_out(request, _default_counter_typecheck_ir())
+        return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
@@ -2002,6 +2048,13 @@ def test_finding_2_persistent_cleanup_oserror_fails_with_tool_error_exit_3(
             if self._fail:
                 leaked_inners.append(self._inner)
 
+        def __enter__(self) -> str:
+            return self.name
+
+        def __exit__(self, *args: object) -> None:
+            del args
+            self.cleanup()
+
         def cleanup(self) -> None:
             if self._fail:
                 msg = "device or resource busy"
@@ -2419,20 +2472,22 @@ def test_finding_7_wrong_property_mutant_violates_other_invariant_but_fails_veri
 async def test_preflight_mutant_passes_good_and_imported_patches_and_cleans_up(
     tmp_path: Path,
 ) -> None:
-    """`preflight_mutant` validates, patches a temp copy, typechecks it, and cleans up."""
+    """`preflight_mutant` validates, patches a copy, typechecks with `--out`, and cleans up."""
     from smolquint.mutants import preflight_mutant  # noqa: PLC0415  Direct unit test.
     from smolquint.quint import QuintToolchain  # noqa: PLC0415  Direct unit test.
 
     project = _make_mutant_project(tmp_path / "entry_proj")
     cfg = load_config(project)
-    seen_specs: list[Path] = []
-    seen_contents: list[str] = []
+    seen_copy_specs: list[Path] = []
+    seen_copy_contents: list[str] = []
 
     def typecheck_handler(request: ProcessRequest) -> ProcessResult:
         assert request.argv[1] == "typecheck"
         spec_path = Path(request.argv[-1])
-        seen_specs.append(spec_path)
-        seen_contents.append(spec_path.read_text(encoding="utf-8"))
+        if "smolquint-mutant-" in str(spec_path):
+            seen_copy_specs.append(spec_path)
+            seen_copy_contents.append(spec_path.read_text(encoding="utf-8"))
+        _write_json_out(request, _default_counter_typecheck_ir())
         return ProcessResult(returncode=0, stdout="", stderr="")
 
     runner = FakeProcessRunner(typecheck_handler)
@@ -2451,12 +2506,13 @@ async def test_preflight_mutant_passes_good_and_imported_patches_and_cleans_up(
     assert res.property_name == "bounded_ok"
     assert res.check_id == mutant_check_id("counter_holds", "exceed_bound")
     assert runner.started_calls == []
-    assert len(runner.calls) == 1
-    assert len(seen_specs) == 1
-    assert not seen_specs[0].resolve().is_relative_to(project.resolve())
-    assert "count' = count + 2" in seen_contents[0]
-    assert not seen_specs[0].exists()
-    assert not seen_specs[0].parent.parent.exists()
+    expected_calls = 2  # 1 original spec + 1 patched copy
+    assert len(runner.calls) == expected_calls
+    assert len(seen_copy_specs) == 1
+    assert not seen_copy_specs[0].resolve().is_relative_to(project.resolve())
+    assert "count' = count + 2" in seen_copy_contents[0]
+    assert not seen_copy_specs[0].exists()
+    assert not seen_copy_specs[0].parent.parent.exists()
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
 
     # Patch modifying only an imported helper file also passes the no-op check and QuintToolchain.
@@ -2496,7 +2552,12 @@ async def test_preflight_mutant_passes_good_and_imported_patches_and_cleans_up(
         encoding="utf-8",
     )
     imp_cfg = load_config(imp_project)
-    imp_runner = FakeProcessRunner(lambda _req: ProcessResult(returncode=0, stdout="", stderr=""))
+
+    def ok_tc(request: ProcessRequest) -> ProcessResult:
+        _write_json_out(request, _default_counter_typecheck_ir())
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    imp_runner = FakeProcessRunner(ok_tc)
     imp_res = await preflight_mutant(
         toolchain=QuintToolchain(
             binary=tmp_path / "quint",
@@ -2511,8 +2572,8 @@ async def test_preflight_mutant_passes_good_and_imported_patches_and_cleans_up(
     )
     assert imp_res.passed is True
     assert imp_res.error is None
-    assert len(imp_runner.calls) == 1
-    assert imp_runner.calls[0].argv[1] == "typecheck"
+    assert len(imp_runner.calls) == expected_calls
+    assert all(call.argv[1] == "typecheck" for call in imp_runner.calls)
 
 
 @pytest.mark.anyio
@@ -2661,17 +2722,24 @@ async def test_preflight_mutant_rejects_ill_typed_and_typecheck_tool_errors(
 
     project = _make_mutant_project(tmp_path / "ill_typed")
     cfg = load_config(project)
-    seen_specs: list[Path] = []
+    seen_copy_specs: list[Path] = []
     expected_elapsed = 0.25
     ticks = iter([10.0, 10.0 + expected_elapsed])
 
     def type_err_handler(request: ProcessRequest) -> ProcessResult:
-        seen_specs.append(Path(request.argv[-1]))
-        return ProcessResult(
-            returncode=1,
-            stdout="",
-            stderr="Error [QNT000]: Couldn't unify int and str",
+        spec_path = Path(request.argv[-1])
+        if "smolquint-mutant-" not in str(spec_path):
+            _write_json_out(request, _default_counter_typecheck_ir())
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        seen_copy_specs.append(spec_path)
+        _write_json_out(
+            request,
+            {
+                "stage": "typechecking",
+                "errors": [{"explanation": "Couldn't unify int and str"}],
+            },
         )
+        return ProcessResult(returncode=1, stdout="", stderr="")
 
     res = await preflight_mutant(
         toolchain=_make_toolchain(tmp_path),
@@ -2688,23 +2756,25 @@ async def test_preflight_mutant_rejects_ill_typed_and_typecheck_tool_errors(
     assert res.error.target == "bounded_ok"
     assert res.error.returncode == 1
     assert res.error.duration_seconds == expected_elapsed
-    assert "Couldn't unify int and str" in res.error.stderr
     assert res.error.detail is not None
-    assert "typecheck" in res.error.detail
-    assert len(seen_specs) == 1
-    assert not seen_specs[0].exists()
+    assert "Couldn't unify int and str" in res.error.detail
+    assert len(seen_copy_specs) == 1
+    assert not seen_copy_specs[0].exists()
     assert (project / "specs" / "counter.qnt").read_text(encoding="utf-8") == COUNTER_SPEC
 
-    # Tool timeout on typecheck also produces TOOL_ERROR with the timeout detail.
-    timeout_runner = FakeProcessRunner(
-        lambda _req: ProcessResult(returncode=-15, stdout="", stderr="", timed_out=True)
-    )
+    # Tool timeout on mutant typecheck also produces TOOL_ERROR with the timeout detail.
+    def timeout_mutant_handler(request: ProcessRequest) -> ProcessResult:
+        if "smolquint-mutant-" not in request.argv[-1]:
+            _write_json_out(request, _default_counter_typecheck_ir())
+            return ProcessResult(returncode=0, stdout="", stderr="")
+        return ProcessResult(returncode=-15, stdout="", stderr="", timed_out=True)
+
     timeout_res = await preflight_mutant(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
         instance=cfg.verify.instances[0],
         mutant=cfg.verify.mutants[0],
-        runner=timeout_runner,
+        runner=FakeProcessRunner(timeout_mutant_handler),
         patch_applier=UnifiedDiffPatchApplier(),
     )
     assert timeout_res.passed is False
@@ -2719,7 +2789,7 @@ async def test_preflight_mutant_reports_copy_setup_and_cleanup_errors_and_sigter
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Copy setup/cleanup failures return TOOL_ERROR and SIGTERM names the active mutant."""
+    """Copy setup/cleanup failures return TOOL_ERROR and SIGTERM cleans up without check_id."""
     import tempfile as _tempfile  # noqa: PLC0415  Inject TemporaryDirectory errors cleanly.
 
     from smolquint.mutants import preflight_mutant  # noqa: PLC0415  Direct unit test.
@@ -2778,6 +2848,10 @@ async def test_preflight_mutant_reports_copy_setup_and_cleanup_errors_and_sigter
                 raise OSError(msg)
             self._inner.cleanup()
 
+    def ok_tc(request: ProcessRequest) -> ProcessResult:
+        _write_json_out(request, _default_counter_typecheck_ir())
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
     monkeypatch.setattr(_tempfile, "TemporaryDirectory", _StickyTempDir)
     try:
         cleanup_res = await preflight_mutant(
@@ -2785,7 +2859,7 @@ async def test_preflight_mutant_reports_copy_setup_and_cleanup_errors_and_sigter
             project_root=cfg.root,
             instance=cfg.verify.instances[0],
             mutant=cfg.verify.mutants[0],
-            runner=FakeProcessRunner(),
+            runner=FakeProcessRunner(ok_tc),
             patch_applier=UnifiedDiffPatchApplier(),
         )
         assert cleanup_res.passed is False
@@ -2798,29 +2872,38 @@ async def test_preflight_mutant_reports_copy_setup_and_cleanup_errors_and_sigter
         for inner in leaked:
             inner.cleanup()
 
-    # 3. SIGTERM during preflight typecheck removes the temp copy and names the mutant check_id
+
+@pytest.mark.anyio
+async def test_preflight_mutant_sigterm_removes_temp_copy_without_single_check_id(
+    tmp_path: Path,
+) -> None:
+    """SIGTERM during preflight removes the temp copy and omits a single check_id."""
+    from smolquint.mutants import preflight_mutant  # noqa: PLC0415  Direct unit test.
+
+    project = _make_mutant_project(tmp_path / "sigterm_err")
+    cfg = load_config(project)
     captured_roots: list[Path] = []
 
     async def sigterm_typecheck(request: ProcessRequest) -> ProcessResult:
-        captured_roots.append(Path(request.argv[-1]).parent.parent)
-        os.kill(os.getpid(), signal.SIGTERM)
+        if "smolquint-mutant-" in request.argv[-1]:
+            captured_roots.append(Path(request.argv[-1]).parent.parent)
+            os.kill(os.getpid(), signal.SIGTERM)
         await anyio.sleep(60)
         return ProcessResult(returncode=0, stdout="", stderr="")  # pragma: no cover
 
     with pytest.raises(CommandCancelledError) as exc_info:
         await cli_module.run_command_async(
-            lambda ctx: preflight_mutant(
+            lambda _ctx: preflight_mutant(
                 toolchain=_make_toolchain(tmp_path),
                 project_root=cfg.root,
                 instance=cfg.verify.instances[0],
                 mutant=cfg.verify.mutants[0],
                 runner=FakeProcessRunner(sigterm_typecheck),
                 patch_applier=UnifiedDiffPatchApplier(),
-                command_ctx=ctx,
             ),
             command_label="Verification",
         )
     assert exc_info.value.signal_name == "SIGTERM"
-    assert exc_info.value.check_id == "mutant:counter_holds:exceed_bound"
+    assert exc_info.value.check_id is None
     assert len(captured_roots) == 1
     assert not captured_roots[0].exists()

@@ -772,13 +772,29 @@ def test_cli_check_reports_test_tool_and_out_json_contract_errors(
     assert "Failed to start quint" in result.stderr
 
 
-# ------------------------------------------------------ `parse_spec` tests ---
+# ------------------------------------------------ `typecheck_spec_ir` tests ---
+
+
+def test_quint_module_does_not_expose_removed_parse_spec_helpers() -> None:
+    """R3 removed separate `quint parse --out` helpers in favour of `quint typecheck --out`."""
+    import smolquint.quint as quint_module  # noqa: PLC0415  Direct module contract check.
+
+    for removed in (
+        "parse_spec",
+        "ParseSpecResult",
+        "_build_parse_request",
+        "_interpret_parse_report",
+    ):
+        assert not hasattr(quint_module, removed), f"{removed} should be removed per R3"
 
 
 @pytest.mark.anyio
-async def test_parse_spec_builds_isolated_request_and_returns_parsed_ir(tmp_path: Path) -> None:
-    """`parse_spec` runs `quint parse --out=<tmp>` with clean env and returns parsed JSON."""
-    from smolquint.quint import QuintToolchain, parse_spec  # noqa: PLC0415  Direct unit test.
+async def test_typecheck_spec_ir_builds_isolated_request_and_returns_ir(tmp_path: Path) -> None:
+    """`typecheck_spec_ir` runs `quint typecheck --out=<tmp>` cleanly and returns IR JSON."""
+    from smolquint.quint import (  # noqa: PLC0415  Direct unit test.
+        QuintToolchain,
+        typecheck_spec_ir,
+    )
 
     project = tmp_path / "project"
     specs = project / "specs"
@@ -792,9 +808,13 @@ async def test_parse_spec_builds_isolated_request_and_returns_parsed_ir(tmp_path
     quint_bin.write_bytes(FAKE_QUINT_BYTES)
 
     expected_payload: dict[str, object] = {
-        "stage": "parsing",
+        "stage": "typechecking",
         "warnings": [],
         "modules": [{"id": 1, "name": "counter", "declarations": []}],
+        "table": {},
+        "types": {},
+        "effects": {},
+        "errors": [],
     }
     observed_out_paths: list[Path] = []
 
@@ -807,7 +827,7 @@ async def test_parse_spec_builds_isolated_request_and_returns_parsed_ir(tmp_path
     runner = FakeProcessRunner(handle)
     before_entries = sorted(p.relative_to(project) for p in project.rglob("*"))
     expected_timeout = 45.0
-    result = await parse_spec(
+    result = await typecheck_spec_ir(
         toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
         project_root=project,
         spec_relpath=Path("specs/counter.qnt"),
@@ -825,7 +845,7 @@ async def test_parse_spec_builds_isolated_request_and_returns_parsed_ir(tmp_path
     assert len(runner.calls) == 1
     call = runner.calls[0]
     assert call.argv[0] == str(quint_bin.resolve())
-    assert call.argv[1] == "parse"
+    assert call.argv[1] == "typecheck"
     assert call.argv[2].startswith("--out=")
     assert call.argv[3] == str(spec_file.resolve())
     assert call.cwd == project.resolve()
@@ -842,14 +862,59 @@ async def test_parse_spec_builds_isolated_request_and_returns_parsed_ir(tmp_path
     assert sorted(p.relative_to(project) for p in project.rglob("*")) == before_entries
 
 
-def _parse_error_response(case: str, request: ProcessRequest) -> ProcessResult:
-    """Scripted responses for `quint parse --out` error cases."""
+def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessResult:
+    """Scripted responses for `quint typecheck --out` error cases."""
     json_cases: dict[str, tuple[object, int]] = {
-        "wrong_stage_ok": ({"stage": "typechecking", "modules": []}, 0),
-        "missing_modules_ok": ({"stage": "parsing"}, 0),
-        "bad_module_entry_ok": ({"stage": "parsing", "modules": ["not-a-dict"]}, 0),
-        "exit1_with_message": ({"stage": "parsing", "message": "parsing failed"}, 1),
-        "exit1_without_message": ({"stage": "parsing"}, 1),
+        "wrong_stage_ok": ({"stage": "parsing", "modules": [], "table": {}}, 0),
+        "missing_modules_ok": ({"stage": "typechecking", "table": {}}, 0),
+        "bad_module_entry_ok": (
+            {"stage": "typechecking", "modules": ["not-a-dict"], "table": {}},
+            0,
+        ),
+        "missing_table_ok": ({"stage": "typechecking", "modules": []}, 0),
+        "nonempty_errors_ok": (
+            {
+                "stage": "typechecking",
+                "modules": [],
+                "table": {},
+                "errors": [{"explanation": "unexpected"}],
+            },
+            0,
+        ),
+        "exit1_explanation": (
+            {
+                "stage": "typechecking",
+                "errors": [{"explanation": "Couldn't unify int and str", "locs": []}],
+            },
+            1,
+        ),
+        "exit1_multi_explanation": (
+            {
+                "stage": "typechecking",
+                "errors": [
+                    {"explanation": "First type error"},
+                    {"explanation": "Second type error"},
+                ],
+            },
+            1,
+        ),
+        "exit1_message_fallback": (
+            {"stage": "parsing", "errors": [], "message": "unexpected token"},
+            1,
+        ),
+        "exit1_entry_message": (
+            {"stage": "typechecking", "errors": ["ignored", {"message": "from entry message"}]},
+            1,
+        ),
+        "exit1_non_list_errors": (
+            {"stage": "typechecking", "errors": "malformed"},
+            1,
+        ),
+        "exit1_no_detail": ({"stage": "typechecking", "errors": []}, 1),
+        "exit2_with_explanation": (
+            {"stage": "typechecking", "errors": [{"explanation": "fatal flag error"}]},
+            2,
+        ),
     }
     if case in json_cases:
         payload, rc = json_cases[case]
@@ -860,7 +925,7 @@ def _parse_error_response(case: str, request: ProcessRequest) -> ProcessResult:
         return ProcessResult(returncode=0, stdout="", stderr="")
     direct_cases: dict[str, ProcessResult] = {
         "missing_out_ok": ProcessResult(returncode=0, stdout="", stderr=""),
-        "exit1_missing_out": ProcessResult(returncode=1, stdout="", stderr="parse crash"),
+        "exit1_missing_out": ProcessResult(returncode=1, stdout="", stderr="crash"),
         "timeout": ProcessResult(returncode=-15, stdout="", stderr="", timed_out=True),
         "signal_kill": ProcessResult(returncode=-signal.SIGKILL, stdout="", stderr=""),
     }
@@ -872,44 +937,56 @@ def _parse_error_response(case: str, request: ProcessRequest) -> ProcessResult:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("case", "expected_error"),
+    ("case", "expected_error", "expected_tool_error"),
     [
-        ("missing_out_ok", "valid --out JSON"),
-        ("bad_json_ok", "valid --out JSON"),
-        ("wrong_stage_ok", "unexpected --out JSON"),
-        ("missing_modules_ok", "unexpected --out JSON"),
-        ("bad_module_entry_ok", "unexpected --out JSON"),
-        ("exit1_with_message", "tool error (parsing): parsing failed"),
-        ("exit1_without_message", "quint parse exited 1 in stage 'parsing'"),
-        ("exit1_missing_out", "without a valid --out JSON"),
-        ("timeout", "timed out"),
-        ("signal_kill", "SIGKILL"),
-        ("launch_error", "Failed to start quint"),
+        ("missing_out_ok", "valid --out JSON", True),
+        ("bad_json_ok", "valid --out JSON", True),
+        ("wrong_stage_ok", "unexpected --out JSON", True),
+        ("missing_modules_ok", "unexpected --out JSON", True),
+        ("bad_module_entry_ok", "unexpected --out JSON", True),
+        ("missing_table_ok", "unexpected --out JSON", True),
+        ("nonempty_errors_ok", "unexpected --out JSON", True),
+        ("exit1_explanation", "Couldn't unify int and str", False),
+        ("exit1_multi_explanation", "First type error\nSecond type error", False),
+        ("exit1_message_fallback", "unexpected token", False),
+        ("exit1_entry_message", "from entry message", False),
+        ("exit1_non_list_errors", "quint typecheck exited 1 in stage 'typechecking'", True),
+        ("exit1_no_detail", "quint typecheck exited 1 in stage 'typechecking'", True),
+        ("exit2_with_explanation", "fatal flag error", True),
+        ("exit1_missing_out", "without a valid --out JSON", True),
+        ("timeout", "timed out", True),
+        ("signal_kill", "SIGKILL", True),
+        ("launch_error", "Failed to start quint", True),
     ],
 )
-async def test_parse_spec_reports_contract_timeout_signal_and_launch_errors(
+async def test_typecheck_spec_ir_reports_errors_explanations_and_tool_failures(
     tmp_path: Path,
     case: str,
     expected_error: str,
+    *,
+    expected_tool_error: bool,
 ) -> None:
-    """`parse_spec` surfaces every parse failure, bad `--out`, timeout, signal, and launch err."""
-    from smolquint.quint import QuintToolchain, parse_spec  # noqa: PLC0415  Direct unit test.
+    """`typecheck_spec_ir` extracts `errors[].explanation` and surfaces contract/tool failures."""
+    from smolquint.quint import (  # noqa: PLC0415  Direct unit test.
+        QuintToolchain,
+        typecheck_spec_ir,
+    )
 
     project = tmp_path / "project"
     (project / "specs").mkdir(parents=True)
     (project / "specs" / "counter.qnt").write_text("module counter {}\n", encoding="utf-8")
     toolchain = QuintToolchain(binary=tmp_path / "quint", quint_home=tmp_path / "quint-home")
 
-    result = await parse_spec(
+    result = await typecheck_spec_ir(
         toolchain=toolchain,
         project_root=project,
         spec_relpath=Path("specs/counter.qnt"),
-        runner=FakeProcessRunner(lambda req: _parse_error_response(case, req)),
+        runner=FakeProcessRunner(lambda req: _typecheck_ir_error_response(case, req)),
         timeout_seconds=30.0,
     )
 
     assert result.passed is False
-    assert result.tool_error is True
+    assert result.tool_error is expected_tool_error
     assert result.data is None
     assert result.error is not None
     assert expected_error in result.error

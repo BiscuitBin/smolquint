@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted — amended by [decision 0026](0026-mutant-patch-line-offset-matching.md): `UnifiedDiffPatchApplier` now supports exact-context (zero-fuzz) line-offset matching when a hunk does not match at its declared line
+Accepted — amended by [decision 0026](0026-mutant-patch-line-offset-matching.md) (`UnifiedDiffPatchApplier` supports exact-context zero-fuzz line-offset matching) and [decision 0030](0030-mutant-static-preflight-and-property-integrity.md) (static mutant preflight — header, membership, apply, non-empty diff, `quint typecheck --out`, and AST property integrity — now runs over all configured mutants before any Apalache check starts)
 
 ## Context
 
