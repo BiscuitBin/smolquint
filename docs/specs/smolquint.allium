@@ -518,8 +518,8 @@ entity VerifyCheckResult {
     instance: VerifyInstance
     invariants: Set<String>
     outcome: VerifyCheckOutcome
-    raw_status: VerifyRawStatus
-    port: Integer
+    raw_status: VerifyRawStatus?
+    port: Integer?
     server_stopped: Boolean
 }
 
@@ -1798,8 +1798,8 @@ rule VerifyReportsViolationWithDistinctExitCode {
                         instance: inst,
                         invariants: shard.invariants,
                         outcome: skipped,
-                        raw_status: shard.expected_raw_status,
-                        port: allocate_free_port(shard),
+                        raw_status: null,
+                        port: null,
                         server_stopped: true
                     )
     ensures:
@@ -1895,8 +1895,8 @@ rule VerifyReportsToolErrorWithDistinctExitCode {
                         instance: inst,
                         invariants: shard.invariants,
                         outcome: skipped,
-                        raw_status: shard.expected_raw_status,
-                        port: allocate_free_port(shard),
+                        raw_status: null,
+                        port: null,
                         server_stopped: true
                     )
     ensures:
