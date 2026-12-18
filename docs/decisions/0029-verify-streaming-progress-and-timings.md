@@ -23,7 +23,7 @@ Streaming output and reporting durations required explicit contracts for:
   - Stdout/stderr routing and exit codes (`0` held, `1` violated, `2` usage, `3` tool/config/install/receipt/interruption error) stay unchanged: `HELD` lines go to stdout, and `VIOLATED`, `TOOL_ERROR`, and `SKIPPED` lines plus indented details go to stderr.
   - On `SIGINT` or `SIGTERM` (and `SIGHUP`), every check that completed before the signal arrived has already been printed before the existing `Error: Verification interrupted by <SIG>[ during <check>].` message prints to stderr; the command exits `3`, writes no receipt, emits no summary, and prints nothing extra during cancellation.
 - **Check line format, `SKIPPED` display, and shared duration formatter:**
-  - Append ` in <dur>` after the check label for `HELD`, `VIOLATED`, and `TOOL_ERROR`, keeping the line prefix and indented detail lines unchanged (for example `HELD instance:counter_non_negative (specs/counter.qnt :: counter) in 4.2s`).
+  - Append `in <dur>` (preceded by a space) after the check label for `HELD`, `VIOLATED`, and `TOOL_ERROR`, keeping the line prefix and indented detail lines unchanged (for example `HELD instance:counter_non_negative (specs/counter.qnt :: counter) in 4.2s`).
   - Leave `SKIPPED` lines unchanged with no time appended (`SKIPPED <check_id> (<spec> :: <main>)`).
   - Use one shared duration formatter (`format_duration`) for both check lines and `verify` summaries:
     - Under 60 s: one decimal place (`4.2s`, `0.0s`, `59.9s`). Values that round to `60.0` at one decimal roll over into the `>= 60 s` format (`1m 00s`).
@@ -39,7 +39,7 @@ Streaming output and reporting durations required explicit contracts for:
   - Add `"duration_seconds"` (non-negative finite float rounded to 3 decimals, or `null` on skipped checks) to `_CHECK_KEYS` in `smolquint.split` while keeping `RECEIPT_SCHEMA_VERSION = 2` (no schema bump, since `smolquint` is unreleased).
   - Do not add fallback/tolerance code for older unreleased schema-2 receipts missing `duration_seconds`; both `load_verify_receipt` / `verify join` and `--receipt` preflight refuse them, and `verify join` continues to reject unknown keys.
   - Enforce `duration_seconds is None` in the skipped-check shape validator (`_validate_skipped_check_shape`) and require a non-null non-negative finite number on every non-skipped receipt check.
-  - `smolquint verify join` prints each non-skipped check's recorded time from the receipt (` in <dur>`) and omits the time on `SKIPPED` lines; the `verify join` summary line remains unchanged with no total elapsed time.
+  - `smolquint verify join` prints each non-skipped check's recorded time from the receipt (appending `in <dur>` after the check label) and omits the time on `SKIPPED` lines; the `verify join` summary line remains unchanged with no total elapsed time.
 
 ## Consequences
 

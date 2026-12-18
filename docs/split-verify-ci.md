@@ -45,7 +45,7 @@ Large Quint specifications can accumulate many verification checks across `[[ver
    - missing, duplicated, unexpected, or metadata-mismatched checks (including instance shard checks whose `invariants` disagree with their planned shard subset, and mutant checks whose `target` does not match the `# property:` header parsed from the current checkout's mutant patch), and
    - any check whose outcome is `violated` or `tool_error` (skipped checks contribute nothing to overall outcome or exit code).
 
-   `smolquint verify join` prints checks in canonical plan order (`instance` before `canary`), appending each non-skipped check's recorded time (` in <dur>`) from its receipt while omitting the time on `SKIPPED` lines (so a joined report lists a `SKIPPED` instance pass above its failed canary), and keeps the join summary unchanged without a total elapsed time.
+   `smolquint verify join` prints checks in canonical plan order (`instance` before `canary`), appending each non-skipped check's recorded time (`in <dur>` after the label) from its receipt while omitting the time on `SKIPPED` lines (so a joined report lists a `SKIPPED` instance pass above its failed canary), and keeps the join summary unchanged without a total elapsed time.
 
    > Receipts give integrity and completeness checks, **not authenticity**: they are unsigned JSON files, so CI artifact permissions are the trust boundary.
 
