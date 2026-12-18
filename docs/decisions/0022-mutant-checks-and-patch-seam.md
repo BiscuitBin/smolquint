@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted — amended by [decision 0026](0026-mutant-patch-line-offset-matching.md): `UnifiedDiffPatchApplier` now supports exact-context (zero-fuzz) line-offset matching when a hunk does not match at its declared line
 
 ## Context
 

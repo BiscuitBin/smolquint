@@ -2000,12 +2000,15 @@ rule VerifyMutantReportsHeaderPatchOrToolError {
         -- A mutant patch whose header names no property, multiple properties,
         -- or an invalid Quint identifier, whose named property is not in the
         -- referenced instance's `invariants`, whose diff fails to apply to the
-        -- temporary spec copy, or whose verification hits a missing trace or
-        -- Quint/Apalache tool error is reported clearly as `tool_error` and
-        -- exits 3 (never counting as caught), while removing any temporary
-        -- copy and leaving the project's own spec files untouched. A tool error
-        -- in any instance, canary, or witness check of the same run also exits
-        -- 3, taking precedence over violations.
+        -- temporary spec copy (including missing or modified context lines,
+        -- overlapping or out-of-order hunks, or an ambiguous offset search
+        -- with more than one candidate at or after the previous hunk's end),
+        -- or whose verification hits a missing trace or Quint/Apalache tool
+        -- error is reported clearly as `tool_error` and exits 3 (never
+        -- counting as caught), while removing any temporary copy and leaving
+        -- the project's own spec files untouched. A tool error in any
+        -- instance, canary, or witness check of the same run also exits 3,
+        -- taking precedence over violations.
 }
 
 rule VerifyPartPassesAndWritesReceipt {
@@ -2734,7 +2737,16 @@ surface CliCommands {
         -- destination containment before any write and preserving canonical
         -- entry paths so relative imports resolve identically to baseline
         -- `verify`), applies each patch through the patch seam with full diff
-        -- body, bounded hunk-number, dual-range, EOF-newline, and allowlist
+        -- body, bounded hunk-number, declared dual-range, found-position
+        -- EOF-newline, zero-fuzz exact-context matching (trying each hunk at
+        -- its own declared position first with no carried offset until a hunk
+        -- in the file moves, after which later hunks in that file skip the
+        -- declared-position shortcut and require a unique match — refusing
+        -- zero-context insertions — while searching the rest of the file from
+        -- the previous hunk's applied end with no distance limit, allowing a
+        -- declared `old_start` past EOF, and rejecting missing/modified
+        -- context, overlapping/out-of-order hunks, or multiple candidates as
+        -- `tool_error`), and allowlist
         -- validation without modifying the project's own files, runs
         -- `quint verify` against the patched canonical entry spec with ONLY the
         -- named property passed as `--invariant`, removes the temporary

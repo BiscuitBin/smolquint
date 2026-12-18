@@ -1,5 +1,5 @@
 # Copyright 2026 Steven Cutting
-"""Mutant check runner, patch header parser, and unified-diff patch seam (decision 0022)."""
+"""Mutant check runner, patch header parser, and unified-diff patch seam (decisions 0022, 0026)."""
 
 import contextlib
 import os
@@ -470,17 +470,64 @@ def _validate_eof_newline(
             raise PatchApplyError(msg)
 
 
+def _find_hunk_start(
+    content_lines: list[str],
+    hunk: _ParsedHunk,
+    *,
+    declared_start_idx: int | None,
+    min_start_idx: int,
+    hunk_label: str,
+) -> int:
+    """Locate where `hunk` applies: declared line until a hunk moves, then unique search."""
+    old_lines = list(hunk.old_lines)
+    max_start_idx = len(content_lines) - hunk.old_count
+    if (
+        declared_start_idx is not None
+        and min_start_idx <= declared_start_idx <= max_start_idx
+        and content_lines[declared_start_idx : declared_start_idx + hunk.old_count] == old_lines
+    ):
+        return declared_start_idx
+
+    if not old_lines:
+        msg = (
+            f"{hunk_label} has no context lines and cannot be applied after an earlier hunk moved."
+            if declared_start_idx is None
+            else f"{hunk_label} is out of range."
+        )
+        raise PatchApplyError(msg)
+
+    first_line = old_lines[0]
+    matches = [
+        idx
+        for idx in range(min_start_idx, max_start_idx + 1)
+        if content_lines[idx] == first_line
+        and content_lines[idx : idx + hunk.old_count] == old_lines
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        msg = f"{hunk_label} is ambiguous: matches {len(matches)} positions in the spec file."
+        raise PatchApplyError(msg)
+    if declared_start_idx is not None and declared_start_idx > max_start_idx:
+        msg = f"{hunk_label} is out of range and does not match the spec file."
+        raise PatchApplyError(msg)
+    msg = f"{hunk_label} does not match the spec file."
+    raise PatchApplyError(msg)
+
+
 def _apply_hunks_to_text(
     original_text: str,
     file_diff: _ParsedFileDiff,
     *,
     patch_path: Path,
 ) -> str:
-    """Apply all hunks in `file_diff` strictly (zero fuzz, both ranges, EOF newline checked)."""
+    """Apply all hunks in `file_diff` with zero-fuzz exact-context line-offset matching."""
     has_trailing_nl = original_text.endswith("\n")
     content_lines = original_text.splitlines()
     prev_old_end = 0
+    prev_applied_end = 0
     delta = 0
+    has_shifted = False
 
     for hunk_num, hunk in enumerate(file_diff.hunks, start=1):
         hunk_label = (
@@ -491,8 +538,8 @@ def _apply_hunks_to_text(
             msg = f"{hunk_label} overlaps or is out of order with a previous hunk."
             raise PatchApplyError(msg)
 
-        patched_start_idx = old_start_idx + delta
-        expected_new_start = patched_start_idx + 1 if hunk.new_count > 0 else patched_start_idx
+        declared_start_idx = old_start_idx + delta
+        expected_new_start = declared_start_idx + 1 if hunk.new_count > 0 else declared_start_idx
         if hunk.new_start != expected_new_start:
             msg = (
                 f"{hunk_label} has mismatched new-side range +{hunk.new_start},{hunk.new_count} "
@@ -500,16 +547,15 @@ def _apply_hunks_to_text(
             )
             raise PatchApplyError(msg)
 
-        start_idx = patched_start_idx
+        start_idx = _find_hunk_start(
+            content_lines,
+            hunk,
+            declared_start_idx=None if has_shifted else declared_start_idx,
+            min_start_idx=prev_applied_end,
+            hunk_label=hunk_label,
+        )
+        has_shifted = has_shifted or start_idx != declared_start_idx
         end_idx = start_idx + hunk.old_count
-        if start_idx < 0 or end_idx > len(content_lines):
-            msg = f"{hunk_label} is out of range."
-            raise PatchApplyError(msg)
-
-        actual_slice = tuple(content_lines[start_idx:end_idx])
-        if actual_slice != hunk.old_lines:
-            msg = f"{hunk_label} does not match the spec file."
-            raise PatchApplyError(msg)
 
         is_final_eof = (hunk_num == len(file_diff.hunks)) and (end_idx == len(content_lines))
         _validate_eof_newline(
@@ -521,6 +567,7 @@ def _apply_hunks_to_text(
 
         content_lines[start_idx:end_idx] = list(hunk.new_lines)
         prev_old_end = old_start_idx + hunk.old_count
+        prev_applied_end = start_idx + len(hunk.new_lines)
         delta += len(hunk.new_lines) - hunk.old_count
 
         if is_final_eof:
