@@ -1503,11 +1503,22 @@ async def test_r1_single_import_diamond_missing_prop_and_helper_rebind(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("shape", "expect_refused"),
+    [
+        ("export_alias", True),
+        ("instance_alias_then_import", True),
+        ("import_then_instance_alias", False),
+    ],
+)
 async def test_r1_local_alias_takes_precedence_over_global_module_with_same_name(
     tmp_path: Path,
+    shape: str,
+    *,
+    expect_refused: bool,
 ) -> None:
-    """`import base as B; export B.*` resolves to `base`, not global `module B`."""
-    project = _make_project(tmp_path / "alias_shadow", [("m", GOOD_PATCH)], invariants='["Inv"]')
+    """Earlier local aliases override global modules in declaration order, never retroactively."""
+    project = _make_project(tmp_path / shape, [("m", GOOD_PATCH)], invariants='["Inv"]')
     (project / "mutants" / "m.patch").write_text(
         GOOD_PATCH.replace("# property: NonNegative", "# property: Inv"),
         encoding="utf-8",
@@ -1517,38 +1528,50 @@ async def test_r1_local_alias_takes_precedence_over_global_module_with_same_name
     def handle(request: ProcessRequest) -> ProcessResult:
         mutated = "smolquint-mutant-" in request.argv[-1]
         o = 100 if mutated else 0
-        _write_out_json(
-            request,
+        modules: list[dict[str, object]] = [
             {
-                "stage": "typechecking",
-                "warnings": [],
-                "modules": [
+                "id": o + 1,
+                "name": "base",
+                "declarations": [
                     {
-                        "id": o + 1,
-                        "name": "base",
-                        "declarations": [
-                            {
-                                "id": o + 2,
-                                "kind": "def",
-                                "name": "Inv",
-                                "qualifier": "pureval",
-                                "expr": {"id": o + 3, "kind": "bool", "value": not mutated},
-                            }
-                        ],
-                    },
+                        "id": o + 2,
+                        "kind": "def",
+                        "name": "Inv",
+                        "qualifier": "pureval",
+                        "expr": {"id": o + 3, "kind": "bool", "value": not mutated},
+                    }
+                ],
+            },
+            {
+                "id": o + 4,
+                "name": "B",
+                "declarations": [
                     {
-                        "id": o + 4,
-                        "name": "B",
-                        "declarations": [
-                            {
-                                "id": o + 5,
-                                "kind": "def",
-                                "name": "Inv",
-                                "qualifier": "pureval",
-                                "expr": {"id": o + 6, "kind": "bool", "value": False},
-                            }
-                        ],
-                    },
+                        "id": o + 5,
+                        "kind": "def",
+                        "name": "Inv",
+                        "qualifier": "pureval",
+                        "expr": {"id": o + 6, "kind": "bool", "value": False},
+                    }
+                ],
+            },
+        ]
+        inst_alias: dict[str, object] = {
+            "id": o + 8,
+            "kind": "instance",
+            "protoName": "base",
+            "qualifiedName": "B",
+            "overrides": [],
+        }
+        import_b_star: dict[str, object] = {
+            "id": o + 9,
+            "kind": "import",
+            "protoName": "B",
+            "defName": "*",
+        }
+        if shape == "export_alias":
+            modules.extend(
+                [
                     {
                         "id": o + 7,
                         "name": "wrapper",
@@ -1574,7 +1597,22 @@ async def test_r1_local_alias_takes_precedence_over_global_module_with_same_name
                             }
                         ],
                     },
-                ],
+                ]
+            )
+        elif shape == "instance_alias_then_import":
+            modules.append(
+                {"id": o + 10, "name": "counter", "declarations": [inst_alias, import_b_star]}
+            )
+        else:
+            modules.append(
+                {"id": o + 10, "name": "counter", "declarations": [import_b_star, inst_alias]}
+            )
+        _write_out_json(
+            request,
+            {
+                "stage": "typechecking",
+                "warnings": [],
+                "modules": modules,
                 "table": {},
                 "errors": [],
             },
@@ -1590,12 +1628,15 @@ async def test_r1_local_alias_takes_precedence_over_global_module_with_same_name
         patch_applier=UnifiedDiffPatchApplier(),
         configured_specs=cfg.specs,
     )
-    assert results[0].passed is False
-    assert results[0].error is not None
-    assert (
-        results[0].error.detail
-        == "mutant patch 'mutants/m.patch' changes the property it names: 'Inv'"
-    )
+    if expect_refused:
+        assert results[0].passed is False
+        assert results[0].error is not None
+        assert (
+            results[0].error.detail
+            == "mutant patch 'mutants/m.patch' changes the property it names: 'Inv'"
+        )
+    else:
+        assert results[0].passed is True
 
 
 @pytest.mark.anyio

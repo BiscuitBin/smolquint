@@ -1111,21 +1111,12 @@ def _match_qualified_parts(
 def _match_module_edge(
     decl: dict[str, object],
     parts: tuple[str, ...],
-    aliases: Mapping[str, str],
     *,
-    exported_only: bool,
+    target_mod: str,
+    qual_name: str | None,
 ) -> tuple[str, tuple[str, ...]] | None:
     """If `decl` exposes `parts`, return `(target_module, remaining_parts)`."""
-    allowed_kinds = {"export"} if exported_only else {"import", "instance", "export"}
-    kind = decl.get("kind")
-    if kind not in allowed_kinds:
-        return None
-    proto = cast("str", decl["protoName"])
-    target_mod = aliases.get(proto, proto) if kind == "export" else proto
-    raw_qual = decl.get("qualifiedName")
-    qual_name = raw_qual if isinstance(raw_qual, str) and raw_qual else None
-
-    if kind == "instance":
+    if decl["kind"] == "instance":
         if qual_name is None:
             return target_mod, parts
         return _match_qualified_parts(target_mod, qual_name, parts)
@@ -1135,19 +1126,7 @@ def _match_module_edge(
         return target_mod, parts
     if isinstance(def_name, str) and def_name:
         return (target_mod, parts) if "::".join(parts) == def_name else None
-    return _match_qualified_parts(target_mod, qual_name or proto, parts)
-
-
-def _collect_module_aliases(declarations: Sequence[dict[str, object]]) -> dict[str, str]:
-    """Map `qualifiedName` aliases from `import`/`instance` declarations to their `protoName`."""
-    aliases: dict[str, str] = {}
-    for decl in declarations:
-        if decl.get("kind") not in {"import", "instance"}:
-            continue
-        qual = decl.get("qualifiedName")
-        if isinstance(qual, str) and qual:
-            aliases[qual] = cast("str", decl["protoName"])
-    return aliases
+    return _match_qualified_parts(target_mod, qual_name or cast("str", decl["protoName"]), parts)
 
 
 def _lookup_property_in_module(
@@ -1165,14 +1144,24 @@ def _lookup_property_in_module(
     if direct_key in ir.decls_by_key:
         return ir.decls_by_key[direct_key]
 
-    declarations = cast("list[dict[str, object]]", module["declarations"])
-    aliases = _collect_module_aliases(declarations)
-    for decl in declarations:
+    aliases: dict[str, str] = {}
+    for decl in cast("list[dict[str, object]]", module["declarations"]):
+        kind = decl.get("kind")
+        if kind not in {"import", "instance", "export"}:
+            continue
+        proto = cast("str", decl["protoName"])
+        target_mod = aliases.get(proto, proto)
+        raw_qual = decl.get("qualifiedName")
+        qual_name = raw_qual if isinstance(raw_qual, str) and raw_qual else None
+        if qual_name is not None:
+            aliases[qual_name] = target_mod
+        if exported_only and kind != "export":
+            continue
         edge = _match_module_edge(
             decl,
             parts,
-            aliases,
-            exported_only=exported_only,
+            target_mod=target_mod,
+            qual_name=qual_name,
         )
         if edge is None:
             continue
