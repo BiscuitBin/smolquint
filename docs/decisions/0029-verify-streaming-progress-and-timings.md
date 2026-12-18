@@ -37,7 +37,7 @@ Streaming output and reporting durations required explicit contracts for:
     - Split: `Verified part 1/2 (2 check(s)) in 41.3s: 2 held, 0 violated, 0 tool error(s).`
 - **Split receipts (schema version 2, no bump) and `verify join`:**
   - Add `"duration_seconds"` (non-negative finite float rounded to 3 decimals, or `null` on skipped checks) to `_CHECK_KEYS` in `smolquint.split` while keeping `RECEIPT_SCHEMA_VERSION = 2` (no schema bump, since `smolquint` is unreleased).
-  - Do not add fallback/tolerance code for older unreleased schema-2 receipts missing `duration_seconds`; both `load_verify_receipt` / `verify join` and `--receipt` preflight refuse them, and `verify join` continues to reject unknown keys.
+  - Do not add fallback/tolerance code for older unreleased receipts; only current `schema_version = 2` receipts matching the current shape (including `duration_seconds`) are replaced by `--receipt` preflight. Stale receipts from earlier builds (`schema_version = 1` or pre-change `schema_version = 2` missing `duration_seconds`) are refused with exit `3` and left untouched (superseding [decision 0028](0028-canary-before-instance-pass.md)'s schema-1 cleanup rule), and `verify join` continues to reject unknown keys and unsupported schema versions.
   - Enforce `duration_seconds is None` in the skipped-check shape validator (`_validate_skipped_check_shape`) and require a non-null non-negative finite number on every non-skipped receipt check.
   - `smolquint verify join` prints each non-skipped check's recorded time from the receipt (appending `in <dur>` after the check label) and omits the time on `SKIPPED` lines; the `verify join` summary line remains unchanged with no total elapsed time.
 
@@ -46,4 +46,4 @@ Streaming output and reporting durations required explicit contracts for:
 - Operators and CI logs see real-time per-check verdicts and timings as checks complete, including partial progress before a `SIGINT`/`SIGTERM` cancellation.
 - The `verify` summary reflects full wall-clock cost (including cold-cache tool installation), while per-check lines isolate individual Apalache run times.
 - Split CI jobs preserve per-check timings in receipts so `smolquint verify join` surfaces slow checks across parts without changing the join summary or bumping the receipt schema before release.
-- Any stale schema-2 receipt written by an earlier unreleased build without `duration_seconds` is rejected rather than silently accepted or overwritten; remove such files manually if reusing an old path.
+- Any stale receipt from an earlier unreleased build (`schema_version = 1` or pre-change `schema_version = 2` without `duration_seconds`) is refused and left untouched rather than accepted or replaced; remove such files manually if reusing an old path.

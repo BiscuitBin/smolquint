@@ -620,6 +620,7 @@ def _assert_invalid_receipt_durations_rejected(
     for bad_val, expected_err in (
         (None, "requires a non-null duration_seconds"),
         (-1.0, "non-negative finite number"),
+        (10**309, "non-negative finite number"),
         (True, "non-negative finite number"),
         ("4.2", "non-negative finite number"),
     ):
@@ -629,6 +630,9 @@ def _assert_invalid_receipt_durations_rejected(
         bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
         with pytest.raises(ReceiptError, match=expected_err):
             load_verify_receipt(bad_path)
+        bad_val_join = join_verify_receipts(project, [bad_path, receipt_2], pins=pins)
+        assert bad_val_join.exit_code == VERIFY_EXIT_TOOL_ERROR
+        assert any(expected_err in issue for issue in bad_val_join.issues)
 
 
 @pytest.mark.anyio

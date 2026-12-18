@@ -2940,7 +2940,8 @@ surface CliCommands {
         -- FIFO, or a non-directory parent) and removes any pre-existing file
         -- at that path ONLY if it is a regular file that parses as a
         -- `smolquint` verify receipt (`format = "smolquint.verify.receipt"`
-        -- and `schema_version` with exact required keys); otherwise it refuses
+        -- and `schema_version = 2` with exact required keys including
+        -- `duration_seconds`); otherwise it refuses
         -- with exit 3 and leaves the file untouched. After config preflight and
         -- BEFORE running any check, `smolquint` captures the pre-run
         -- `config_hash` (SHA-256 of

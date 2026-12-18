@@ -49,7 +49,6 @@ from smolquint.verify import (
 
 RECEIPT_FORMAT = "smolquint.verify.receipt"
 RECEIPT_SCHEMA_VERSION = 2
-_REMOVABLE_RECEIPT_SCHEMA_VERSIONS = frozenset({1, RECEIPT_SCHEMA_VERSION})
 _PART_RE = re.compile(r"^(?P<index>[1-9][0-9]*)/(?P<total>[1-9][0-9]*)$")
 _MAX_PART_DIGITS = 6
 _MAX_PART_VALUE = 100_000
@@ -588,11 +587,7 @@ def _check_existing_output_target(path: Path) -> bool:
         raise ReceiptError(msg)
 
     try:
-        _load_verify_receipt(
-            path,
-            follow_symlinks=False,
-            allowed_schema_versions=_REMOVABLE_RECEIPT_SCHEMA_VERSIONS,
-        )
+        load_verify_receipt(path, follow_symlinks=False)
     except ReceiptError as exc:
         msg = f"Refusing to overwrite {path}: existing file is not a smolquint verify receipt."
         raise ReceiptError(msg) from exc
@@ -742,15 +737,18 @@ def _require_optional_bool(value: object, *, label: str) -> bool | None:
 def _require_optional_duration(value: object, *, label: str) -> float | None:
     if value is None:
         return None
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value < 0
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         msg = f"Invalid {label}: expected a non-negative finite number or null."
         raise ReceiptError(msg)
-    return float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        msg = f"Invalid {label}: expected a non-negative finite number or null."
+        raise ReceiptError(msg) from exc
+    if not math.isfinite(numeric) or numeric < 0:
+        msg = f"Invalid {label}: expected a non-negative finite number or null."
+        raise ReceiptError(msg)
+    return numeric
 
 
 def _require_sha256(value: object, *, label: str) -> str:
@@ -1042,13 +1040,8 @@ def _parse_receipt_check(raw: object, *, index: int, path: Path) -> VerifyCheckR
     return result
 
 
-def _load_verify_receipt(
-    path: Path,
-    *,
-    follow_symlinks: bool,
-    allowed_schema_versions: frozenset[int],
-) -> VerifyReceipt:
-    """Load and validate a JSON verification receipt whose schema_version is allowed."""
+def load_verify_receipt(path: Path, *, follow_symlinks: bool = True) -> VerifyReceipt:
+    """Load and strictly validate a JSON verification receipt from `path`."""
     raw_text = _read_regular_file_utf8(path, follow_symlinks=follow_symlinks)
     try:
         parsed: object = json.loads(raw_text, parse_constant=_reject_json_constant)
@@ -1070,7 +1063,7 @@ def _load_verify_receipt(
         raise ReceiptError(msg)
 
     schema_version = _require_int(parsed["schema_version"], label=f"`schema_version` in {path}")
-    if schema_version not in allowed_schema_versions:
+    if schema_version != RECEIPT_SCHEMA_VERSION:
         msg = (
             f"Unsupported receipt schema_version {schema_version} in {path}: "
             f"expected {RECEIPT_SCHEMA_VERSION}."
@@ -1113,15 +1106,6 @@ def _load_verify_receipt(
         pin_set=pin_set,
         outcome=outcome,
         checks=checks,
-    )
-
-
-def load_verify_receipt(path: Path, *, follow_symlinks: bool = True) -> VerifyReceipt:
-    """Load and strictly validate a JSON verification receipt from `path`."""
-    return _load_verify_receipt(
-        path,
-        follow_symlinks=follow_symlinks,
-        allowed_schema_versions=frozenset({RECEIPT_SCHEMA_VERSION}),
     )
 
 

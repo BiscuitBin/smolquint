@@ -2841,31 +2841,33 @@ async def test_receipt_load_and_join_validate_skipped_checks_strictly(tmp_path: 
 
 
 @pytest.mark.anyio
-async def test_run_verify_replaces_stale_schema_1_receipt_while_join_refuses_schema_1(
+async def test_run_verify_and_join_refuse_stale_schema_1_receipt_leaving_it_untouched(
     tmp_path: Path,
 ) -> None:
-    """Stale schema-1 receipts at `--receipt` are replaced, while `verify join` refuses them."""
+    """Stale receipts lacking `duration_seconds` (schema 1) are refused and left untouched."""
     project = _make_full_project(tmp_path / "proj", FULL_VERIFY_TOML)
     pins, payloads = _test_pin_set()
     receipt_path = tmp_path / "part-1.json"
 
-    # Write a genuine receipt, then downgrade its schema_version to 1 to simulate a prior release.
+    # Write a genuine receipt, then downgrade it to a real schema-1 shape (no duration_seconds).
     rt_seed, _, _, _ = _make_runtime(tmp_path / "rt-seed", pins=pins, payloads=payloads)
     await run_verify(project, rt_seed, receipt_path=receipt_path)
     v1_doc = json.loads(receipt_path.read_text(encoding="utf-8"))
     v1_doc["schema_version"] = 1
-    receipt_path.write_text(json.dumps(v1_doc, indent=2) + "\n", encoding="utf-8")
+    for entry in v1_doc["checks"]:
+        del entry["duration_seconds"]
+    stale_text = json.dumps(v1_doc, indent=2) + "\n"
+    receipt_path.write_text(stale_text, encoding="utf-8")
 
-    # Join and load_verify_receipt still refuse schema_version 1.
+    # Join and load_verify_receipt refuse schema_version 1.
     with pytest.raises(ReceiptError, match="Unsupported receipt schema_version 1"):
         load_verify_receipt(receipt_path)
     v1_join = join_verify_receipts(project, [receipt_path], pins=pins)
     assert v1_join.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert any("Unsupported receipt schema_version 1" in issue for issue in v1_join.issues)
 
-    # Running verify with `--receipt` pointing at that schema-1 receipt removes and replaces it.
+    # Running verify with `--receipt` pointing at that stale receipt refuses and leaves it intact.
     rt_next, _, _, _ = _make_runtime(tmp_path / "rt-next", pins=pins, payloads=payloads)
-    rep = await run_verify(project, rt_next, receipt_path=receipt_path)
-    assert rep.exit_code == VERIFY_EXIT_OK
-    replaced = load_verify_receipt(receipt_path)
-    assert replaced.schema_version == RECEIPT_SCHEMA_VERSION == EXPECTED_TWO_PARTS
+    with pytest.raises(ReceiptError, match="Refusing to overwrite"):
+        await run_verify(project, rt_next, receipt_path=receipt_path)
+    assert receipt_path.read_text(encoding="utf-8") == stale_text
