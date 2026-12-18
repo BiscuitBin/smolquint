@@ -4,7 +4,7 @@
 import contextlib
 import json
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -177,6 +177,80 @@ class VerifyReport:
 def instance_check_id(instance_name: str) -> str:
     """Build the stable deterministic check identifier for a verify instance."""
     return f"{VerifyCheckKind.INSTANCE.value}:{instance_name}"
+
+
+def instance_shard_check_id(
+    instance_name: str,
+    *,
+    shard_index: int,
+    shard_count: int,
+) -> str:
+    """Build the stable deterministic check identifier for one instance pass shard.
+
+    Returns `instance:<name>` when `shard_count == 1`. When `shard_count > 1`, zero-pads
+    `shard_index` to the decimal width of `shard_count` so lexicographical sorting preserves
+    numeric shard order for 10 or more shards.
+    """
+    if shard_count < 1 or not 1 <= shard_index <= shard_count:
+        msg = (
+            f"Invalid shard index/count ({shard_index}/{shard_count}): "
+            "expected 1 <= shard_index <= shard_count."
+        )
+        raise ValueError(msg)
+    if shard_count == 1:
+        return instance_check_id(instance_name)
+    width = len(str(shard_count))
+    return (
+        f"{VerifyCheckKind.INSTANCE.value}:{instance_name}:"
+        f"shard-{shard_index:0{width}d}-of-{shard_count}"
+    )
+
+
+@dataclass(frozen=True)
+class InstancePassShard:
+    """One invariant-pass shard for a verify instance (1-based index of `shard_count`)."""
+
+    check_id: str
+    shard_index: int
+    shard_count: int
+    invariants: tuple[str, ...]
+
+
+def partition_instance_invariants(
+    invariants: Sequence[str],
+    pass_shards: int,
+) -> tuple[tuple[str, ...], ...]:
+    """Partition `invariants` round-robin in configured order across `pass_shards` shards.
+
+    Invariant at 1-based position `j` goes to shard `((j - 1) % pass_shards) + 1`, so
+    1-based shard `k` receives `invariants[k - 1 :: pass_shards]`.
+    """
+    if pass_shards < 1 or pass_shards > len(invariants):
+        msg = (
+            f"Invalid pass_shards ({pass_shards}): must be between 1 and "
+            f"len(invariants) ({len(invariants)})."
+        )
+        raise ValueError(msg)
+    return tuple(tuple(invariants[idx::pass_shards]) for idx in range(pass_shards))
+
+
+def instance_pass_shards(instance: VerifyInstanceConfig) -> tuple[InstancePassShard, ...]:
+    """Build all pass shards for `instance` in deterministic shard order (`1..pass_shards`)."""
+    partitions = partition_instance_invariants(instance.invariants, instance.pass_shards)
+    shard_count = len(partitions)
+    return tuple(
+        InstancePassShard(
+            check_id=instance_shard_check_id(
+                instance.name,
+                shard_index=shard_index,
+                shard_count=shard_count,
+            ),
+            shard_index=shard_index,
+            shard_count=shard_count,
+            invariants=shard_invariants,
+        )
+        for shard_index, shard_invariants in enumerate(partitions, start=1)
+    )
 
 
 def canary_check_id(instance_name: str, canary: str) -> str:
@@ -853,13 +927,15 @@ async def verify_instance(  # noqa: PLR0913  Explicit injected seams plus option
     instance: VerifyInstanceConfig,
     runner: ProcessRunner,
     port_allocator: PortAllocator,
+    check_id: str | None = None,
+    invariants: tuple[str, ...] | None = None,
     command_ctx: CommandContext | None = None,
 ) -> VerifyCheckResult:
-    """Run Apalache verification for one configured instance with owned server and deadline."""
+    """Run Apalache verification for one instance (or one pass shard) with owned server."""
     return await run_verify_check(
         toolchain=toolchain,
         project_root=project_root,
-        check=instance_check_spec(instance),
+        check=instance_check_spec(instance, check_id=check_id, invariants=invariants),
         runner=runner,
         port_allocator=port_allocator,
         command_ctx=command_ctx,
@@ -870,20 +946,22 @@ def instance_check_spec(
     instance: VerifyInstanceConfig,
     *,
     check_id: str | None = None,
+    invariants: tuple[str, ...] | None = None,
 ) -> VerifyCheckSpec:
-    """Describe checking `instance`'s invariants, under `check_id` (default `instance:<name>`).
+    """Describe checking `instance`'s invariants (or a shard subset), under `check_id`.
 
-    Callers that run an instance-shaped check under their own id (such as mutants) pass it
-    here so cancellation and results name the active check.
+    Callers that run an instance-shaped check under their own id or invariant subset (such as
+    pass shards or mutants) pass them here so cancellation and results name the active check.
     """
+    active_invariants = instance.invariants if invariants is None else invariants
     return VerifyCheckSpec(
         check_id=instance_check_id(instance.name) if check_id is None else check_id,
         kind=VerifyCheckKind.INSTANCE,
         instance=instance,
-        property_flags=(f"--invariant={','.join(instance.invariants)}",),
+        property_flags=(f"--invariant={','.join(active_invariants)}",),
         classifier=classify_instance_outcome,
         target=None,
-        invariants=instance.invariants,
+        invariants=active_invariants,
     )
 
 
@@ -962,7 +1040,7 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
     port_allocator: PortAllocator,
     command_ctx: CommandContext | None = None,
 ) -> tuple[VerifyCheckResult, ...]:
-    """Run the instance, canary, and every configured witness check for one instance."""
+    """Run the instance pass (or every pass shard), canary, and each witness for one instance."""
     results = [
         await verify_instance(
             toolchain=toolchain,
@@ -970,8 +1048,13 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
             instance=instance,
             runner=runner,
             port_allocator=port_allocator,
+            check_id=shard.check_id,
+            invariants=shard.invariants,
             command_ctx=command_ctx,
-        ),
+        )
+        for shard in instance_pass_shards(instance)
+    ]
+    results.append(
         await verify_canary(
             toolchain=toolchain,
             project_root=project_root,
@@ -979,8 +1062,8 @@ async def verify_instance_checks(  # noqa: PLR0913  Explicit seams plus optional
             runner=runner,
             port_allocator=port_allocator,
             command_ctx=command_ctx,
-        ),
-    ]
+        )
+    )
     results.extend(
         [
             await verify_witness(

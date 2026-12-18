@@ -298,6 +298,8 @@ async def _run_planned_verify_check(
             instance=check.instance,
             runner=runtime.process_runner,
             port_allocator=runtime.port_allocator,
+            check_id=check.check_id,
+            invariants=check.invariants,
             command_ctx=command_ctx,
         )
     if check.kind is VerifyCheckKind.CANARY:
