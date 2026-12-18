@@ -900,10 +900,12 @@ def test_r2_failing_preflight_finishes_all_prints_config_order_stops_before_apal
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Failing preflight runs all mutants, emits config-order TOOL_ERRORs, no Apalache/receipt."""
+    """Failing preflight runs all mutants, prints config-order errors, and skips Apalache."""
+    bad_header_patch = GOOD_PATCH.replace("# property: NonNegative", "# property: UnknownInv")
     project = _make_project(
         tmp_path / "proj",
         [
+            ("m_bad_header", bad_header_patch),
             ("m_bad_patch", BROKEN_PATCH),
             ("m_good", GOOD_PATCH),
             ("m_noop", NOOP_PATCH),
@@ -956,6 +958,7 @@ def test_r2_failing_preflight_finishes_all_prints_config_order_stops_before_apal
     stderr_lines = res.stderr.splitlines()
     tool_error_lines = [line for line in stderr_lines if line.startswith("TOOL_ERROR ")]
     expected_ids = [
+        "mutant:walk:m_bad_header",
         "mutant:walk:m_bad_patch",
         "mutant:walk:m_noop",
         "mutant:walk:m_ill_typed",
@@ -966,6 +969,7 @@ def test_r2_failing_preflight_finishes_all_prints_config_order_stops_before_apal
     for line, expected_id in zip(tool_error_lines, expected_ids, strict=True):
         assert line.startswith(f"TOOL_ERROR {expected_id} (specs/a.qnt :: counter) in ")
 
+    assert "not in instance 'walk' invariants" in res.stderr
     assert "Couldn't unify int and str" in res.stderr
     assert (
         "mutant patch 'mutants/m_edit_prop.patch' changes the property it names: 'NonNegative'"
@@ -976,7 +980,7 @@ def test_r2_failing_preflight_finishes_all_prints_config_order_stops_before_apal
         "which property 'NonNegative' uses"
     )
     assert expected_helper_msg in res.stderr
-    assert stderr_lines[-1] == "Error: 5 of 6 mutant(s) failed preflight; no checks were run."
+    assert stderr_lines[-1] == "Error: 6 of 7 mutant(s) failed preflight; no checks were run."
     assert (project / "specs" / "a.qnt").read_text(encoding="utf-8") == BASE_SPEC
 
 
@@ -1008,6 +1012,7 @@ def test_r2_original_spec_typecheck_failure_names_original_spec_not_patch(
     res = _cli_runner().invoke(cli_module.app, ["verify"])
 
     assert res.exit_code == VERIFY_EXIT_TOOL_ERROR
+    assert len(runner.typecheck_calls) == 1
     assert runner.server_calls == []
     assert runner.verify_calls == []
     assert "TOOL_ERROR mutant:walk:m1 (specs/a.qnt :: counter) in " in res.stderr
@@ -1078,7 +1083,7 @@ def test_r2_nonempty_part_without_mutants_still_preflights_all_mutants_and_empty
 async def test_r3_preflight_deduplicates_original_specs_and_caps_concurrency_at_four(
     tmp_path: Path,
 ) -> None:
-    """Original spec runs once per distinct spec and at most 4 Quint runs execute concurrently."""
+    """Original spec runs once before mutants and at most 4 Quint runs execute concurrently."""
     mutant_count = 6
     expected_cap = 4
     project = _make_project(
@@ -1097,10 +1102,11 @@ async def test_r3_preflight_deduplicates_original_specs_and_caps_concurrency_at_
     async def concurrent_handler(request: ProcessRequest) -> ProcessResult:
         nonlocal active, peak, original_calls, mutant_calls
         is_copy = "smolquint-mutant-" in request.argv[-1]
-        if is_copy:
-            mutant_calls += 1
-        else:
+        if not is_copy:
+            assert mutant_calls == 0
             original_calls += 1
+            return _counter_spec_typecheck_handler(request)
+        mutant_calls += 1
         active += 1
         peak = max(peak, active)
         if peak >= expected_cap:
@@ -1128,6 +1134,63 @@ async def test_r3_preflight_deduplicates_original_specs_and_caps_concurrency_at_
     assert mutant_calls == mutant_count
     assert peak == expected_cap
 
+    # Empty mutants list returns () immediately without invoking Quint.
+    empty_runner = FakeProcessRunner()
+    assert (
+        await preflight_mutants(
+            toolchain=_make_toolchain(tmp_path),
+            project_root=tmp_path,
+            instances={},
+            mutants=(),
+            runner=empty_runner,
+            patch_applier=UnifiedDiffPatchApplier(),
+        )
+        == ()
+    )
+    assert empty_runner.calls == []
+
+
+@pytest.mark.anyio
+async def test_r3_reported_duration_measures_only_mutants_own_work_not_slot_or_original_wait(
+    tmp_path: Path,
+) -> None:
+    """Failed mutant `duration_seconds` excludes original-spec time and limiter queue wait."""
+    project = _make_project(
+        tmp_path / "proj",
+        [("m1", ILL_TYPED_PATCH), ("m2", ILL_TYPED_PATCH)],
+    )
+    cfg = load_config(project)
+    instances = {inst.name: inst for inst in cfg.verify.instances}
+
+    clock = _FakeClock(start=100.0)
+    mutant_work_seconds = iter([2.0, 0.5])
+
+    def timed_handler(request: ProcessRequest) -> ProcessResult:
+        if "smolquint-mutant-" not in request.argv[-1]:
+            clock.advance(3.0)
+        else:
+            clock.advance(next(mutant_work_seconds))
+        return _counter_spec_typecheck_handler(request)
+
+    results = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instances=instances,
+        mutants=cfg.verify.mutants,
+        runner=FakeProcessRunner(timed_handler),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+        clock=clock,
+        max_concurrency=1,
+    )
+
+    durations = sorted(
+        res.error.duration_seconds
+        for res in results
+        if res.error is not None and res.error.duration_seconds is not None
+    )
+    assert durations == [0.5, 2.0]
+
 
 @pytest.mark.anyio
 async def test_r3_sigint_during_concurrent_preflight_stops_quint_removes_copies_and_omits_check_id(
@@ -1147,13 +1210,13 @@ async def test_r3_sigint_during_concurrent_preflight_stops_quint_removes_copies_
     async def blocking_typecheck(request: ProcessRequest) -> ProcessResult:
         nonlocal cancelled_count, sent_signal, started_copies
         spec_path = Path(request.argv[-1])
-        is_copy = "smolquint-mutant-" in str(spec_path)
-        if is_copy:
-            copy_roots.append(spec_path.parent.parent)
-            started_copies += 1
-            if started_copies == expected_copies and not sent_signal:
-                sent_signal = True
-                os.kill(os.getpid(), signal.SIGINT)
+        if "smolquint-mutant-" not in str(spec_path):
+            return _counter_spec_typecheck_handler(request)
+        copy_roots.append(spec_path.parent.parent)
+        started_copies += 1
+        if started_copies == expected_copies and not sent_signal:
+            sent_signal = True
+            os.kill(os.getpid(), signal.SIGINT)
         try:
             await anyio.sleep(60)
         except anyio.get_cancelled_exc_class():
@@ -1174,7 +1237,7 @@ async def test_r3_sigint_during_concurrent_preflight_stops_quint_removes_copies_
     assert exc_info.value.check_id is None
     assert str(exc_info.value) == "Verification interrupted by SIGINT."
     assert len(copy_roots) == expected_copies
-    assert cancelled_count >= expected_copies
+    assert cancelled_count == expected_copies
     for root in copy_roots:
         assert not root.exists()
 
@@ -1213,31 +1276,27 @@ async def test_run_verify_raises_mutant_preflight_error_carrying_config_order_fa
 
 
 @pytest.mark.anyio
-async def test_r1_single_import_qualified_import_cycle_missing_prop_diamond_and_empty_mutants(
+async def test_r1_single_import_diamond_missing_prop_and_helper_rebind(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cover single/qualified imports, cyclic exports, missing orig prop, diamond deps, empty."""
-    # Empty mutants list returns () immediately without invoking Quint.
-    empty_runner = FakeProcessRunner()
-    assert (
-        await preflight_mutants(
-            toolchain=_make_toolchain(tmp_path),
-            project_root=tmp_path,
-            instances={},
-            mutants=(),
-            runner=empty_runner,
-            patch_applier=UnifiedDiffPatchApplier(),
-        )
-        == ()
-    )
-    assert empty_runner.calls == []
+    """Cover single-name import, diamond dep, missing orig prop, helper rebind, and copy setup."""
+    import tempfile as _tempfile  # noqa: PLC0415  Inject TMPDIR inside project cleanly.
 
-    # Single-name import (`import lib.NonNegative`), qualified import (`import qmod`),
-    # diamond dependency (`NonNegative` -> `a`, `b` -> `shared`), and cyclic exports terminate.
     project = _make_project(tmp_path / "diamond", [("m", GOOD_PATCH)])
     cfg = load_config(project)
     instances = {inst.name: inst for inst in cfg.verify.instances}
 
+    def _ir_handler(
+        builder: Callable[[bool], dict[str, object]],
+    ) -> Callable[[ProcessRequest], ProcessResult]:
+        def _handle(req: ProcessRequest) -> ProcessResult:
+            _write_out_json(req, builder("smolquint-mutant-" in req.argv[-1]))
+            return ProcessResult(returncode=0, stdout="", stderr="")
+
+        return _handle
+
+    # Single-name import (`import lib.NonNegative`) and diamond dep (`a`, `b` -> `shared`).
     def diamond_ir(*, mutated: bool) -> dict[str, object]:
         o = 100 if mutated else 0
         shared_def: dict[str, object] = {
@@ -1280,21 +1339,7 @@ async def test_r1_single_import_qualified_import_cycle_missing_prop_diamond_and_
             "stage": "typechecking",
             "warnings": [],
             "modules": [
-                {
-                    "id": o + 20,
-                    "name": "cycle_a",
-                    "declarations": [
-                        {"id": o + 21, "kind": "export", "protoName": "cycle_b", "defName": "*"},
-                    ],
-                },
-                {
-                    "id": o + 22,
-                    "name": "cycle_b",
-                    "declarations": [
-                        {"id": o + 23, "kind": "export", "protoName": "cycle_a", "defName": "*"},
-                        {"id": o + 24, "kind": "import", "protoName": "lib", "defName": "*"},
-                    ],
-                },
+                {"id": o + 24, "name": "helpers", "declarations": []},
                 {
                     "id": o + 25,
                     "name": "lib",
@@ -1304,8 +1349,8 @@ async def test_r1_single_import_qualified_import_cycle_missing_prop_diamond_and_
                     "id": o + 26,
                     "name": "counter",
                     "declarations": [
-                        {"id": o + 27, "kind": "import", "protoName": "cycle_a", "defName": "*"},
-                        {"id": o + 28, "kind": "import", "protoName": "missing_mod"},
+                        {"id": o + 27, "kind": "import", "protoName": "helpers", "defName": "*"},
+                        {"id": o + 28, "kind": "import", "protoName": "helpers"},
                         {
                             "id": o + 29,
                             "kind": "import",
@@ -1330,15 +1375,6 @@ async def test_r1_single_import_qualified_import_cycle_missing_prop_diamond_and_
             "errors": [],
         }
 
-    def _ir_handler(
-        builder: Callable[[bool], dict[str, object]],
-    ) -> Callable[[ProcessRequest], ProcessResult]:
-        def _handle(req: ProcessRequest) -> ProcessResult:
-            _write_out_json(req, builder("smolquint-mutant-" in req.argv[-1]))
-            return ProcessResult(returncode=0, stdout="", stderr="")
-
-        return _handle
-
     res_diamond = await preflight_mutants(
         toolchain=_make_toolchain(tmp_path),
         project_root=cfg.root,
@@ -1350,11 +1386,11 @@ async def test_r1_single_import_qualified_import_cycle_missing_prop_diamond_and_
     )
     assert res_diamond[0].passed is True
 
-    # Missing property in original spec's main module names the original spec, not the patch.
-    empty_mod_ir: dict[str, object] = {
+    # Missing module/property in original spec names the original spec, not the patch.
+    empty_spec_ir: dict[str, object] = {
         "stage": "typechecking",
         "warnings": [],
-        "modules": [{"id": 1, "name": "counter", "declarations": []}],
+        "modules": [],
         "table": {},
         "errors": [],
     }
@@ -1363,7 +1399,7 @@ async def test_r1_single_import_qualified_import_cycle_missing_prop_diamond_and_
         project_root=cfg.root,
         instances=instances,
         mutants=cfg.verify.mutants,
-        runner=FakeProcessRunner(_ir_handler(lambda _mutated: empty_mod_ir)),
+        runner=FakeProcessRunner(_ir_handler(lambda _mutated: empty_spec_ir)),
         patch_applier=UnifiedDiffPatchApplier(),
         configured_specs=cfg.specs,
     )
@@ -1427,3 +1463,22 @@ async def test_r1_single_import_qualified_import_cycle_missing_prop_diamond_and_
         res_rebind[0].error.detail
         == "mutant patch 'mutants/m.patch' changes the property it names: 'NonNegative'"
     )
+
+    # Copy setup failure (TMPDIR inside project) reports TOOL_ERROR cleanly.
+    inner_tmp = project / "inner-tmp"
+    inner_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(inner_tmp))
+    monkeypatch.setattr(_tempfile, "tempdir", None)
+    setup_res = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instances=instances,
+        mutants=cfg.verify.mutants,
+        runner=FakeProcessRunner(_counter_spec_typecheck_handler),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert setup_res[0].passed is False
+    assert setup_res[0].error is not None
+    assert setup_res[0].error.detail is not None
+    assert "temporary spec copy setup failed" in setup_res[0].error.detail

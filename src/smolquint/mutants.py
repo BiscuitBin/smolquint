@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 import anyio
 
@@ -1021,18 +1021,6 @@ def _apply_patch_to_snapshot(  # noqa: PLR0913  Explicit mutant, snapshot, and a
     return None
 
 
-def _as_quint_toolchain(toolchain: VerifyToolchain | QuintToolchain) -> QuintToolchain:
-    """Return the Quint-only toolchain view needed for static `typecheck --out` checks."""
-    if isinstance(toolchain, QuintToolchain):
-        return toolchain
-    return QuintToolchain(binary=toolchain.quint_binary, quint_home=toolchain.quint_home)
-
-
-def _as_node_id(value: object) -> int | None:
-    """Return `value` if it is a JSON integer node id (excluding bool), else None."""
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 @dataclass(frozen=True)
 class _TopLevelDef:
     """One top-level `val`/`def` declaration from Quint `typecheck --out` JSON."""
@@ -1053,52 +1041,29 @@ class _IndexedTypecheckIr:
     table: dict[str, dict[str, object]]
 
 
-def _index_module_defs(
-    mod_name: str,
-    declarations: list[object],
-    defs_by_id: dict[int, _TopLevelDef],
-    defs_by_key: dict[tuple[str, str], _TopLevelDef],
-) -> None:
-    """Record top-level `kind == "def"` declarations from one module into index maps."""
-    for decl in declarations:
-        if not isinstance(decl, dict) or decl.get("kind") != "def":
-            continue
-        decl_name = decl.get("name")
-        decl_id = _as_node_id(decl.get("id"))
-        if isinstance(decl_name, str) and decl_name and decl_id is not None:
-            entry = _TopLevelDef(module=mod_name, name=decl_name, decl_id=decl_id, decl=decl)
-            defs_by_id[decl_id] = entry
-            defs_by_key[(mod_name, decl_name)] = entry
-
-
 def _index_typecheck_ir(data: dict[str, object]) -> _IndexedTypecheckIr:
     """Index modules, top-level `def` declarations, and lookup `table` from `--out` JSON."""
     modules_by_name: dict[str, dict[str, object]] = {}
     defs_by_id: dict[int, _TopLevelDef] = {}
     defs_by_key: dict[tuple[str, str], _TopLevelDef] = {}
 
-    raw_modules = data.get("modules")
-    assert isinstance(raw_modules, list)  # noqa: S101  Validated by `_is_valid_typecheck_ir`.
-    for module in raw_modules:
-        assert isinstance(module, dict)  # noqa: S101  Validated by `_is_valid_typecheck_ir`.
-        mod_name = module.get("name")
-        declarations = module.get("declarations")
-        if isinstance(mod_name, str) and mod_name and isinstance(declarations, list):
-            modules_by_name[mod_name] = module
-            _index_module_defs(mod_name, declarations, defs_by_id, defs_by_key)
+    for module in cast("list[dict[str, object]]", data["modules"]):
+        mod_name = cast("str", module["name"])
+        modules_by_name[mod_name] = module
+        for decl in cast("list[dict[str, object]]", module["declarations"]):
+            if decl.get("kind") != "def":
+                continue
+            decl_name = cast("str", decl["name"])
+            decl_id = cast("int", decl["id"])
+            entry = _TopLevelDef(module=mod_name, name=decl_name, decl_id=decl_id, decl=decl)
+            defs_by_id[decl_id] = entry
+            defs_by_key[(mod_name, decl_name)] = entry
 
-    raw_table = data.get("table")
-    assert isinstance(raw_table, dict)  # noqa: S101  Validated by `_is_valid_typecheck_ir`.
-    table = {
-        key: target
-        for key, target in raw_table.items()
-        if isinstance(key, str) and isinstance(target, dict)
-    }
     return _IndexedTypecheckIr(
         modules_by_name=modules_by_name,
         defs_by_id=defs_by_id,
         defs_by_key=defs_by_key,
-        table=table,
+        table=cast("dict[str, dict[str, object]]", data["table"]),
     )
 
 
@@ -1133,9 +1098,9 @@ def _match_module_edge(
     """If `decl` exposes `parts`, return `(target_module, remaining_parts)`."""
     allowed_kinds = {"export"} if exported_only else {"import", "instance", "export"}
     kind = decl.get("kind")
-    proto = decl.get("protoName")
-    if kind not in allowed_kinds or not isinstance(proto, str) or not proto:
+    if kind not in allowed_kinds:
         return None
+    proto = cast("str", decl["protoName"])
     target_mod = proto if proto in modules_by_name else aliases.get(proto, proto)
     raw_qual = decl.get("qualifiedName")
     qual_name = raw_qual if isinstance(raw_qual, str) and raw_qual else None
@@ -1153,16 +1118,15 @@ def _match_module_edge(
     return _match_qualified_parts(target_mod, qual_name or proto, parts)
 
 
-def _collect_module_aliases(declarations: Sequence[object]) -> dict[str, str]:
+def _collect_module_aliases(declarations: Sequence[dict[str, object]]) -> dict[str, str]:
     """Map `qualifiedName` aliases from `import`/`instance` declarations to their `protoName`."""
     aliases: dict[str, str] = {}
     for decl in declarations:
-        if not isinstance(decl, dict) or decl.get("kind") not in {"import", "instance"}:
+        if decl.get("kind") not in {"import", "instance"}:
             continue
-        proto = decl.get("protoName")
         qual = decl.get("qualifiedName")
-        if isinstance(proto, str) and proto and isinstance(qual, str) and qual:
-            aliases[qual] = proto
+        if isinstance(qual, str) and qual:
+            aliases[qual] = cast("str", decl["protoName"])
     return aliases
 
 
@@ -1170,28 +1134,19 @@ def _lookup_property_in_module(
     ir: _IndexedTypecheckIr,
     module_name: str,
     parts: tuple[str, ...],
-    visited: set[tuple[str, tuple[str, ...]]],
     *,
     exported_only: bool,
 ) -> _TopLevelDef | None:
     """Find a visible top-level `def` in `module_name`, then imported or instantiated modules."""
-    state_key = (module_name, parts)
-    if state_key in visited:
-        return None
-    visited.add(state_key)
-
     module = ir.modules_by_name.get(module_name)
     if module is None:
         return None
     if len(parts) == 1 and (module_name, parts[0]) in ir.defs_by_key:
         return ir.defs_by_key[(module_name, parts[0])]
 
-    declarations = module.get("declarations")
-    assert isinstance(declarations, list)  # noqa: S101  Validated by `_index_typecheck_ir`.
+    declarations = cast("list[dict[str, object]]", module["declarations"])
     aliases = _collect_module_aliases(declarations)
     for decl in declarations:
-        if not isinstance(decl, dict):
-            continue
         edge = _match_module_edge(
             decl,
             parts,
@@ -1205,7 +1160,6 @@ def _lookup_property_in_module(
             ir,
             edge[0],
             edge[1],
-            visited,
             exported_only=True,
         )
         if found is not None:
@@ -1223,7 +1177,6 @@ def _find_visible_property(
         ir,
         main_module,
         tuple(property_name.split("::")),
-        set(),
         exported_only=False,
     )
 
@@ -1231,17 +1184,15 @@ def _find_visible_property(
 def _iter_top_level_def_refs(node: object, ir: _IndexedTypecheckIr) -> Iterator[_TopLevelDef]:
     """Yield top-level `val`/`def` targets referenced inside `node`, strictly via `ir.table`."""
     if isinstance(node, dict):
-        node_id = _as_node_id(node.get("id"))
-        if node_id is not None:
-            entry = ir.table.get(str(node_id))
-            if (
-                entry is not None
-                and entry.get("kind") == "def"
-                and entry.get("depth") in (None, 0)
-            ):
-                target_id = _as_node_id(entry.get("id"))
-                if target_id is not None and target_id in ir.defs_by_id:
-                    yield ir.defs_by_id[target_id]
+        node_id = node.get("id")
+        entry = ir.table.get(str(node_id)) if isinstance(node_id, int) else None
+        target = (
+            ir.defs_by_id.get(cast("int", entry["id"]))
+            if entry is not None and entry.get("kind") == "def" and entry.get("depth") in (None, 0)
+            else None
+        )
+        if target is not None:
+            yield target
         for key in sorted(node):
             yield from _iter_top_level_def_refs(node[key], ir)
     elif isinstance(node, list):
@@ -1332,15 +1283,19 @@ class MutantPreflightResult:
         return self.error is None
 
 
-@dataclass
-class _OriginalSpecState:
-    """Shared typecheck state for one distinct original instance spec during batch preflight."""
+@dataclass(frozen=True)
+class _OriginalSpecTarget:
+    """One distinct original instance spec to typecheck before mutant preflight."""
 
     spec_key: Path
     display_spec: Path
     timeout_seconds: float
-    event: anyio.Event
-    started: bool = False
+
+
+@dataclass(frozen=True)
+class _OriginalSpecOutcome:
+    """Result of typechecking one distinct original instance spec."""
+
     ir: _IndexedTypecheckIr | None = None
     error_detail: str | None = None
     returncode: int | None = None
@@ -1348,14 +1303,14 @@ class _OriginalSpecState:
     stderr: str = ""
 
 
-def _build_original_spec_states(
+def _collect_original_spec_targets(
     project_root: Path,
     instances: Mapping[str, VerifyInstanceConfig],
     mutants: Sequence[VerifyMutantConfig],
-) -> tuple[Path, dict[Path, _OriginalSpecState], tuple[Path, ...]]:
+) -> tuple[Path, tuple[_OriginalSpecTarget, ...], tuple[Path, ...]]:
     """Resolve `project_root` and deduplicate distinct original specs referenced by `mutants`."""
     resolved_project = project_root.resolve()
-    spec_timeouts: dict[Path, tuple[Path, float]] = {}
+    spec_info: dict[Path, tuple[Path, float]] = {}
     mutant_spec_keys: list[Path] = []
     for mutant in mutants:
         instance = instances[mutant.instance]
@@ -1367,54 +1322,51 @@ def _build_original_spec_states(
         )
         mutant_spec_keys.append(spec_key)
         tc_timeout = min(mutant.timeout_seconds, DEFAULT_TYPECHECK_TIMEOUT_SECONDS)
-        if spec_key not in spec_timeouts:
-            spec_timeouts[spec_key] = (instance.spec, tc_timeout)
+        if spec_key not in spec_info:
+            spec_info[spec_key] = (instance.spec, tc_timeout)
         else:
-            prev_spec, prev_timeout = spec_timeouts[spec_key]
-            spec_timeouts[spec_key] = (prev_spec, max(prev_timeout, tc_timeout))
+            prev_spec, prev_timeout = spec_info[spec_key]
+            spec_info[spec_key] = (prev_spec, max(prev_timeout, tc_timeout))
 
-    states = {
-        spec_key: _OriginalSpecState(
+    targets = tuple(
+        _OriginalSpecTarget(
             spec_key=spec_key,
             display_spec=display_spec,
             timeout_seconds=timeout_seconds,
-            event=anyio.Event(),
         )
-        for spec_key, (display_spec, timeout_seconds) in spec_timeouts.items()
-    }
-    return resolved_project, states, tuple(mutant_spec_keys)
+        for spec_key, (display_spec, timeout_seconds) in spec_info.items()
+    )
+    return resolved_project, targets, tuple(mutant_spec_keys)
 
 
-async def _run_original_spec_typecheck(
-    state: _OriginalSpecState,
+async def _typecheck_original_spec(
+    target: _OriginalSpecTarget,
     *,
     toolchain: QuintToolchain,
     resolved_project: Path,
     runner: ProcessRunner,
     limiter: anyio.CapacityLimiter,
-) -> None:
-    """Typecheck one distinct original spec under `limiter` and publish its IR or failure."""
-    try:
-        async with limiter:
-            tc_result = await typecheck_spec_ir(
-                toolchain=toolchain,
-                project_root=resolved_project,
-                spec_relpath=state.spec_key,
-                runner=runner,
-                timeout_seconds=state.timeout_seconds,
-            )
-        if tc_result.passed and tc_result.data is not None:
-            state.ir = _index_typecheck_ir(tc_result.data)
-        else:
-            state.error_detail = _format_typecheck_failure(
-                f"original spec {state.display_spec.as_posix()!r}",
-                tc_result,
-            )
-            state.returncode = tc_result.returncode
-            state.stdout = tc_result.stdout
-            state.stderr = tc_result.stderr
-    finally:
-        state.event.set()
+) -> _OriginalSpecOutcome:
+    """Typecheck one distinct original spec under `limiter` and return its IR or failure."""
+    async with limiter:
+        tc_result = await typecheck_spec_ir(
+            toolchain=toolchain,
+            project_root=resolved_project,
+            spec_relpath=target.spec_key,
+            runner=runner,
+            timeout_seconds=target.timeout_seconds,
+        )
+    if tc_result.passed and tc_result.data is not None:
+        return _OriginalSpecOutcome(ir=_index_typecheck_ir(tc_result.data))
+    return _OriginalSpecOutcome(
+        error_detail=_format_typecheck_failure(
+            f"original spec {target.display_spec.as_posix()!r}",
+            tc_result,
+        ),
+        returncode=tc_result.returncode,
+        stdout=tc_result.stdout,
+        stderr=tc_result.stderr,
+    )
 
 
 def _finish_preflight_result(
@@ -1436,28 +1388,15 @@ def _finish_preflight_result(
     )
 
 
-def _evaluate_mutant_ir_outcome(
+def _evaluate_mutant_ir(
     *,
     instance: VerifyInstanceConfig,
     mutant: VerifyMutantConfig,
     property_name: str,
-    original_state: _OriginalSpecState,
-    tc_result: TypecheckIrResult | None,
+    orig_ir: _IndexedTypecheckIr,
+    tc_result: TypecheckIrResult,
 ) -> VerifyCheckResult | None:
-    """Classify original-spec typecheck failure, mutant typecheck failure, or AST integrity."""
-    if original_state.error_detail is not None:
-        return replace(
-            _make_mutant_error(
-                instance=instance,
-                mutant=mutant,
-                target=property_name,
-                detail=original_state.error_detail,
-            ),
-            returncode=original_state.returncode,
-            stdout=original_state.stdout,
-            stderr=original_state.stderr,
-        )
-    assert tc_result is not None  # noqa: S101  Mutant typecheck runs whenever original passes.
+    """Classify mutant typecheck failure or AST property-integrity violation."""
     if not tc_result.passed or tc_result.data is None:
         return replace(
             _make_mutant_error(
@@ -1473,9 +1412,8 @@ def _evaluate_mutant_ir_outcome(
             stdout=tc_result.stdout,
             stderr=tc_result.stderr,
         )
-    assert original_state.ir is not None  # noqa: S101  Passed original typecheck always sets IR.
     integrity_error = _check_property_integrity(
-        orig_ir=original_state.ir,
+        orig_ir=orig_ir,
         mut_ir=_index_typecheck_ir(tc_result.data),
         main_module=instance.main,
         property_name=property_name,
@@ -1492,7 +1430,7 @@ def _evaluate_mutant_ir_outcome(
     return None
 
 
-async def _preflight_mutant_task(  # noqa: PLR0913  Explicit seams, limiter, and shared orig state.
+async def _preflight_one_mutant(  # noqa: PLR0913  Explicit seams, original outcome, and clock.
     *,
     toolchain: QuintToolchain,
     project_root: Path,
@@ -1501,12 +1439,10 @@ async def _preflight_mutant_task(  # noqa: PLR0913  Explicit seams, limiter, and
     runner: ProcessRunner,
     patch_applier: PatchApplier,
     configured_specs: tuple[Path, ...],
-    original_state: _OriginalSpecState,
-    ensure_original_started: Callable[[_OriginalSpecState], None],
-    limiter: anyio.CapacityLimiter,
+    original: _OriginalSpecOutcome,
     clock: Callable[[], float],
 ) -> MutantPreflightResult:
-    """Validate one mutant concurrently without entering `CommandContext.check_context`."""
+    """Run one mutant's preflight inside its limiter slot without entering `check_context`."""
     started_at = clock()
     loaded = _read_and_validate_mutant_patch(
         project_root=project_root,
@@ -1523,7 +1459,27 @@ async def _preflight_mutant_task(  # noqa: PLR0913  Explicit seams, limiter, and
         )
     patch_text, property_name = loaded
 
-    local_error: VerifyCheckResult | None = None
+    if original.error_detail is not None:
+        orig_error = replace(
+            _make_mutant_error(
+                instance=instance,
+                mutant=mutant,
+                target=property_name,
+                detail=original.error_detail,
+            ),
+            returncode=original.returncode,
+            stdout=original.stdout,
+            stderr=original.stderr,
+        )
+        return _finish_preflight_result(
+            instance=instance,
+            mutant=mutant,
+            property_name=property_name,
+            error=orig_error,
+            elapsed=round(max(0.0, clock() - started_at), 3),
+        )
+
+    error: VerifyCheckResult | None = None
     tc_result: TypecheckIrResult | None = None
     try:
         with _mutant_spec_copy(
@@ -1531,7 +1487,7 @@ async def _preflight_mutant_task(  # noqa: PLR0913  Explicit seams, limiter, and
             entry_spec=instance.spec,
             configured_specs=configured_specs,
         ) as snapshot:
-            local_error = _apply_patch_to_snapshot(
+            error = _apply_patch_to_snapshot(
                 patch_applier=patch_applier,
                 patch_text=patch_text,
                 snapshot=snapshot,
@@ -1539,8 +1495,8 @@ async def _preflight_mutant_task(  # noqa: PLR0913  Explicit seams, limiter, and
                 mutant=mutant,
                 property_name=property_name,
             )
-            if local_error is None and not _snapshot_changed(snapshot):
-                local_error = _make_mutant_error(
+            if error is None and not _snapshot_changed(snapshot):
+                error = _make_mutant_error(
                     instance=instance,
                     mutant=mutant,
                     target=property_name,
@@ -1549,54 +1505,43 @@ async def _preflight_mutant_task(  # noqa: PLR0913  Explicit seams, limiter, and
                         "to the copied spec files (no-op patch)"
                     ),
                 )
-            if local_error is None:
-                ensure_original_started(original_state)
-                async with limiter:
-                    if not (
-                        original_state.event.is_set() and original_state.error_detail is not None
-                    ):
-                        tc_result = await typecheck_spec_ir(
-                            toolchain=toolchain,
-                            project_root=snapshot.copy_root,
-                            spec_relpath=snapshot.canonical_entry,
-                            runner=runner,
-                            timeout_seconds=min(
-                                mutant.timeout_seconds,
-                                DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
-                            ),
-                        )
+            if error is None:
+                tc_result = await typecheck_spec_ir(
+                    toolchain=toolchain,
+                    project_root=snapshot.copy_root,
+                    spec_relpath=snapshot.canonical_entry,
+                    runner=runner,
+                    timeout_seconds=min(
+                        mutant.timeout_seconds,
+                        DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
+                    ),
+                )
     except _CopySetupError as exc:
-        local_error = _make_mutant_error(
+        error = _make_mutant_error(
             instance=instance,
             mutant=mutant,
             target=property_name,
             detail=f"tool error: temporary spec copy setup failed: {exc}",
         )
     except _CopyCleanupError as exc:
-        local_error = _make_mutant_error(
+        error = _make_mutant_error(
             instance=instance,
             mutant=mutant,
             target=property_name,
             detail=f"tool error: {exc}",
         )
 
-    if local_error is not None:
-        return _finish_preflight_result(
+    if error is None:
+        assert original.ir is not None  # noqa: S101  Original succeeded when `error_detail` is None.
+        assert tc_result is not None  # noqa: S101  Mutant typecheck runs whenever copy/apply ok.
+        error = _evaluate_mutant_ir(
             instance=instance,
             mutant=mutant,
             property_name=property_name,
-            error=local_error,
-            elapsed=round(max(0.0, clock() - started_at), 3),
+            orig_ir=original.ir,
+            tc_result=tc_result,
         )
 
-    await original_state.event.wait()
-    error = _evaluate_mutant_ir_outcome(
-        instance=instance,
-        mutant=mutant,
-        property_name=property_name,
-        original_state=original_state,
-        tc_result=tc_result,
-    )
     return _finish_preflight_result(
         instance=instance,
         mutant=mutant,
@@ -1608,7 +1553,7 @@ async def _preflight_mutant_task(  # noqa: PLR0913  Explicit seams, limiter, and
 
 async def preflight_mutants(  # noqa: PLR0913  Explicit injected seams and concurrency cap.
     *,
-    toolchain: VerifyToolchain | QuintToolchain,
+    toolchain: VerifyToolchain,
     project_root: Path,
     instances: Mapping[str, VerifyInstanceConfig],
     mutants: Sequence[VerifyMutantConfig],
@@ -1622,33 +1567,37 @@ async def preflight_mutants(  # noqa: PLR0913  Explicit injected seams and concu
     if not mutants:
         return ()
 
-    quint_toolchain = _as_quint_toolchain(toolchain)
-    resolved_project, orig_states, mutant_spec_keys = _build_original_spec_states(
+    quint_toolchain = QuintToolchain(
+        binary=toolchain.quint_binary,
+        quint_home=toolchain.quint_home,
+    )
+    resolved_project, orig_targets, mutant_spec_keys = _collect_original_spec_targets(
         project_root,
         instances,
         mutants,
     )
     limiter = anyio.CapacityLimiter(max_concurrency)
-    results: list[MutantPreflightResult | None] = [None] * len(mutants)
+
+    orig_outcomes: dict[Path, _OriginalSpecOutcome] = {}
+
+    async def _run_original(target: _OriginalSpecTarget) -> None:
+        orig_outcomes[target.spec_key] = await _typecheck_original_spec(
+            target,
+            toolchain=quint_toolchain,
+            resolved_project=resolved_project,
+            runner=runner,
+            limiter=limiter,
+        )
 
     async with anyio.create_task_group() as tg:
+        for target in orig_targets:
+            tg.start_soon(_run_original, target)
 
-        async def _run_original(state: _OriginalSpecState) -> None:
-            await _run_original_spec_typecheck(
-                state,
-                toolchain=quint_toolchain,
-                resolved_project=resolved_project,
-                runner=runner,
-                limiter=limiter,
-            )
+    results: list[MutantPreflightResult | None] = [None] * len(mutants)
 
-        def _ensure_original_started(state: _OriginalSpecState) -> None:
-            if not state.started:
-                state.started = True
-                tg.start_soon(_run_original, state)
-
-        async def _run_slot(idx: int, mutant: VerifyMutantConfig, spec_key: Path) -> None:
-            results[idx] = await _preflight_mutant_task(
+    async def _run_mutant(idx: int, mutant: VerifyMutantConfig, spec_key: Path) -> None:
+        async with limiter:
+            results[idx] = await _preflight_one_mutant(
                 toolchain=quint_toolchain,
                 project_root=project_root,
                 instance=instances[mutant.instance],
@@ -1656,42 +1605,15 @@ async def preflight_mutants(  # noqa: PLR0913  Explicit injected seams and concu
                 runner=runner,
                 patch_applier=patch_applier,
                 configured_specs=configured_specs,
-                original_state=orig_states[spec_key],
-                ensure_original_started=_ensure_original_started,
-                limiter=limiter,
+                original=orig_outcomes[spec_key],
                 clock=clock,
             )
 
+    async with anyio.create_task_group() as tg:
         for idx, (mutant, spec_key) in enumerate(zip(mutants, mutant_spec_keys, strict=True)):
-            tg.start_soon(_run_slot, idx, mutant, spec_key)
+            tg.start_soon(_run_mutant, idx, mutant, spec_key)
 
     return tuple(res for res in results if res is not None)
-
-
-async def preflight_mutant(  # noqa: PLR0913  Explicit injected seams match `verify_mutant`.
-    *,
-    toolchain: VerifyToolchain | QuintToolchain,
-    project_root: Path,
-    instance: VerifyInstanceConfig,
-    mutant: VerifyMutantConfig,
-    runner: ProcessRunner,
-    patch_applier: PatchApplier,
-    configured_specs: tuple[Path, ...] = (),
-    clock: Callable[[], float] = time.monotonic,
-) -> MutantPreflightResult:
-    """Run static preflight checks for one mutant without modifying project files."""
-    return (
-        await preflight_mutants(
-            toolchain=toolchain,
-            project_root=project_root,
-            instances={instance.name: instance},
-            mutants=(mutant,),
-            runner=runner,
-            patch_applier=patch_applier,
-            configured_specs=configured_specs,
-            clock=clock,
-        )
-    )[0]
 
 
 async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `verify_mutant`.

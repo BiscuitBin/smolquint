@@ -36,8 +36,11 @@ Four behavioural choices needed explicit rulings for ticket 18:
   - Under `--part N/M --receipt PATH`, every part with **at least one selected check** preflights **all** configured mutants (not only mutants assigned to `N/M`), so broken or property-modifying mutants fail fast in every active CI leg before slow Apalache passes begin. An **empty** part skips preflight and still downloads nothing. `smolquint verify join` and receipt schema version `2` do not change.
   - A passing preflight prints nothing; its elapsed time is included in the `verify` summary wall-clock total ([decision 0029](0029-verify-streaming-progress-and-timings.md)).
   - When each mutant's Apalache turn later arrives, `verify_mutant` keeps its own fresh temporary copy and patch apply as before.
-- **Structured concurrency and cancellation:**
-  - `preflight_mutants` runs inside a single AnyIO task group with an `anyio.CapacityLimiter(4)` bounding concurrent `quint typecheck --out` runs across distinct original specs and mutant copies.
+- **Structured concurrency, timing, and cancellation:**
+  - `preflight_mutants` runs in two plain AnyIO task-group steps sharing an `anyio.CapacityLimiter(4)`:
+    - Step 1: typecheck every distinct original instance spec with `quint typecheck --out=<json>` (at most 4 concurrent Quint runs).
+    - Step 2: run each configured mutant's preflight (header, membership, copy, apply, no-op, `quint typecheck --out`, AST comparison) inside `CapacityLimiter(4)`, reporting the original spec's failure without blaming the patch for mutants whose original spec failed step 1.
+  - Each mutant starts its monotonic clock inside its limiter slot after step 1 finishes, so a failed mutant's reported `in <dur>` time measures only that mutant's own preflight work rather than time spent waiting for a slot or for the original spec.
   - Preflight tasks do **not** enter `CommandContext.check_context`, which tracks a single active check ID; interrupting concurrent preflight prints `Error: Verification interrupted by <SIG>.`, cancels all running Quint process groups through `ProcessRunner`, removes every temporary copy, and exits `3` with no receipt.
 
 ## Consequences

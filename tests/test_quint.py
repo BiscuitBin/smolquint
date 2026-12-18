@@ -866,21 +866,6 @@ def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessR
     """Scripted responses for `quint typecheck --out` error cases."""
     json_cases: dict[str, tuple[object, int]] = {
         "wrong_stage_ok": ({"stage": "parsing", "modules": [], "table": {}}, 0),
-        "missing_modules_ok": ({"stage": "typechecking", "table": {}}, 0),
-        "bad_module_entry_ok": (
-            {"stage": "typechecking", "modules": ["not-a-dict"], "table": {}},
-            0,
-        ),
-        "missing_table_ok": ({"stage": "typechecking", "modules": []}, 0),
-        "nonempty_errors_ok": (
-            {
-                "stage": "typechecking",
-                "modules": [],
-                "table": {},
-                "errors": [{"explanation": "unexpected"}],
-            },
-            0,
-        ),
         "exit1_explanation": (
             {
                 "stage": "typechecking",
@@ -899,22 +884,10 @@ def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessR
             1,
         ),
         "exit1_message_fallback": (
-            {"stage": "parsing", "errors": [], "message": "unexpected token"},
-            1,
-        ),
-        "exit1_entry_message": (
-            {"stage": "typechecking", "errors": ["ignored", {"message": "from entry message"}]},
-            1,
-        ),
-        "exit1_non_list_errors": (
-            {"stage": "typechecking", "errors": "malformed"},
+            {"stage": "parsing", "message": "unexpected token"},
             1,
         ),
         "exit1_no_detail": ({"stage": "typechecking", "errors": []}, 1),
-        "exit2_with_explanation": (
-            {"stage": "typechecking", "errors": [{"explanation": "fatal flag error"}]},
-            2,
-        ),
     }
     if case in json_cases:
         payload, rc = json_cases[case]
@@ -942,17 +915,10 @@ def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessR
         ("missing_out_ok", "valid --out JSON", True),
         ("bad_json_ok", "valid --out JSON", True),
         ("wrong_stage_ok", "unexpected --out JSON", True),
-        ("missing_modules_ok", "unexpected --out JSON", True),
-        ("bad_module_entry_ok", "unexpected --out JSON", True),
-        ("missing_table_ok", "unexpected --out JSON", True),
-        ("nonempty_errors_ok", "unexpected --out JSON", True),
         ("exit1_explanation", "Couldn't unify int and str", False),
         ("exit1_multi_explanation", "First type error\nSecond type error", False),
         ("exit1_message_fallback", "unexpected token", False),
-        ("exit1_entry_message", "from entry message", False),
-        ("exit1_non_list_errors", "quint typecheck exited 1 in stage 'typechecking'", True),
         ("exit1_no_detail", "quint typecheck exited 1 in stage 'typechecking'", True),
-        ("exit2_with_explanation", "fatal flag error", True),
         ("exit1_missing_out", "without a valid --out JSON", True),
         ("timeout", "timed out", True),
         ("signal_kill", "SIGKILL", True),

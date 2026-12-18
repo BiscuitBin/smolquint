@@ -2030,25 +2030,28 @@ rule VerifyFailsOnMutantPreflight {
 
     @guidance
         -- After the toolchain is ready and before any Apalache check starts,
-        -- preflights ALL configured mutants concurrently inside an AnyIO task
-        -- group (bounding `quint typecheck --out=<json>` runs to at most 4 at
-        -- once via `CapacityLimiter(4)`, running once per mutant plus once per
-        -- distinct original instance spec). Each mutant's header, property
-        -- membership in its instance's full invariant list, disposable spec
-        -- copy outside the project, patch application, non-empty diff effect
-        -- (rejecting no-op patches), `quint typecheck --out=<json>` (extracting
-        -- `errors[].explanation` on failure and attributing original-spec
-        -- typecheck failures to the original spec without blaming the patch),
-        -- and AST-level property integrity through Quint's `table` are checked
-        -- without modifying project files and removing every temp copy. A
-        -- mutant is refused if it changes the definition its `# property:`
-        -- header names (as seen from the instance's main module: main first,
-        -- then imported/instantiated modules, compared by `(module, name)`) or
-        -- any top-level `val`/`def` that definition uses directly or
-        -- indirectly via `table` (ignoring node ids, declaration order,
-        -- constant overrides of an import/instance, state `var`s, `typedef`s,
-        -- and local shadowed bindings). All mutants finish preflight; if any
-        -- fail, each failed mutant prints in config order on stderr as
+        -- preflights ALL configured mutants in two AnyIO task-group steps
+        -- bounded by `CapacityLimiter(4)`: first typechecking each distinct
+        -- original instance spec with `quint typecheck --out=<json>`, then
+        -- running each mutant's preflight inside the limiter (so a failed
+        -- mutant's reported `duration_seconds` measures only its own preflight
+        -- work, never waiting for a slot or for the original spec). Each
+        -- mutant's header, property membership in its instance's full
+        -- invariant list, disposable spec copy outside the project, patch
+        -- application, non-empty diff effect (rejecting no-op patches),
+        -- `quint typecheck --out=<json>` (extracting `errors[].explanation` on
+        -- failure and reporting original-spec typecheck failures against the
+        -- original spec without blaming the patch), and AST-level property
+        -- integrity through Quint's `table` are checked without modifying
+        -- project files and removing every temp copy. A mutant is refused if
+        -- it changes the definition its `# property:` header names (as seen
+        -- from the instance's main module: main first, then
+        -- imported/instantiated modules, compared by `(module, name)`) or any
+        -- top-level `val`/`def` that definition uses directly or indirectly
+        -- via `table` (ignoring node ids, declaration order, constant
+        -- overrides of an import/instance, state `var`s, `typedef`s, and local
+        -- shadowed bindings). All mutants finish preflight; if any fail, each
+        -- failed mutant prints in config order on stderr as
         -- `TOOL_ERROR <label> in <dur>` with its reason indented, followed by
         -- `Error: <K> of <N> mutant(s) failed preflight; no checks were run.`,
         -- and exits 3 with zero Apalache checks, no `Wrote receipt` line, no
@@ -3086,10 +3089,13 @@ surface CliCommands {
         -- `smolquint.toml` (each referencing a declared `instance` and a
         -- contained relative `patch` path). After the toolchain is ready and
         -- before any Apalache check starts, `smolquint` runs a static mutant
-        -- preflight over ALL configured mutants concurrently inside an AnyIO
-        -- task group bounded by `CapacityLimiter(4)` across `quint typecheck
-        -- --out=<json>` runs (one per mutant plus one per distinct original
-        -- instance spec): it requires each patch header to name exactly one
+        -- preflight over ALL configured mutants in two AnyIO task-group steps
+        -- bounded by `CapacityLimiter(4)` (first typechecking each distinct
+        -- original instance spec with `quint typecheck --out=<json>`, then
+        -- running each mutant's preflight inside the limiter so a failed
+        -- mutant's reported `in <dur>` time measures only its own work and not
+        -- waiting for a slot or the original spec): it requires each patch
+        -- header to name exactly one
         -- valid Quint property belonging to the referenced instance's full
         -- `invariants`, snapshots only the canonical project-relative
         -- allowlist derived from configured specs and their transitive Quint

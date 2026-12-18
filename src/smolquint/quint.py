@@ -230,16 +230,16 @@ def _interpret_test_report(
 def _extract_typecheck_errors(report: dict[str, object]) -> str | None:
     """Extract human-readable error text from Quint's `--out` JSON (`errors[].explanation`)."""
     raw_errors = report.get("errors")
-    explanations: list[str] = []
     if isinstance(raw_errors, list):
-        for entry in raw_errors:
-            if not isinstance(entry, dict):
-                continue
-            raw_text = entry.get("explanation") or entry.get("message")
-            if isinstance(raw_text, str) and raw_text.strip():
-                explanations.append(raw_text.strip())
-    if explanations:
-        return "\n".join(explanations)
+        explanations = [
+            text.strip()
+            for entry in raw_errors
+            if isinstance(entry, dict)
+            and isinstance(text := entry.get("explanation"), str)
+            and text.strip()
+        ]
+        if explanations:
+            return "\n".join(explanations)
     message = report.get("message")
     if isinstance(message, str) and message.strip():
         return message.strip()
@@ -248,17 +248,11 @@ def _extract_typecheck_errors(report: dict[str, object]) -> str | None:
 
 def _is_valid_typecheck_ir(report: dict[str, object]) -> bool:
     """Return True iff `report` has the Quint `typecheck --out` IR keys and no errors."""
-    stage = report.get("stage")
-    modules = report.get("modules")
-    table = report.get("table")
-    errors = report.get("errors", [])
     return (
-        stage == "typechecking"
-        and isinstance(modules, list)
-        and all(isinstance(module, dict) for module in modules)
-        and isinstance(table, dict)
-        and isinstance(errors, list)
-        and not errors
+        report.get("stage") == "typechecking"
+        and isinstance(report.get("modules"), list)
+        and isinstance(report.get("table"), dict)
+        and not report.get("errors")
     )
 
 
