@@ -618,11 +618,20 @@ async def test_r1_local_shadowing_const_override_var_and_typedef_are_allowed(
             "qualifier": "val",
             "expr": {"id": o + 11, "kind": "int", "value": 3},
         }
+        prop_helper: dict[str, object] = {
+            "id": o + 17,
+            "kind": "def",
+            "name": "helper_ok",
+            "qualifier": "val",
+            "doc": "updated helper doc" if mutated else "original helper doc",
+            "expr": {"id": o + 18, "kind": "bool", "value": True},
+        }
         prop_def: dict[str, object] = {
             "id": o + 8,
             "kind": "def",
             "name": "NonNegative",
             "qualifier": "val",
+            "doc": "updated prop doc" if mutated else "original prop doc",
             "expr": {
                 "id": o + 9,
                 "kind": "let",
@@ -630,18 +639,26 @@ async def test_r1_local_shadowing_const_override_var_and_typedef_are_allowed(
                 "expr": {
                     "id": o + 12,
                     "kind": "app",
-                    "opcode": "ilt",
+                    "opcode": "and",
                     "args": [
                         {
-                            "id": o + 13,
+                            "id": o + 19,
                             "kind": "app",
-                            "opcode": "iadd",
+                            "opcode": "ilt",
                             "args": [
-                                {"id": o + 14, "kind": "name", "name": "n"},
-                                {"id": o + 15, "kind": "name", "name": "bump"},
+                                {
+                                    "id": o + 13,
+                                    "kind": "app",
+                                    "opcode": "iadd",
+                                    "args": [
+                                        {"id": o + 14, "kind": "name", "name": "n"},
+                                        {"id": o + 15, "kind": "name", "name": "bump"},
+                                    ],
+                                },
+                                {"id": o + 16, "kind": "name", "name": "MAX"},
                             ],
                         },
-                        {"id": o + 16, "kind": "name", "name": "MAX"},
+                        {"id": o + 23, "kind": "name", "name": "helper_ok"},
                     ],
                 },
             },
@@ -670,12 +687,13 @@ async def test_r1_local_shadowing_const_override_var_and_typedef_are_allowed(
         core_mod: dict[str, object] = {
             "id": o + 22,
             "name": "core",
-            "declarations": [top_bump, const_max, var_n, typedef_t, prop_def],
+            "declarations": [top_bump, const_max, var_n, typedef_t, prop_helper, prop_def],
         }
         table: dict[str, object] = {
             str(o + 14): {"id": o + 4, "kind": "var", "name": "n"},
             str(o + 15): {"id": o + 10, "kind": "def", "name": "bump", "depth": 1},
             str(o + 16): {"id": o + 3, "kind": "const", "name": "MAX"},
+            str(o + 23): {"id": o + 17, "kind": "def", "name": "helper_ok", "depth": 0},
         }
         return {
             "stage": "typechecking",
@@ -1482,3 +1500,284 @@ async def test_r1_single_import_diamond_missing_prop_and_helper_rebind(
     assert setup_res[0].error is not None
     assert setup_res[0].error.detail is not None
     assert "temporary spec copy setup failed" in setup_res[0].error.detail
+
+
+@pytest.mark.anyio
+async def test_r1_local_alias_takes_precedence_over_global_module_with_same_name(
+    tmp_path: Path,
+) -> None:
+    """`import base as B; export B.*` resolves to `base`, not global `module B`."""
+    project = _make_project(tmp_path / "alias_shadow", [("m", GOOD_PATCH)], invariants='["Inv"]')
+    (project / "mutants" / "m.patch").write_text(
+        GOOD_PATCH.replace("# property: NonNegative", "# property: Inv"),
+        encoding="utf-8",
+    )
+    cfg = load_config(project)
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        mutated = "smolquint-mutant-" in request.argv[-1]
+        o = 100 if mutated else 0
+        _write_out_json(
+            request,
+            {
+                "stage": "typechecking",
+                "warnings": [],
+                "modules": [
+                    {
+                        "id": o + 1,
+                        "name": "base",
+                        "declarations": [
+                            {
+                                "id": o + 2,
+                                "kind": "def",
+                                "name": "Inv",
+                                "qualifier": "pureval",
+                                "expr": {"id": o + 3, "kind": "bool", "value": not mutated},
+                            }
+                        ],
+                    },
+                    {
+                        "id": o + 4,
+                        "name": "B",
+                        "declarations": [
+                            {
+                                "id": o + 5,
+                                "kind": "def",
+                                "name": "Inv",
+                                "qualifier": "pureval",
+                                "expr": {"id": o + 6, "kind": "bool", "value": False},
+                            }
+                        ],
+                    },
+                    {
+                        "id": o + 7,
+                        "name": "wrapper",
+                        "declarations": [
+                            {
+                                "id": o + 8,
+                                "kind": "import",
+                                "protoName": "base",
+                                "qualifiedName": "B",
+                            },
+                            {"id": o + 9, "kind": "export", "protoName": "B", "defName": "*"},
+                        ],
+                    },
+                    {
+                        "id": o + 10,
+                        "name": "counter",
+                        "declarations": [
+                            {
+                                "id": o + 11,
+                                "kind": "import",
+                                "protoName": "wrapper",
+                                "defName": "*",
+                            }
+                        ],
+                    },
+                ],
+                "table": {},
+                "errors": [],
+            },
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    results = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instances={inst.name: inst for inst in cfg.verify.instances},
+        mutants=cfg.verify.mutants,
+        runner=FakeProcessRunner(handle),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert results[0].passed is False
+    assert results[0].error is not None
+    assert (
+        results[0].error.detail
+        == "mutant patch 'mutants/m.patch' changes the property it names: 'Inv'"
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["multipart_qualifier", "local_qualified_def"])
+async def test_r1_resolves_multipart_qualifiers_and_local_qualified_defs(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """`import base as A::B` (`A::B::Inv`) and local `pure val A::Inv` resolve cleanly."""
+    prop_name = "A::B::Inv" if case == "multipart_qualifier" else "A::Inv"
+    project = _make_project(
+        tmp_path / case,
+        [("m", GOOD_PATCH)],
+        invariants=json.dumps([prop_name]),
+    )
+    (project / "mutants" / "m.patch").write_text(
+        GOOD_PATCH.replace("# property: NonNegative", f"# property: {prop_name}"),
+        encoding="utf-8",
+    )
+    cfg = load_config(project)
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        o = 100 if "smolquint-mutant-" in request.argv[-1] else 0
+        modules: list[dict[str, object]]
+        if case == "multipart_qualifier":
+            modules = [
+                {
+                    "id": o + 1,
+                    "name": "base",
+                    "declarations": [
+                        {
+                            "id": o + 2,
+                            "kind": "def",
+                            "name": "Inv",
+                            "qualifier": "pureval",
+                            "expr": {"id": o + 3, "kind": "bool", "value": True},
+                        }
+                    ],
+                },
+                {
+                    "id": o + 4,
+                    "name": "counter",
+                    "declarations": [
+                        {
+                            "id": o + 5,
+                            "kind": "import",
+                            "protoName": "base",
+                            "qualifiedName": "A::B",
+                        }
+                    ],
+                },
+            ]
+        else:
+            modules = [
+                {
+                    "id": o + 1,
+                    "name": "counter",
+                    "declarations": [
+                        {
+                            "id": o + 2,
+                            "kind": "def",
+                            "name": "A::Inv",
+                            "qualifier": "pureval",
+                            "expr": {"id": o + 3, "kind": "bool", "value": True},
+                        }
+                    ],
+                }
+            ]
+        _write_out_json(
+            request,
+            {
+                "stage": "typechecking",
+                "warnings": [],
+                "modules": modules,
+                "table": {},
+                "errors": [],
+            },
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    results = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instances={inst.name: inst for inst in cfg.verify.instances},
+        mutants=cfg.verify.mutants,
+        runner=FakeProcessRunner(handle),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert results[0].passed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("prop_kind", ["var", "const"])
+async def test_r1_var_and_const_properties_pass_integrity_unless_replaced(
+    tmp_path: Path,
+    prop_kind: str,
+) -> None:
+    """A `# property:` naming a `var` or `const` resolves and passes unless its binding changes."""
+    project = _make_project(tmp_path / prop_kind, [("m", GOOD_PATCH)], invariants='["ok"]')
+    (project / "mutants" / "m.patch").write_text(
+        GOOD_PATCH.replace("# property: NonNegative", "# property: ok"),
+        encoding="utf-8",
+    )
+    cfg = load_config(project)
+
+    def handle_ok(request: ProcessRequest) -> ProcessResult:
+        o = 100 if "smolquint-mutant-" in request.argv[-1] else 0
+        _write_out_json(
+            request,
+            {
+                "stage": "typechecking",
+                "warnings": [],
+                "modules": [
+                    {
+                        "id": o + 1,
+                        "name": "counter",
+                        "declarations": [{"id": o + 2, "kind": prop_kind, "name": "ok"}],
+                    }
+                ],
+                "table": {},
+                "errors": [],
+            },
+        )
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    results = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=cfg.root,
+        instances={inst.name: inst for inst in cfg.verify.instances},
+        mutants=cfg.verify.mutants,
+        runner=FakeProcessRunner(handle_ok),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=cfg.specs,
+    )
+    assert results[0].passed is True
+
+
+@pytest.mark.anyio
+async def test_preflight_crlf_noop_rejected_and_snapshot_read_oserror_is_tool_error(
+    tmp_path: Path,
+) -> None:
+    """No-op patch on a CRLF spec is refused, and snapshot read OSError returns TOOL_ERROR."""
+    # 1. CRLF spec with a no-op patch (applier rewrites CRLF -> LF) is still rejected as no-op.
+    crlf_proj = _make_project(
+        tmp_path / "crlf",
+        [("noop", NOOP_PATCH)],
+        spec_text=BASE_SPEC.replace("\n", "\r\n"),
+    )
+    crlf_cfg = load_config(crlf_proj)
+    crlf_res = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=crlf_cfg.root,
+        instances={inst.name: inst for inst in crlf_cfg.verify.instances},
+        mutants=crlf_cfg.verify.mutants,
+        runner=FakeProcessRunner(_counter_spec_typecheck_handler),
+        patch_applier=UnifiedDiffPatchApplier(),
+        configured_specs=crlf_cfg.specs,
+    )
+    assert crlf_res[0].passed is False
+    assert crlf_res[0].error is not None
+    assert crlf_res[0].error.detail is not None
+    assert "no-op patch" in crlf_res[0].error.detail
+
+    # 2. OSError reading a copy in `_snapshot_changed` becomes TOOL_ERROR (no ExceptionGroup).
+    missing_proj = _make_project(tmp_path / "rm_copy", [("m", GOOD_PATCH)])
+    missing_cfg = load_config(missing_proj)
+
+    def remove_copied_spec(*, patch_text: str, target_root: Path, patch_path: Path) -> None:
+        del patch_text, patch_path
+        (target_root / "specs" / "a.qnt").unlink()
+
+    oserr_res = await preflight_mutants(
+        toolchain=_make_toolchain(tmp_path),
+        project_root=missing_cfg.root,
+        instances={inst.name: inst for inst in missing_cfg.verify.instances},
+        mutants=missing_cfg.verify.mutants,
+        runner=FakeProcessRunner(_counter_spec_typecheck_handler),
+        patch_applier=FakePatchApplier(handler=remove_copied_spec),
+        configured_specs=missing_cfg.specs,
+    )
+    assert oserr_res[0].passed is False
+    assert oserr_res[0].error is not None
+    assert oserr_res[0].error.detail is not None
+    assert "temporary spec copy setup failed" in oserr_res[0].error.detail

@@ -506,54 +506,65 @@ async def typecheck_spec_ir(
     timeout_seconds: float = DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
 ) -> TypecheckIrResult:
     """Run `quint typecheck --out=<json>` on one spec inside an isolated temporary child env."""
-    with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
-        request, out_json = _build_typecheck_ir_request(
-            toolchain=toolchain,
-            project_root=project_root,
-            spec_relpath=spec_relpath,
-            scratch=scratch,
-            timeout_seconds=timeout_seconds,
-        )
-        try:
-            result = await runner.run(request)
-        except ToolExecutionError as exc:
-            return TypecheckIrResult(
-                spec=spec_relpath,
-                passed=False,
-                returncode=None,
-                stdout="",
-                stderr="",
-                error=f"tool error: {exc}",
-                tool_error=True,
+    try:
+        with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
+            request, out_json = _build_typecheck_ir_request(
+                toolchain=toolchain,
+                project_root=project_root,
+                spec_relpath=spec_relpath,
+                scratch=scratch,
+                timeout_seconds=timeout_seconds,
             )
+            try:
+                result = await runner.run(request)
+            except ToolExecutionError as exc:
+                return TypecheckIrResult(
+                    spec=spec_relpath,
+                    passed=False,
+                    returncode=None,
+                    stdout="",
+                    stderr="",
+                    error=f"tool error: {exc}",
+                    tool_error=True,
+                )
 
-        if result.timed_out:
-            return TypecheckIrResult(
+            if result.timed_out:
+                return TypecheckIrResult(
+                    spec=spec_relpath,
+                    passed=False,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
+                    tool_error=True,
+                )
+
+            if result.returncode < 0:
+                sig_desc = describe_signal(-result.returncode)
+                return TypecheckIrResult(
+                    spec=spec_relpath,
+                    passed=False,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    error=f"tool error: quint terminated by {sig_desc}",
+                    tool_error=True,
+                )
+
+            return _interpret_typecheck_ir_report(
                 spec=spec_relpath,
-                passed=False,
-                returncode=result.returncode,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
-                tool_error=True,
+                result=result,
+                out_json=out_json,
             )
-
-        if result.returncode < 0:
-            sig_desc = describe_signal(-result.returncode)
-            return TypecheckIrResult(
-                spec=spec_relpath,
-                passed=False,
-                returncode=result.returncode,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                error=f"tool error: quint terminated by {sig_desc}",
-                tool_error=True,
-            )
-
-        return _interpret_typecheck_ir_report(
+    except OSError as exc:
+        return TypecheckIrResult(
             spec=spec_relpath,
-            result=result,
-            out_json=out_json,
+            passed=False,
+            returncode=None,
+            stdout="",
+            stderr="",
+            error=f"tool error: temporary scratch directory failed: {exc}",
+            tool_error=True,
         )
 
 

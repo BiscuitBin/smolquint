@@ -2038,20 +2038,22 @@ rule VerifyFailsOnMutantPreflight {
         -- work, never waiting for a slot or for the original spec). Each
         -- mutant's header, property membership in its instance's full
         -- invariant list, disposable spec copy outside the project, patch
-        -- application, non-empty diff effect (rejecting no-op patches),
-        -- `quint typecheck --out=<json>` (extracting `errors[].explanation` on
-        -- failure and reporting original-spec typecheck failures against the
-        -- original spec without blaming the patch), and AST-level property
-        -- integrity through Quint's `table` are checked without modifying
-        -- project files and removing every temp copy. A mutant is refused if
-        -- it changes the definition its `# property:` header names (as seen
-        -- from the instance's main module: main first, then
-        -- imported/instantiated modules, compared by `(module, name)`) or any
-        -- top-level `val`/`def` that definition uses directly or indirectly
-        -- via `table` (ignoring node ids, declaration order, constant
-        -- overrides of an import/instance, state `var`s, `typedef`s, and local
-        -- shadowed bindings). All mutants finish preflight; if any fail, each
-        -- failed mutant prints in config order on stderr as
+        -- application, non-empty newline-normalized diff effect (rejecting
+        -- no-op patches), `quint typecheck --out=<json>` (extracting
+        -- `errors[].explanation` on failure and reporting original-spec
+        -- typecheck failures against the original spec without blaming the
+        -- patch), and AST-level property integrity through Quint's `table` are
+        -- checked without modifying project files and removing every temp copy.
+        -- A mutant is refused if it changes the definition its `# property:`
+        -- header names (as seen from the instance's main module: main first,
+        -- then imported/instantiated modules preferring local aliases, compared
+        -- by `(module, name)`, with `var`/`const` properties passing once
+        -- resolved with unchanged binding) or any top-level `val`/`def` that
+        -- definition uses directly or indirectly via `table` (ignoring node
+        -- ids, `///` doc comments, declaration order, constant overrides of an
+        -- import/instance, state `var`s, `typedef`s, and local shadowed
+        -- bindings). All mutants finish preflight; if any fail, each failed
+        -- mutant prints in config order on stderr as
         -- `TOOL_ERROR <label> in <dur>` with its reason indented, followed by
         -- `Error: <K> of <N> mutant(s) failed preflight; no checks were run.`,
         -- and exits 3 with zero Apalache checks, no `Wrote receipt` line, no
@@ -3114,21 +3116,23 @@ surface CliCommands {
         -- missing/modified context, overlapping/out-of-order hunks, or
         -- multiple candidates as `tool_error`), and allowlist validation
         -- without modifying the project's own files, rejects no-op patches
-        -- whose applied copy is identical to the original spec, runs `quint
-        -- typecheck --out=<json>` on each patched copy (reporting
-        -- `errors[].explanation` on typecheck failure, and reporting
-        -- original-spec typecheck failures with a detail naming the original
-        -- spec without blaming the patch), and verifies AST-level property
-        -- integrity via Quint's `table` (refusing any mutant that changes the
-        -- definition its `# property:` header names — resolved from the
-        -- instance's `main` module first, then modules it imports or
-        -- instantiates, compared by `(module, name)` — or any top-level
-        -- `val`/`def` that definition uses directly or indirectly via `table`,
-        -- while exempting constant overrides of an import/instance and
-        -- ignoring state `var`s, `typedef`s, local shadowed bindings, node
-        -- ids, and declaration order, with detail `"mutant patch '<patch>'
-        -- changes the property it names: '<prop>'"` or `"mutant patch
-        -- '<patch>' changes '<dep>', which property '<prop>' uses"`). Every
+        -- whose applied copy has identical newline-normalized text to the
+        -- original spec, runs `quint typecheck --out=<json>` on each patched
+        -- copy (reporting `errors[].explanation` on typecheck failure, and
+        -- reporting original-spec typecheck failures with a detail naming the
+        -- original spec without blaming the patch), and verifies AST-level
+        -- property integrity via Quint's `table` (refusing any mutant that
+        -- changes the definition its `# property:` header names — resolved
+        -- from the instance's `main` module first, then modules it imports or
+        -- instantiates preferring local aliases, compared by `(module, name)`,
+        -- with `var`/`const` properties passing once resolved with unchanged
+        -- binding — or any top-level `val`/`def` that definition uses directly
+        -- or indirectly via `table`, while exempting constant overrides of an
+        -- import/instance and ignoring state `var`s, `typedef`s, local
+        -- shadowed bindings, node ids, `///` doc comments, and declaration
+        -- order, with detail `"mutant patch '<patch>' changes the property it
+        -- names: '<prop>'"` or `"mutant patch '<patch>' changes '<dep>', which
+        -- property '<prop>' uses"`). Every
         -- mutant finishes preflight; if any fail, each failed mutant prints in
         -- config order on stderr as `TOOL_ERROR <label> in <dur>` with its
         -- reason indented, followed by `Error: <K> of <N> mutant(s) failed

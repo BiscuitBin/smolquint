@@ -2,7 +2,6 @@
 """Mutant checks, static preflight, and unified-diff patch seam (decisions 0022, 0026, 0030)."""
 
 import contextlib
-import hashlib
 import os
 import re
 import tempfile
@@ -683,7 +682,7 @@ class _MutantSnapshot:
     copy_root: Path
     canonical_entry: Path
     allowed_targets: frozenset[Path]
-    original_digests: tuple[tuple[Path, bytes], ...] = ()
+    original_texts: tuple[tuple[Path, str], ...] = ()
 
 
 def _strip_quint_comments(source_text: str) -> str:
@@ -838,9 +837,9 @@ def _copy_allowed_specs(
     resolved_copy: Path,
     *,
     allowed_targets: frozenset[Path],
-) -> tuple[tuple[Path, bytes], ...]:
-    """Copy each allowed spec into `resolved_copy` and return `(rel_path, sha256_digest)` pairs."""
-    digests: list[tuple[Path, bytes]] = []
+) -> tuple[tuple[Path, str], ...]:
+    """Copy each allowed spec into `resolved_copy` and return `(rel_path, lf_text)` pairs."""
+    original_texts: list[tuple[Path, str]] = []
     for canonical_rel in sorted(allowed_targets):
         if canonical_rel.is_absolute() or ".." in canonical_rel.parts:
             msg = f"Canonical spec path {canonical_rel.as_posix()!r} escapes temporary copy root."
@@ -853,16 +852,20 @@ def _copy_allowed_specs(
         dst.parent.mkdir(parents=True, exist_ok=True)
         raw_bytes = (resolved_project / canonical_rel).read_bytes()
         dst.write_bytes(raw_bytes)
-        digests.append((canonical_rel, hashlib.sha256(raw_bytes).digest()))
-    return tuple(digests)
+        normalized = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        original_texts.append((canonical_rel, normalized))
+    return tuple(original_texts)
 
 
 def _snapshot_changed(snapshot: _MutantSnapshot) -> bool:
-    """Return True iff applying the mutant patch modified at least one copied spec file."""
-    return any(
-        hashlib.sha256((snapshot.copy_root / rel).read_bytes()).digest() != original_digest
-        for rel, original_digest in snapshot.original_digests
-    )
+    """Return True iff applying the mutant patch changed at least one copied spec's text."""
+    try:
+        return any(
+            (snapshot.copy_root / rel).read_text(encoding="utf-8") != original_text
+            for rel, original_text in snapshot.original_texts
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _CopySetupError(str(exc)) from exc
 
 
 def _ensure_copy_outside_project(resolved_copy: Path, resolved_project: Path) -> None:
@@ -901,18 +904,18 @@ def _mutant_spec_copy(
         resolved_copy = Path(temp_dir.name).resolve()
         _ensure_copy_outside_project(resolved_copy, resolved_project)
         try:
-            original_digests = _copy_allowed_specs(
+            original_texts = _copy_allowed_specs(
                 resolved_project,
                 resolved_copy,
                 allowed_targets=allowed_targets,
             )
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise _CopySetupError(str(exc)) from exc
         yield _MutantSnapshot(
             copy_root=resolved_copy,
             canonical_entry=canonical_entry,
             allowed_targets=allowed_targets,
-            original_digests=original_digests,
+            original_texts=original_texts,
         )
     except BaseException:
         in_exception = True
@@ -1021,12 +1024,17 @@ def _apply_patch_to_snapshot(  # noqa: PLR0913  Explicit mutant, snapshot, and a
     return None
 
 
+_PROPERTY_DECL_KINDS = frozenset({"def", "var", "const"})
+_IGNORED_IR_KEYS = frozenset({"id", "doc"})
+
+
 @dataclass(frozen=True)
-class _TopLevelDef:
-    """One top-level `val`/`def` declaration from Quint `typecheck --out` JSON."""
+class _TopLevelDecl:
+    """One top-level `def`, `var`, or `const` declaration from Quint `typecheck --out` JSON."""
 
     module: str
     name: str
+    kind: str
     decl_id: int
     decl: dict[str, object]
 
@@ -1036,43 +1044,55 @@ class _IndexedTypecheckIr:
     """Indexed `modules` and `table` from one `quint typecheck --out` JSON payload."""
 
     modules_by_name: dict[str, dict[str, object]]
-    defs_by_id: dict[int, _TopLevelDef]
-    defs_by_key: dict[tuple[str, str], _TopLevelDef]
+    defs_by_id: dict[int, _TopLevelDecl]
+    decls_by_key: dict[tuple[str, str], _TopLevelDecl]
     table: dict[str, dict[str, object]]
 
 
 def _index_typecheck_ir(data: dict[str, object]) -> _IndexedTypecheckIr:
-    """Index modules, top-level `def` declarations, and lookup `table` from `--out` JSON."""
+    """Index modules, top-level property declarations, and lookup `table` from `--out` JSON."""
     modules_by_name: dict[str, dict[str, object]] = {}
-    defs_by_id: dict[int, _TopLevelDef] = {}
-    defs_by_key: dict[tuple[str, str], _TopLevelDef] = {}
+    defs_by_id: dict[int, _TopLevelDecl] = {}
+    decls_by_key: dict[tuple[str, str], _TopLevelDecl] = {}
 
     for module in cast("list[dict[str, object]]", data["modules"]):
         mod_name = cast("str", module["name"])
         modules_by_name[mod_name] = module
         for decl in cast("list[dict[str, object]]", module["declarations"]):
-            if decl.get("kind") != "def":
+            kind = decl.get("kind")
+            if kind not in _PROPERTY_DECL_KINDS:
                 continue
             decl_name = cast("str", decl["name"])
             decl_id = cast("int", decl["id"])
-            entry = _TopLevelDef(module=mod_name, name=decl_name, decl_id=decl_id, decl=decl)
-            defs_by_id[decl_id] = entry
-            defs_by_key[(mod_name, decl_name)] = entry
+            entry = _TopLevelDecl(
+                module=mod_name,
+                name=decl_name,
+                kind=kind,
+                decl_id=decl_id,
+                decl=decl,
+            )
+            decls_by_key[(mod_name, decl_name)] = entry
+            if kind == "def":
+                defs_by_id[decl_id] = entry
 
     return _IndexedTypecheckIr(
         modules_by_name=modules_by_name,
         defs_by_id=defs_by_id,
-        defs_by_key=defs_by_key,
+        decls_by_key=decls_by_key,
         table=cast("dict[str, dict[str, object]]", data["table"]),
     )
 
 
-def _strip_node_ids(node: object) -> object:
-    """Return a structural copy of a Quint IR subtree with all `"id"` keys removed."""
+def _normalize_ir_node(node: object) -> object:
+    """Return a structural copy of a Quint IR subtree with `"id"` and `"doc"` keys removed."""
     if isinstance(node, dict):
-        return {key: _strip_node_ids(val) for key, val in node.items() if key != "id"}
+        return {
+            key: _normalize_ir_node(val)
+            for key, val in node.items()
+            if key not in _IGNORED_IR_KEYS
+        }
     if isinstance(node, list):
-        return [_strip_node_ids(item) for item in node]
+        return [_normalize_ir_node(item) for item in node]
     return node
 
 
@@ -1081,9 +1101,10 @@ def _match_qualified_parts(
     qualifier: str,
     parts: tuple[str, ...],
 ) -> tuple[str, tuple[str, ...]] | None:
-    """Match a qualified `qualifier::rest` lookup against `parts`."""
-    if len(parts) >= 2 and parts[0] == qualifier:  # noqa: PLR2004  Qualified `Q::name` form.
-        return target_mod, parts[1:]
+    """Match a qualified `qualifier::rest` prefix of any depth against `parts`."""
+    prefix = tuple(qualifier.split("::"))
+    if len(parts) > len(prefix) and parts[: len(prefix)] == prefix:
+        return target_mod, parts[len(prefix) :]
     return None
 
 
@@ -1091,7 +1112,6 @@ def _match_module_edge(
     decl: dict[str, object],
     parts: tuple[str, ...],
     aliases: Mapping[str, str],
-    modules_by_name: Mapping[str, object],
     *,
     exported_only: bool,
 ) -> tuple[str, tuple[str, ...]] | None:
@@ -1101,7 +1121,7 @@ def _match_module_edge(
     if kind not in allowed_kinds:
         return None
     proto = cast("str", decl["protoName"])
-    target_mod = proto if proto in modules_by_name else aliases.get(proto, proto)
+    target_mod = aliases.get(proto, proto) if kind == "export" else proto
     raw_qual = decl.get("qualifiedName")
     qual_name = raw_qual if isinstance(raw_qual, str) and raw_qual else None
 
@@ -1114,7 +1134,7 @@ def _match_module_edge(
     if def_name == "*":
         return target_mod, parts
     if isinstance(def_name, str) and def_name:
-        return (target_mod, parts) if parts == (def_name,) else None
+        return (target_mod, parts) if "::".join(parts) == def_name else None
     return _match_qualified_parts(target_mod, qual_name or proto, parts)
 
 
@@ -1136,13 +1156,14 @@ def _lookup_property_in_module(
     parts: tuple[str, ...],
     *,
     exported_only: bool,
-) -> _TopLevelDef | None:
-    """Find a visible top-level `def` in `module_name`, then imported or instantiated modules."""
+) -> _TopLevelDecl | None:
+    """Find a visible top-level property declaration in `module_name` or its imports/instances."""
     module = ir.modules_by_name.get(module_name)
     if module is None:
         return None
-    if len(parts) == 1 and (module_name, parts[0]) in ir.defs_by_key:
-        return ir.defs_by_key[(module_name, parts[0])]
+    direct_key = (module_name, "::".join(parts))
+    if direct_key in ir.decls_by_key:
+        return ir.decls_by_key[direct_key]
 
     declarations = cast("list[dict[str, object]]", module["declarations"])
     aliases = _collect_module_aliases(declarations)
@@ -1151,7 +1172,6 @@ def _lookup_property_in_module(
             decl,
             parts,
             aliases,
-            ir.modules_by_name,
             exported_only=exported_only,
         )
         if edge is None:
@@ -1171,7 +1191,7 @@ def _find_visible_property(
     ir: _IndexedTypecheckIr,
     main_module: str,
     property_name: str,
-) -> _TopLevelDef | None:
+) -> _TopLevelDecl | None:
     """Locate `property_name` as `main_module` sees it (main first, then imports/instances)."""
     return _lookup_property_in_module(
         ir,
@@ -1181,7 +1201,7 @@ def _find_visible_property(
     )
 
 
-def _iter_top_level_def_refs(node: object, ir: _IndexedTypecheckIr) -> Iterator[_TopLevelDef]:
+def _iter_top_level_def_refs(node: object, ir: _IndexedTypecheckIr) -> Iterator[_TopLevelDecl]:
     """Yield top-level `val`/`def` targets referenced inside `node`, strictly via `ir.table`."""
     if isinstance(node, dict):
         node_id = node.get("id")
@@ -1201,13 +1221,13 @@ def _iter_top_level_def_refs(node: object, ir: _IndexedTypecheckIr) -> Iterator[
 
 
 def _top_level_def_changed(
-    orig_def: _TopLevelDef,
+    orig_def: _TopLevelDecl,
     orig_ir: _IndexedTypecheckIr,
-    mut_def: _TopLevelDef,
+    mut_def: _TopLevelDecl,
     mut_ir: _IndexedTypecheckIr,
 ) -> bool:
     """Return True if `mut_def` changed AST structure or any resolved top-level def binding."""
-    if _strip_node_ids(orig_def.decl) != _strip_node_ids(mut_def.decl):
+    if _normalize_ir_node(orig_def.decl) != _normalize_ir_node(mut_def.decl):
         return True
     orig_refs = tuple((d.module, d.name) for d in _iter_top_level_def_refs(orig_def.decl, orig_ir))
     mut_refs = tuple((d.module, d.name) for d in _iter_top_level_def_refs(mut_def.decl, mut_ir))
@@ -1234,24 +1254,34 @@ def _check_property_integrity(  # noqa: PLR0913  Explicit original/mutant IR and
     mut_prop = _find_visible_property(mut_ir, main_module, property_name)
     if (
         mut_prop is None
-        or (mut_prop.module, mut_prop.name) != (orig_prop.module, orig_prop.name)
-        or _top_level_def_changed(orig_prop, orig_ir, mut_prop, mut_ir)
+        or (mut_prop.module, mut_prop.name, mut_prop.kind)
+        != (orig_prop.module, orig_prop.name, orig_prop.kind)
+        or (
+            orig_prop.kind == "def"
+            and _top_level_def_changed(orig_prop, orig_ir, mut_prop, mut_ir)
+        )
     ):
         return (
             f"mutant patch {patch_path.as_posix()!r} changes the property it names: "
             f"{property_name!r}"
         )
+    if orig_prop.kind != "def":
+        return None
 
     visited_ids: set[int] = {orig_prop.decl_id}
-    queue: deque[_TopLevelDef] = deque([orig_prop])
+    queue: deque[_TopLevelDecl] = deque([orig_prop])
     while queue:
         current = queue.popleft()
         for dep in _iter_top_level_def_refs(current.decl, orig_ir):
             if dep.decl_id in visited_ids:
                 continue
             visited_ids.add(dep.decl_id)
-            mut_dep = mut_ir.defs_by_key.get((dep.module, dep.name))
-            if mut_dep is None or _top_level_def_changed(dep, orig_ir, mut_dep, mut_ir):
+            mut_dep = mut_ir.decls_by_key.get((dep.module, dep.name))
+            if (
+                mut_dep is None
+                or mut_dep.kind != "def"
+                or _top_level_def_changed(dep, orig_ir, mut_dep, mut_ir)
+            ):
                 return (
                     f"mutant patch {patch_path.as_posix()!r} changes {dep.name!r}, "
                     f"which property {property_name!r} uses"

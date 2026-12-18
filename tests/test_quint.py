@@ -923,16 +923,20 @@ def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessR
         ("timeout", "timed out", True),
         ("signal_kill", "SIGKILL", True),
         ("launch_error", "Failed to start quint", True),
+        ("scratch_oserror", "temporary scratch directory failed", True),
     ],
 )
 async def test_typecheck_spec_ir_reports_errors_explanations_and_tool_failures(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     case: str,
     expected_error: str,
     *,
     expected_tool_error: bool,
 ) -> None:
     """`typecheck_spec_ir` extracts `errors[].explanation` and surfaces contract/tool failures."""
+    import tempfile as _tempfile  # noqa: PLC0415  Inject scratch TemporaryDirectory OSError.
+
     from smolquint.quint import (  # noqa: PLC0415  Direct unit test.
         QuintToolchain,
         typecheck_spec_ir,
@@ -942,6 +946,14 @@ async def test_typecheck_spec_ir_reports_errors_explanations_and_tool_failures(
     (project / "specs").mkdir(parents=True)
     (project / "specs" / "counter.qnt").write_text("module counter {}\n", encoding="utf-8")
     toolchain = QuintToolchain(binary=tmp_path / "quint", quint_home=tmp_path / "quint-home")
+
+    if case == "scratch_oserror":
+
+        def _fail_tempdir(*_args: object, **_kwargs: object) -> object:
+            msg = "read-only TMPDIR"
+            raise PermissionError(msg)
+
+        monkeypatch.setattr(_tempfile, "TemporaryDirectory", _fail_tempdir)
 
     result = await typecheck_spec_ir(
         toolchain=toolchain,
