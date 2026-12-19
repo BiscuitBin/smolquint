@@ -770,3 +770,201 @@ def test_cli_check_reports_test_tool_and_out_json_contract_errors(
     assert "timed out" in result.stderr
     assert "SIGKILL" in result.stderr
     assert "Failed to start quint" in result.stderr
+
+
+# ------------------------------------------------ `typecheck_spec_ir` tests ---
+
+
+def test_quint_module_does_not_expose_removed_parse_spec_helpers() -> None:
+    """R3 removed separate `quint parse --out` helpers in favour of `quint typecheck --out`."""
+    import smolquint.quint as quint_module  # noqa: PLC0415  Direct module contract check.
+
+    for removed in (
+        "parse_spec",
+        "ParseSpecResult",
+        "_build_parse_request",
+        "_interpret_parse_report",
+    ):
+        assert not hasattr(quint_module, removed), f"{removed} should be removed per R3"
+
+
+@pytest.mark.anyio
+async def test_typecheck_spec_ir_builds_isolated_request_and_returns_ir(tmp_path: Path) -> None:
+    """`typecheck_spec_ir` runs `quint typecheck --out=<tmp>` cleanly and returns IR JSON."""
+    from smolquint.quint import (  # noqa: PLC0415  Direct unit test.
+        QuintToolchain,
+        typecheck_spec_ir,
+    )
+
+    project = tmp_path / "project"
+    specs = project / "specs"
+    specs.mkdir(parents=True)
+    spec_file = specs / "counter.qnt"
+    spec_file.write_text("module counter { var count: int }\n", encoding="utf-8")
+    quint_bin = tmp_path / "cache" / "quint"
+    quint_home = tmp_path / "cache" / "quint-home"
+    quint_bin.parent.mkdir(parents=True)
+    quint_home.mkdir(parents=True)
+    quint_bin.write_bytes(FAKE_QUINT_BYTES)
+
+    expected_payload: dict[str, object] = {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": [{"id": 1, "name": "counter", "declarations": []}],
+        "table": {},
+        "types": {},
+        "effects": {},
+        "errors": [],
+    }
+    observed_out_paths: list[Path] = []
+
+    def handle(request: ProcessRequest) -> ProcessResult:
+        out_path = _out_path_from_argv(request.argv)
+        observed_out_paths.append(out_path)
+        _write_out_json(request, expected_payload)
+        return ProcessResult(returncode=0, stdout="", stderr="")
+
+    runner = FakeProcessRunner(handle)
+    before_entries = sorted(p.relative_to(project) for p in project.rglob("*"))
+    expected_timeout = 45.0
+    result = await typecheck_spec_ir(
+        toolchain=QuintToolchain(binary=quint_bin, quint_home=quint_home),
+        project_root=project,
+        spec_relpath=Path("specs/counter.qnt"),
+        runner=runner,
+        timeout_seconds=expected_timeout,
+    )
+
+    assert result.passed is True
+    assert result.tool_error is False
+    assert result.error is None
+    assert result.returncode == 0
+    assert result.spec == Path("specs/counter.qnt")
+    assert result.data == expected_payload
+
+    assert len(runner.calls) == 1
+    call = runner.calls[0]
+    assert call.argv[0] == str(quint_bin.resolve())
+    assert call.argv[1] == "typecheck"
+    assert call.argv[2].startswith("--out=")
+    assert call.argv[3] == str(spec_file.resolve())
+    assert call.cwd == project.resolve()
+    assert call.timeout_seconds == expected_timeout
+    assert call.env is not None
+    assert set(call.env) == {"PATH", "HOME", "TMPDIR", "QUINT_HOME"}
+    for key in ("HOME", "TMPDIR", "QUINT_HOME"):
+        assert "//" not in call.env[key]
+        assert Path(call.env[key]).is_absolute()
+
+    assert len(observed_out_paths) == 1
+    assert not observed_out_paths[0].resolve().is_relative_to(project.resolve())
+    assert not observed_out_paths[0].exists()
+    assert sorted(p.relative_to(project) for p in project.rglob("*")) == before_entries
+
+
+def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessResult:
+    """Scripted responses for `quint typecheck --out` error cases."""
+    json_cases: dict[str, tuple[object, int]] = {
+        "wrong_stage_ok": ({"stage": "parsing", "modules": [], "table": {}}, 0),
+        "exit1_explanation": (
+            {
+                "stage": "typechecking",
+                "errors": [{"explanation": "Couldn't unify int and str", "locs": []}],
+            },
+            1,
+        ),
+        "exit1_multi_explanation": (
+            {
+                "stage": "typechecking",
+                "errors": [
+                    {"explanation": "First type error"},
+                    {"explanation": "Second type error"},
+                ],
+            },
+            1,
+        ),
+        "exit1_message_fallback": (
+            {"stage": "parsing", "message": "unexpected token"},
+            1,
+        ),
+        "exit1_no_detail": ({"stage": "typechecking", "errors": []}, 1),
+    }
+    if case in json_cases:
+        payload, rc = json_cases[case]
+        _write_out_json(request, payload)
+        return ProcessResult(returncode=rc, stdout="", stderr="")
+    if case == "bad_json_ok":
+        _out_path_from_argv(request.argv).write_text("{not-json", encoding="utf-8")
+        return ProcessResult(returncode=0, stdout="", stderr="")
+    direct_cases: dict[str, ProcessResult] = {
+        "missing_out_ok": ProcessResult(returncode=0, stdout="", stderr=""),
+        "exit1_missing_out": ProcessResult(returncode=1, stdout="", stderr="crash"),
+        "timeout": ProcessResult(returncode=-15, stdout="", stderr="", timed_out=True),
+        "signal_kill": ProcessResult(returncode=-signal.SIGKILL, stdout="", stderr=""),
+    }
+    if case in direct_cases:
+        return direct_cases[case]
+    msg = "Failed to start quint"
+    raise ToolExecutionError(msg)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("case", "expected_error", "expected_tool_error"),
+    [
+        ("missing_out_ok", "valid --out JSON", True),
+        ("bad_json_ok", "valid --out JSON", True),
+        ("wrong_stage_ok", "unexpected --out JSON", True),
+        ("exit1_explanation", "Couldn't unify int and str", False),
+        ("exit1_multi_explanation", "First type error\nSecond type error", False),
+        ("exit1_message_fallback", "unexpected token", False),
+        ("exit1_no_detail", "quint typecheck exited 1 in stage 'typechecking'", True),
+        ("exit1_missing_out", "without a valid --out JSON", True),
+        ("timeout", "timed out", True),
+        ("signal_kill", "SIGKILL", True),
+        ("launch_error", "Failed to start quint", True),
+        ("scratch_oserror", "temporary scratch directory failed", True),
+    ],
+)
+async def test_typecheck_spec_ir_reports_errors_explanations_and_tool_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_error: str,
+    *,
+    expected_tool_error: bool,
+) -> None:
+    """`typecheck_spec_ir` extracts `errors[].explanation` and surfaces contract/tool failures."""
+    import tempfile as _tempfile  # noqa: PLC0415  Inject scratch TemporaryDirectory OSError.
+
+    from smolquint.quint import (  # noqa: PLC0415  Direct unit test.
+        QuintToolchain,
+        typecheck_spec_ir,
+    )
+
+    project = tmp_path / "project"
+    (project / "specs").mkdir(parents=True)
+    (project / "specs" / "counter.qnt").write_text("module counter {}\n", encoding="utf-8")
+    toolchain = QuintToolchain(binary=tmp_path / "quint", quint_home=tmp_path / "quint-home")
+
+    if case == "scratch_oserror":
+
+        def _fail_tempdir(*_args: object, **_kwargs: object) -> object:
+            msg = "read-only TMPDIR"
+            raise PermissionError(msg)
+
+        monkeypatch.setattr(_tempfile, "TemporaryDirectory", _fail_tempdir)
+
+    result = await typecheck_spec_ir(
+        toolchain=toolchain,
+        project_root=project,
+        spec_relpath=Path("specs/counter.qnt"),
+        runner=FakeProcessRunner(lambda req: _typecheck_ir_error_response(case, req)),
+        timeout_seconds=30.0,
+    )
+
+    assert result.passed is False
+    assert result.tool_error is expected_tool_error
+    assert result.data is None
+    assert result.error is not None
+    assert expected_error in result.error

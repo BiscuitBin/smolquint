@@ -2335,14 +2335,29 @@ async def test_interrupted_mutant_check_leaves_no_process_receipt_or_spec_change
     part = kinds.index(VerifyCheckKind.MUTANT) + 1
     server, ready, copy = tmp_path / "server", tmp_path / "quint", tmp_path / "copy"
     receipt = tmp_path / "receipt.json"
+    stub_quint = (
+        "import json, pathlib, sys\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'typecheck':\n"
+        "    out = next(a[6:] for a in sys.argv if a.startswith('--out='))\n"
+        "    pathlib.Path(out).write_text(json.dumps({\n"
+        "        'stage': 'typechecking', 'warnings': [], 'errors': [],\n"
+        "        'table': {'5': {'id': 2, 'kind': 'def', 'name': 'bounded_ok', 'depth': 0}},\n"
+        "        'modules': [{'id': 1, 'name': 'counter', 'declarations': [\n"
+        "            {'id': 2, 'kind': 'def', 'name': 'bounded_ok', 'qualifier': 'val',\n"
+        "             'expr': {'id': 3, 'kind': 'bool', 'value': True}},\n"
+        "            {'id': 4, 'kind': 'def', 'name': 'smolquint_probe_0', 'qualifier': 'def',\n"
+        "             'expr': {'id': 5, 'kind': 'name', 'name': 'bounded_ok'}}\n"
+        "        ]}],\n"
+        "    }), encoding='utf-8')\n"
+        "    raise SystemExit(0)\n"
+        "copy.write_text(sys.argv[-1])\n" + STUBBORN_GROUP
+    )
     request = cli_request(
         "verify",
         f"--part={part}/{len(kinds)}",
         f"--receipt={receipt}",
         project=project,
-        quint=python_tool(
-            "import sys\ncopy.write_text(sys.argv[-1])\n" + STUBBORN_GROUP, ready=ready, copy=copy
-        ),
+        quint=python_tool(stub_quint, ready=ready, copy=copy),
         apalache=python_tool(STUBBORN_SERVER, server=server),
     )
     async with AnyioProcessRunner().start(request) as cli:

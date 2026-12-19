@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import tarfile
 from collections.abc import Callable
@@ -229,6 +230,65 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
 _CANARY = "canary_reaches_one"
 
 
+def _default_counter_typecheck_ir(spec_path: Path) -> dict[str, object]:
+    """Minimal valid Quint 0.35 `typecheck --out` IR declaring counter properties and probes."""
+    declarations: list[dict[str, object]] = [
+        {
+            "id": 2,
+            "kind": "def",
+            "name": "bounded_ok",
+            "qualifier": "val",
+            "expr": {"id": 3, "kind": "bool", "value": True},
+        },
+        {
+            "id": 4,
+            "kind": "def",
+            "name": "non_negative",
+            "qualifier": "val",
+            "expr": {"id": 5, "kind": "bool", "value": True},
+        },
+        {
+            "id": 6,
+            "kind": "def",
+            "name": "canary_reaches_one",
+            "qualifier": "val",
+            "expr": {"id": 7, "kind": "bool", "value": False},
+        },
+    ]
+    ids_by_name = {"bounded_ok": 2, "non_negative": 4, "canary_reaches_one": 6}
+    table: dict[str, object] = {}
+    text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
+    next_id = 100
+    for probe_name, prop_name in re.findall(r"\bdef\s+(smolquint_probe_\d+)\s*=\s*([\w:]+)", text):
+        if prop_name in ids_by_name:
+            expr_id = next_id + 1
+            declarations.append(
+                {
+                    "id": next_id,
+                    "kind": "def",
+                    "name": probe_name,
+                    "qualifier": "def",
+                    "expr": {"id": expr_id, "kind": "name", "name": prop_name},
+                }
+            )
+            table[str(expr_id)] = {
+                "id": ids_by_name[prop_name],
+                "kind": "def",
+                "name": prop_name,
+                "depth": 0,
+            }
+            next_id += 2
+    return {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": [{"id": 1, "name": "counter", "declarations": declarations}],
+        "table": table,
+        "types": {},
+        "effects": {},
+        "errors": [],
+    }
+
+
 class _VerifyFakeRunner(FakeProcessRunner):
     """Fake async runner dispatching `start()` calls for Apalache server vs. supervised `quint`."""
 
@@ -240,7 +300,12 @@ class _VerifyFakeRunner(FakeProcessRunner):
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
         self.canary_calls: list[ProcessRequest] = []
-        super().__init__(start_handler=self._dispatch_start)
+        super().__init__(handler=self._dispatch_run, start_handler=self._dispatch_start)
+
+    def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
+        if len(request.argv) > 1 and request.argv[1] == "typecheck":
+            _write_json_out(request, _default_counter_typecheck_ir(Path(request.argv[-1])))
+        return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
@@ -2001,6 +2066,13 @@ def test_finding_2_persistent_cleanup_oserror_fails_with_tool_error_exit_3(
             self._fail = prefix == "smolquint-mutant-"
             if self._fail:
                 leaked_inners.append(self._inner)
+
+        def __enter__(self) -> str:
+            return self.name
+
+        def __exit__(self, *args: object) -> None:
+            del args
+            self.cleanup()
 
         def cleanup(self) -> None:
             if self._fail:

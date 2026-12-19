@@ -15,9 +15,15 @@ from smolquint.errors import (
     ConfigError,
     MissingMutantPatchesError,
     MissingSpecsError,
+    MutantPreflightError,
     ReceiptError,
 )
-from smolquint.mutants import PatchApplier, UnifiedDiffPatchApplier, verify_mutant
+from smolquint.mutants import (
+    PatchApplier,
+    UnifiedDiffPatchApplier,
+    preflight_mutants,
+    verify_mutant,
+)
 from smolquint.pins import SHIPPED_PINS, PinSet, Platform, detect_platform
 from smolquint.process import (
     AnyioProcessRunner,
@@ -395,6 +401,35 @@ async def _run_verify_part_checks(  # noqa: PLR0913  Explicit seams plus streami
     return tuple(results)
 
 
+async def _run_mutant_preflight(
+    *,
+    toolchain: VerifyToolchain,
+    config: ProjectConfig,
+    runtime: Runtime,
+    on_check_complete: Callable[[VerifyCheckResult], None] | None = None,
+) -> None:
+    """Preflight all configured mutants before any Apalache check runs; raise on failure."""
+    if not config.verify.mutants:
+        return
+    instances_by_name = {inst.name: inst for inst in config.verify.instances}
+    results = await preflight_mutants(
+        toolchain=toolchain,
+        project_root=config.root,
+        instances=instances_by_name,
+        mutants=config.verify.mutants,
+        runner=runtime.process_runner,
+        patch_applier=runtime.patch_applier,
+        configured_specs=config.specs,
+        clock=runtime.clock,
+    )
+    failures = tuple(res.error for res in results if res.error is not None)
+    if failures:
+        if on_check_complete is not None:
+            for failure in failures:
+                on_check_complete(failure)
+        raise MutantPreflightError(failures, total_mutants=len(config.verify.mutants))
+
+
 async def run_verify(  # noqa: PLR0913  Explicit split, receipt, signal, and streaming hooks.
     project_dir: Path,
     runtime: Runtime,
@@ -404,7 +439,7 @@ async def run_verify(  # noqa: PLR0913  Explicit split, receipt, signal, and str
     command_ctx: CommandContext | None = None,
     on_check_complete: Callable[[VerifyCheckResult], None] | None = None,
 ) -> VerifyReport:
-    """Validate verify config, cache tools, run all (or one part's) checks, and emit a receipt."""
+    """Validate verify config, cache tools, preflight mutants, run checks, and emit a receipt."""
     started_at = runtime.clock()
     if part is not None and receipt_path is None:
         msg = "`--part` requires a receipt output path (`--receipt PATH`)."
@@ -429,6 +464,12 @@ async def run_verify(  # noqa: PLR0913  Explicit split, receipt, signal, and str
             report = VerifyReport(checks=())
         else:
             toolchain = await _prepare_verify_toolchain(config.root, runtime)
+            await _run_mutant_preflight(
+                toolchain=toolchain,
+                config=config,
+                runtime=runtime,
+                on_check_complete=on_check_complete,
+            )
             results = await _run_verify_part_checks(
                 selected,
                 toolchain=toolchain,
@@ -441,6 +482,12 @@ async def run_verify(  # noqa: PLR0913  Explicit split, receipt, signal, and str
         effective_part = part
     else:
         toolchain = await _prepare_verify_toolchain(config.root, runtime)
+        await _run_mutant_preflight(
+            toolchain=toolchain,
+            config=config,
+            runtime=runtime,
+            on_check_complete=on_check_complete,
+        )
         instances_by_name = {inst.name: inst for inst in config.verify.instances}
         instance_results: list[VerifyCheckResult] = []
         for inst in config.verify.instances:

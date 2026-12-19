@@ -31,7 +31,7 @@ from smolquint.fakes import (
     FakePortAllocator,
     FakeProcessRunner,
 )
-from smolquint.mutants import verify_mutant
+from smolquint.mutants import UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.split import (
@@ -249,6 +249,40 @@ def _quint_target_label(request: ProcessRequest) -> str:
     return "unknown"
 
 
+def _default_streaming_typecheck_ir() -> dict[str, object]:
+    """Minimal valid Quint 0.35 `typecheck --out` IR declaring `ok` and probe in `counter`."""
+    return {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": [
+            {
+                "id": 1,
+                "name": "counter",
+                "declarations": [
+                    {
+                        "id": 2,
+                        "kind": "def",
+                        "name": "ok",
+                        "qualifier": "val",
+                        "expr": {"id": 3, "kind": "bool", "value": True},
+                    },
+                    {
+                        "id": 4,
+                        "kind": "def",
+                        "name": "smolquint_probe_0",
+                        "qualifier": "def",
+                        "expr": {"id": 5, "kind": "name", "name": "ok"},
+                    },
+                ],
+            }
+        ],
+        "table": {"5": {"id": 2, "kind": "def", "name": "ok", "depth": 0}},
+        "types": {},
+        "effects": {},
+        "errors": [],
+    }
+
+
 class _StreamingFakeRunner(FakeProcessRunner):
     """Fake runner dispatching server vs quint starts and supporting async wait handlers."""
 
@@ -257,7 +291,12 @@ class _StreamingFakeRunner(FakeProcessRunner):
         quint_start_handler: Callable[[ProcessRequest], ManagedProcess],
     ) -> None:
         self._quint_start_handler = quint_start_handler
-        super().__init__(start_handler=self._dispatch)
+        super().__init__(handler=self._dispatch_run, start_handler=self._dispatch)
+
+    def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
+        if len(request.argv) > 1 and request.argv[1] == "typecheck":
+            _write_json_out(request, _default_streaming_typecheck_ir())
+        return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
@@ -291,7 +330,7 @@ def _make_runtime(
         process_runner=runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=45_000),
-        patch_applier=FakePatchApplier(),
+        patch_applier=UnifiedDiffPatchApplier(),
         clock=clock,
     )
     return runtime, pins

@@ -51,6 +51,20 @@ class TypecheckSpecResult:
 
 
 @dataclass(frozen=True)
+class TypecheckIrResult:
+    """Outcome of running `quint typecheck --out=<json>` on one spec."""
+
+    spec: Path
+    passed: bool
+    returncode: int | None
+    stdout: str
+    stderr: str
+    data: dict[str, object] | None = None
+    error: str | None = None
+    tool_error: bool = False
+
+
+@dataclass(frozen=True)
 class SpecTestResult:
     """Outcome of running `quint test` on one configured `[[tests]]` target."""
 
@@ -213,12 +227,131 @@ def _interpret_test_report(
     )
 
 
+def _extract_typecheck_errors(report: dict[str, object]) -> str | None:
+    """Extract human-readable error text from Quint's `--out` JSON (`errors[].explanation`)."""
+    raw_errors = report.get("errors")
+    if isinstance(raw_errors, list):
+        explanations = [
+            text.strip()
+            for entry in raw_errors
+            if isinstance(entry, dict)
+            and isinstance(text := entry.get("explanation"), str)
+            and text.strip()
+        ]
+        if explanations:
+            return "\n".join(explanations)
+    message = report.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    return None
+
+
+def _is_valid_typecheck_ir(report: dict[str, object]) -> bool:
+    """Return True iff `report` has the Quint `typecheck --out` IR keys and no errors."""
+    return (
+        report.get("stage") == "typechecking"
+        and isinstance(report.get("modules"), list)
+        and isinstance(report.get("table"), dict)
+        and not report.get("errors")
+    )
+
+
+def _interpret_typecheck_ir_report(
+    *,
+    spec: Path,
+    result: ProcessResult,
+    out_json: Path,
+) -> TypecheckIrResult:
+    """Decide `quint typecheck --out` pass/fail from exit code and `--out` JSON payload."""
+    report = _read_out_json(out_json)
+    if result.returncode == 0:
+        if report is None:
+            return TypecheckIrResult(
+                spec=spec,
+                passed=False,
+                returncode=0,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                error="tool error: quint typecheck did not produce a valid --out JSON report",
+                tool_error=True,
+            )
+        if _is_valid_typecheck_ir(report):
+            return TypecheckIrResult(
+                spec=spec,
+                passed=True,
+                returncode=0,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                data=report,
+            )
+        return TypecheckIrResult(
+            spec=spec,
+            passed=False,
+            returncode=0,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            error="tool error: quint typecheck exited 0 with unexpected --out JSON report",
+            tool_error=True,
+        )
+
+    if report is not None:
+        stage = report.get("stage")
+        stage_label = stage if isinstance(stage, str) and stage else "unknown"
+        extracted = _extract_typecheck_errors(report)
+        if extracted is not None:
+            return TypecheckIrResult(
+                spec=spec,
+                passed=False,
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                error=extracted,
+                tool_error=result.returncode != 1,
+            )
+        return TypecheckIrResult(
+            spec=spec,
+            passed=False,
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            error=f"quint typecheck exited {result.returncode} in stage {stage_label!r}",
+            tool_error=True,
+        )
+    return TypecheckIrResult(
+        spec=spec,
+        passed=False,
+        returncode=result.returncode,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        error=(
+            f"tool error: quint typecheck exited {result.returncode} "
+            "without a valid --out JSON report"
+        ),
+        tool_error=True,
+    )
+
+
 @dataclass(frozen=True)
 class QuintToolchain:
     """Resolved pinned Quint binary and project-scoped `QUINT_HOME` directory."""
 
     binary: Path
     quint_home: Path
+
+
+def _prepare_quint_scratch(scratch: str, *, quint_home: Path) -> tuple[Path, dict[str, str]]:
+    """Create isolated `home` and `tmp` subdirectories inside `scratch` and build Quint env."""
+    scratch_root = Path(scratch)
+    home_dir = scratch_root / "home"
+    tmp_dir = scratch_root / "tmp"
+    home_dir.mkdir()
+    tmp_dir.mkdir()
+    env = build_quint_env(
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        quint_home=quint_home,
+    )
+    return scratch_root, env
 
 
 def _build_typecheck_request(
@@ -230,17 +363,7 @@ def _build_typecheck_request(
     timeout_seconds: float,
 ) -> ProcessRequest:
     """Create isolated scratch dirs and build the `quint typecheck` ProcessRequest."""
-    scratch_root = Path(scratch)
-    home_dir = scratch_root / "home"
-    tmp_dir = scratch_root / "tmp"
-    home_dir.mkdir()
-    tmp_dir.mkdir()
-
-    env = build_quint_env(
-        home_dir=home_dir,
-        tmp_dir=tmp_dir,
-        quint_home=toolchain.quint_home,
-    )
+    _, env = _prepare_quint_scratch(scratch, quint_home=toolchain.quint_home)
     return ProcessRequest(
         argv=(
             normalize_path(toolchain.binary),
@@ -253,6 +376,31 @@ def _build_typecheck_request(
     )
 
 
+def _build_typecheck_ir_request(
+    *,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    spec_relpath: Path,
+    scratch: str,
+    timeout_seconds: float,
+) -> tuple[ProcessRequest, Path]:
+    """Create isolated scratch dirs and build `quint typecheck --out=<json>` request."""
+    scratch_root, env = _prepare_quint_scratch(scratch, quint_home=toolchain.quint_home)
+    out_json = scratch_root / "typecheck-out.json"
+    request = ProcessRequest(
+        argv=(
+            normalize_path(toolchain.binary),
+            "typecheck",
+            f"--out={normalize_path(out_json)}",
+            normalize_path(project_root / spec_relpath),
+        ),
+        cwd=project_root.resolve(),
+        env=env,
+        timeout_seconds=timeout_seconds,
+    )
+    return request, out_json
+
+
 def _build_spec_test_request(
     *,
     toolchain: QuintToolchain,
@@ -262,11 +410,7 @@ def _build_spec_test_request(
     timeout_seconds: float,
 ) -> tuple[ProcessRequest, Path]:
     """Create isolated scratch dirs and build the `quint test` ProcessRequest and `--out` path."""
-    scratch_root = Path(scratch)
-    home_dir = scratch_root / "home"
-    tmp_dir = scratch_root / "tmp"
-    home_dir.mkdir()
-    tmp_dir.mkdir()
+    scratch_root, env = _prepare_quint_scratch(scratch, quint_home=toolchain.quint_home)
     out_json = scratch_root / "test-out.json"
 
     argv: list[str] = [
@@ -282,11 +426,6 @@ def _build_spec_test_request(
         argv.append(f"--max-samples={target.max_samples}")
     argv.append(normalize_path(project_root / target.spec))
 
-    env = build_quint_env(
-        home_dir=home_dir,
-        tmp_dir=tmp_dir,
-        quint_home=toolchain.quint_home,
-    )
     request = ProcessRequest(
         argv=tuple(argv),
         cwd=project_root.resolve(),
@@ -356,6 +495,77 @@ async def typecheck_spec(
         stdout=result.stdout,
         stderr=result.stderr,
     )
+
+
+async def typecheck_spec_ir(
+    *,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    spec_relpath: Path,
+    runner: ProcessRunner,
+    timeout_seconds: float = DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
+) -> TypecheckIrResult:
+    """Run `quint typecheck --out=<json>` on one spec inside an isolated temporary child env."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="smolquint-run-") as scratch:
+            request, out_json = _build_typecheck_ir_request(
+                toolchain=toolchain,
+                project_root=project_root,
+                spec_relpath=spec_relpath,
+                scratch=scratch,
+                timeout_seconds=timeout_seconds,
+            )
+            try:
+                result = await runner.run(request)
+            except ToolExecutionError as exc:
+                return TypecheckIrResult(
+                    spec=spec_relpath,
+                    passed=False,
+                    returncode=None,
+                    stdout="",
+                    stderr="",
+                    error=f"tool error: {exc}",
+                    tool_error=True,
+                )
+
+            if result.timed_out:
+                return TypecheckIrResult(
+                    spec=spec_relpath,
+                    passed=False,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    error=f"tool error: quint typecheck timed out after {timeout_seconds:g}s",
+                    tool_error=True,
+                )
+
+            if result.returncode < 0:
+                sig_desc = describe_signal(-result.returncode)
+                return TypecheckIrResult(
+                    spec=spec_relpath,
+                    passed=False,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    error=f"tool error: quint terminated by {sig_desc}",
+                    tool_error=True,
+                )
+
+            return _interpret_typecheck_ir_report(
+                spec=spec_relpath,
+                result=result,
+                out_json=out_json,
+            )
+    except OSError as exc:
+        return TypecheckIrResult(
+            spec=spec_relpath,
+            passed=False,
+            returncode=None,
+            stdout="",
+            stderr="",
+            error=f"tool error: temporary scratch directory failed: {exc}",
+            tool_error=True,
+        )
 
 
 async def run_spec_test(

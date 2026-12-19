@@ -25,7 +25,7 @@ from smolquint.fakes import (
     FakePortAllocator,
     FakeProcessRunner,
 )
-from smolquint.mutants import verify_mutant
+from smolquint.mutants import UnifiedDiffPatchApplier, verify_mutant
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
 from smolquint.split import (
@@ -236,6 +236,52 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _default_sharded_typecheck_ir(spec_path: Path) -> dict[str, object]:
+    """Minimal valid Quint 0.35 `typecheck --out` IR declaring sharded counter invariants."""
+    declarations: list[dict[str, object]] = [
+        {
+            "id": idx + 2,
+            "kind": "def",
+            "name": f"inv{idx}",
+            "qualifier": "val",
+            "expr": {"id": idx + 20, "kind": "bool", "value": True},
+        }
+        for idx in range(1, 6)
+    ]
+    ids_by_name = {f"inv{idx}": idx + 2 for idx in range(1, 6)}
+    table: dict[str, object] = {}
+    text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
+    next_id = 100
+    for probe_name, prop_name in re.findall(r"\bdef\s+(smolquint_probe_\d+)\s*=\s*([\w:]+)", text):
+        if prop_name in ids_by_name:
+            expr_id = next_id + 1
+            declarations.append(
+                {
+                    "id": next_id,
+                    "kind": "def",
+                    "name": probe_name,
+                    "qualifier": "def",
+                    "expr": {"id": expr_id, "kind": "name", "name": prop_name},
+                }
+            )
+            table[str(expr_id)] = {
+                "id": ids_by_name[prop_name],
+                "kind": "def",
+                "name": prop_name,
+                "depth": 0,
+            }
+            next_id += 2
+    return {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": [{"id": 1, "name": "counter", "declarations": declarations}],
+        "table": table,
+        "types": {},
+        "effects": {},
+        "errors": [],
+    }
+
+
 class _ShardVerifyFakeRunner(FakeProcessRunner):
     """Fake async runner handling Apalache server + Quint verify invocations."""
 
@@ -245,7 +291,12 @@ class _ShardVerifyFakeRunner(FakeProcessRunner):
     ) -> None:
         self._quint_handler = quint_handler
         self.quint_calls: list[ProcessRequest] = []
-        super().__init__(start_handler=self._dispatch_start)
+        super().__init__(handler=self._dispatch_run, start_handler=self._dispatch_start)
+
+    def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
+        if len(request.argv) > 1 and request.argv[1] == "typecheck":
+            _write_json_out(request, _default_sharded_typecheck_ir(Path(request.argv[-1])))
+        return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
@@ -306,7 +357,7 @@ def _make_runtime(
         process_runner=active_runner,
         pins=pins,
         port_allocator=FakePortAllocator(start=45_000),
-        patch_applier=FakePatchApplier(),
+        patch_applier=UnifiedDiffPatchApplier(),
     )
     return rt, active_runner
 

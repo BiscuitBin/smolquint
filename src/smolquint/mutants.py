@@ -1,17 +1,18 @@
 # Copyright 2026 Steven Cutting
-"""Mutant check runner, patch header parser, and unified-diff patch seam (decisions 0022, 0026)."""
+"""Mutant checks, static preflight, and unified-diff patch seam (decisions 0022, 0026, 0030)."""
 
 import contextlib
 import os
 import re
-import shutil
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
+
+import anyio
 
 from smolquint.command import CommandContext
 from smolquint.config import (
@@ -22,6 +23,12 @@ from smolquint.config import (
 )
 from smolquint.errors import MutantHeaderError, PatchApplyError
 from smolquint.process import PortAllocator, ProcessRunner
+from smolquint.quint import (
+    DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
+    QuintToolchain,
+    TypecheckIrResult,
+    typecheck_spec_ir,
+)
 from smolquint.verify import (
     QuintVerifyStatus,
     VerifyCheckKind,
@@ -32,6 +39,7 @@ from smolquint.verify import (
     run_verify_check,
 )
 
+DEFAULT_PREFLIGHT_CONCURRENCY = 4
 _PROPERTY_HEADER_RE = re.compile(r"^(?:#\s*)?property\s*:\s*(.*)$", re.IGNORECASE)
 _DIFF_BODY_PREFIXES = ("diff ", "--- ", "+++ ", "Index: ", "=== ")
 _FILE_METADATA_PREFIXES = ("diff ", "index ", "old mode ", "new mode ", "Index: ", "=== ")
@@ -674,6 +682,7 @@ class _MutantSnapshot:
     copy_root: Path
     canonical_entry: Path
     allowed_targets: frozenset[Path]
+    original_texts: tuple[tuple[Path, str], ...] = ()
 
 
 def _strip_quint_comments(source_text: str) -> str:
@@ -828,8 +837,9 @@ def _copy_allowed_specs(
     resolved_copy: Path,
     *,
     allowed_targets: frozenset[Path],
-) -> None:
-    """Copy each allowed spec into `resolved_copy`, checking containment before writing."""
+) -> tuple[tuple[Path, str], ...]:
+    """Copy each allowed spec into `resolved_copy` and return `(rel_path, lf_text)` pairs."""
+    original_texts: list[tuple[Path, str]] = []
     for canonical_rel in sorted(allowed_targets):
         if canonical_rel.is_absolute() or ".." in canonical_rel.parts:
             msg = f"Canonical spec path {canonical_rel.as_posix()!r} escapes temporary copy root."
@@ -840,7 +850,22 @@ def _copy_allowed_specs(
             msg = f"Destination path {dst} escapes temporary copy root {resolved_copy}."
             raise _CopySetupError(msg)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(resolved_project / canonical_rel, dst)
+        raw_bytes = (resolved_project / canonical_rel).read_bytes()
+        dst.write_bytes(raw_bytes)
+        normalized = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        original_texts.append((canonical_rel, normalized))
+    return tuple(original_texts)
+
+
+def _snapshot_changed(snapshot: _MutantSnapshot) -> bool:
+    """Return True iff applying the mutant patch changed at least one copied spec's text."""
+    try:
+        return any(
+            (snapshot.copy_root / rel).read_text(encoding="utf-8") != original_text
+            for rel, original_text in snapshot.original_texts
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _CopySetupError(str(exc)) from exc
 
 
 def _ensure_copy_outside_project(resolved_copy: Path, resolved_project: Path) -> None:
@@ -879,17 +904,18 @@ def _mutant_spec_copy(
         resolved_copy = Path(temp_dir.name).resolve()
         _ensure_copy_outside_project(resolved_copy, resolved_project)
         try:
-            _copy_allowed_specs(
+            original_texts = _copy_allowed_specs(
                 resolved_project,
                 resolved_copy,
                 allowed_targets=allowed_targets,
             )
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise _CopySetupError(str(exc)) from exc
         yield _MutantSnapshot(
             copy_root=resolved_copy,
             canonical_entry=canonical_entry,
             allowed_targets=allowed_targets,
+            original_texts=original_texts,
         )
     except BaseException:
         in_exception = True
@@ -971,6 +997,677 @@ def _read_and_validate_mutant_patch(
     return patch_text, property_name
 
 
+def _apply_patch_to_snapshot(  # noqa: PLR0913  Explicit mutant, snapshot, and applier seam.
+    *,
+    patch_applier: PatchApplier,
+    patch_text: str,
+    snapshot: _MutantSnapshot,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    property_name: str,
+) -> VerifyCheckResult | None:
+    """Apply `patch_text` inside `snapshot`, returning a `TOOL_ERROR` result on failure."""
+    try:
+        patch_applier.apply(
+            patch_text=patch_text,
+            target_root=snapshot.copy_root,
+            patch_path=mutant.patch,
+            allowed_targets=snapshot.allowed_targets,
+        )
+    except PatchApplyError as exc:
+        return _make_mutant_error(
+            instance=instance,
+            mutant=mutant,
+            target=property_name,
+            detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
+        )
+    return None
+
+
+_PROPERTY_DECL_KINDS = frozenset({"def", "var", "const"})
+_IGNORED_IR_KEYS = frozenset({"id", "doc"})
+_PROBE_NAME_PREFIX = "smolquint_probe_"
+_TUPLED_LAMBDA_PARAM_RE = re.compile(r"quintTupledLambdaParam\d+")
+
+
+@dataclass(frozen=True)
+class _TopLevelDecl:
+    """One top-level `def`, `var`, or `const` declaration from Quint `typecheck --out` JSON."""
+
+    module: str
+    name: str
+    kind: str
+    decl_id: int
+    decl: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _IndexedTypecheckIr:
+    """Indexed non-probe declarations, resolved probes, and `table` from `--out` JSON."""
+
+    defs_by_id: dict[int, _TopLevelDecl]
+    defs_by_key: dict[tuple[str, str], _TopLevelDecl]
+    probe_targets: dict[tuple[str, str], _TopLevelDecl]
+    table: dict[str, dict[str, object]]
+
+
+def _find_module_brace_offset(source_text: str, main_module: str) -> int | None:
+    """Return offset after `module <main_module> {` outside comments and single-line strings."""
+    masked = _QUINT_COMMENT_OR_STRING_RE.sub(lambda m: " " * len(m.group(0)), source_text)
+    match = re.search(rf"(?<![A-Za-z0-9_:])module\s+{re.escape(main_module)}\s*\{{", masked)
+    return None if match is None else match.end()
+
+
+def _inject_probes_into_snapshot(
+    snapshot: _MutantSnapshot,
+    probes: Sequence[tuple[str, str]],
+    *,
+    display_subject: str,
+) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+    """Inject numbered probes after `module <main> {`, returning probe map and missing modules."""
+    by_module: dict[str, list[tuple[str, str]]] = {}
+    for idx, (main_mod, prop_name) in enumerate(probes):
+        by_module.setdefault(main_mod, []).append((f"{_PROBE_NAME_PREFIX}{idx}", prop_name))
+
+    reachable = discover_spec_files(snapshot.copy_root, seed_specs=(snapshot.canonical_entry,))
+    search_files = (snapshot.canonical_entry, *sorted(reachable - {snapshot.canonical_entry}))
+    probe_map: dict[tuple[str, str], str] = {}
+    missing_modules: dict[str, str] = {}
+
+    for main_mod, mod_probes in by_module.items():
+        snippet = "".join(f" def {name} = {prop}" for name, prop in mod_probes) + " "
+        for rel in search_files:
+            target = snapshot.copy_root / rel
+            try:
+                source = target.read_bytes().decode("utf-8")
+                offset = _find_module_brace_offset(source, main_mod)
+                if offset is None:
+                    continue
+                target.write_bytes(f"{source[:offset]}{snippet}{source[offset:]}".encode())
+            except (OSError, UnicodeDecodeError) as exc:
+                raise _CopySetupError(str(exc)) from exc
+            for name, prop in mod_probes:
+                probe_map[(main_mod, name)] = prop
+            break
+        else:
+            missing_modules[main_mod] = (
+                f"module {main_mod!r} was not found in {display_subject} or its imported files"
+            )
+
+    return probe_map, missing_modules
+
+
+def _index_typecheck_ir(
+    data: dict[str, object],
+    probe_map: Mapping[tuple[str, str], str],
+) -> _IndexedTypecheckIr:
+    """Index top-level declarations, resolve injected probes via `table`, and exclude only them."""
+    decls_by_id: dict[int, _TopLevelDecl] = {}
+    defs_by_id: dict[int, _TopLevelDecl] = {}
+    defs_by_key: dict[tuple[str, str], _TopLevelDecl] = {}
+    probe_expr_ids: list[tuple[str, str, int]] = []
+
+    for module in cast("list[dict[str, object]]", data["modules"]):
+        mod_name = cast("str", module["name"])
+        for decl in cast("list[dict[str, object]]", module["declarations"]):
+            kind = decl.get("kind")
+            if kind not in _PROPERTY_DECL_KINDS:
+                continue
+            decl_name = cast("str", decl["name"])
+            prop_name = probe_map.get((mod_name, decl_name))
+            if prop_name is not None:
+                expr = cast("dict[str, object]", decl["expr"])
+                probe_expr_ids.append((mod_name, prop_name, cast("int", expr["id"])))
+                continue
+            decl_id = cast("int", decl["id"])
+            entry = _TopLevelDecl(mod_name, decl_name, kind, decl_id, decl)
+            decls_by_id[decl_id] = entry
+            if kind == "def":
+                defs_by_id[decl_id] = entry
+                defs_by_key[(mod_name, decl_name)] = entry
+
+    table = cast("dict[str, dict[str, object]]", data["table"])
+    probe_targets: dict[tuple[str, str], _TopLevelDecl] = {}
+    for mod_name, prop_name, expr_id in probe_expr_ids:
+        resolved = table.get(str(expr_id))
+        target = decls_by_id.get(cast("int", resolved["id"])) if resolved is not None else None
+        if target is not None:
+            probe_targets[(mod_name, prop_name)] = target
+
+    return _IndexedTypecheckIr(defs_by_id, defs_by_key, probe_targets, table)
+
+
+def _normalize_ir_node(node: object) -> object:
+    """Copy a Quint IR subtree without `"id"`/`"doc"` keys or tuple-lambda param id suffixes."""
+    if isinstance(node, dict):
+        return {
+            key: _normalize_ir_node(val)
+            for key, val in node.items()
+            if key not in _IGNORED_IR_KEYS
+        }
+    if isinstance(node, list):
+        return [_normalize_ir_node(item) for item in node]
+    if isinstance(node, str) and _TUPLED_LAMBDA_PARAM_RE.fullmatch(node):
+        return "quintTupledLambdaParam"
+    return node
+
+
+def _iter_top_level_def_refs(node: object, ir: _IndexedTypecheckIr) -> Iterator[_TopLevelDecl]:
+    """Yield top-level `val`/`def` targets referenced inside `node`, strictly via `ir.table`."""
+    if isinstance(node, dict):
+        node_id = node.get("id")
+        entry = ir.table.get(str(node_id)) if isinstance(node_id, int) else None
+        target = (
+            ir.defs_by_id.get(cast("int", entry["id"]))
+            if entry is not None and entry.get("kind") == "def" and entry.get("depth") in (None, 0)
+            else None
+        )
+        if target is not None:
+            yield target
+        for key in sorted(node):
+            yield from _iter_top_level_def_refs(node[key], ir)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_top_level_def_refs(item, ir)
+
+
+def _top_level_def_changed(
+    orig_def: _TopLevelDecl,
+    orig_ir: _IndexedTypecheckIr,
+    mut_def: _TopLevelDecl,
+    mut_ir: _IndexedTypecheckIr,
+) -> bool:
+    """Return True if `mut_def` changed AST structure or any resolved top-level def binding."""
+    if _normalize_ir_node(orig_def.decl) != _normalize_ir_node(mut_def.decl):
+        return True
+    orig_refs = tuple((d.module, d.name) for d in _iter_top_level_def_refs(orig_def.decl, orig_ir))
+    mut_refs = tuple((d.module, d.name) for d in _iter_top_level_def_refs(mut_def.decl, mut_ir))
+    return orig_refs != mut_refs
+
+
+def _check_property_integrity(  # noqa: PLR0913  Explicit original/mutant IR and naming context.
+    *,
+    orig_ir: _IndexedTypecheckIr,
+    mut_ir: _IndexedTypecheckIr,
+    main_module: str,
+    property_name: str,
+    original_spec: Path,
+    patch_path: Path,
+) -> str | None:
+    """Return an error detail if the patch alters `property_name` or any top-level def it uses."""
+    orig_prop = orig_ir.probe_targets.get((main_module, property_name))
+    if orig_prop is None:
+        return (
+            f"property {property_name!r} could not be resolved in module {main_module!r} "
+            f"of original spec {original_spec.as_posix()!r}"
+        )
+
+    mut_prop = mut_ir.probe_targets.get((main_module, property_name))
+    if (
+        mut_prop is None
+        or (mut_prop.module, mut_prop.name, mut_prop.kind)
+        != (orig_prop.module, orig_prop.name, orig_prop.kind)
+        or (
+            orig_prop.kind == "def"
+            and _top_level_def_changed(orig_prop, orig_ir, mut_prop, mut_ir)
+        )
+    ):
+        return (
+            f"mutant patch {patch_path.as_posix()!r} changes the property it names: "
+            f"{property_name!r}"
+        )
+    if orig_prop.kind != "def":
+        return None
+
+    visited_ids: set[int] = {orig_prop.decl_id}
+    queue: deque[_TopLevelDecl] = deque([orig_prop])
+    while queue:
+        current = queue.popleft()
+        for dep in _iter_top_level_def_refs(current.decl, orig_ir):
+            if dep.decl_id in visited_ids:
+                continue
+            visited_ids.add(dep.decl_id)
+            mut_dep = mut_ir.defs_by_key.get((dep.module, dep.name))
+            if mut_dep is None or _top_level_def_changed(dep, orig_ir, mut_dep, mut_ir):
+                return (
+                    f"mutant patch {patch_path.as_posix()!r} changes {dep.name!r}, "
+                    f"which property {property_name!r} uses"
+                )
+            queue.append(dep)
+    return None
+
+
+def _is_probe_resolution_error(error_text: str | None, probe_props: Sequence[str]) -> bool:
+    """Return True if a Quint typecheck error came from resolving an injected property probe."""
+    return bool(
+        error_text
+        and (
+            _PROBE_NAME_PREFIX in error_text
+            or any(f"Name '{prop}' not found" in error_text for prop in probe_props)
+        )
+    )
+
+
+def _format_typecheck_failure(subject: str, tc_result: TypecheckIrResult) -> str:
+    """Format a user-facing typecheck error message without losing multi-line explanations."""
+    detail = tc_result.error or f"exit {tc_result.returncode}"
+    separator = "\n" if "\n" in detail else " "
+    return f"{subject} failed quint typecheck:{separator}{detail}"
+
+
+@dataclass(frozen=True)
+class MutantPreflightResult:
+    """Outcome of static preflight validation for one configured mutant."""
+
+    check_id: str
+    instance: VerifyInstanceConfig
+    mutant: VerifyMutantConfig
+    property_name: str | None = None
+    error: VerifyCheckResult | None = None
+
+    @property
+    def passed(self) -> bool:
+        """Return True iff the mutant passed static preflight."""
+        return self.error is None
+
+
+@dataclass(frozen=True)
+class _PreparedMutant:
+    """Header-validated mutant ready for Step 2 with its canonical original spec key."""
+
+    index: int
+    instance: VerifyInstanceConfig
+    mutant: VerifyMutantConfig
+    patch_text: str
+    property_name: str
+    spec_key: Path
+
+
+@dataclass(frozen=True)
+class _OriginalSpecTarget:
+    """One distinct original instance spec and the `(main, property)` probes it needs."""
+
+    spec_key: Path
+    display_spec: Path
+    timeout_seconds: float
+    probes: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class _OriginalSpecOutcome:
+    """Result of probing and typechecking one distinct original instance spec."""
+
+    ir: _IndexedTypecheckIr | None = None
+    error_detail: str | None = None
+    returncode: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    missing_modules: Mapping[str, str] = field(default_factory=dict)
+
+
+def _finish_preflight_result(
+    *,
+    instance: VerifyInstanceConfig,
+    mutant: VerifyMutantConfig,
+    property_name: str | None,
+    error: VerifyCheckResult | None,
+    elapsed: float,
+) -> MutantPreflightResult:
+    """Attach `elapsed` duration to a failed preflight result and wrap it."""
+    timed_error = None if error is None else replace(error, duration_seconds=elapsed)
+    return MutantPreflightResult(
+        check_id=mutant_check_id(instance.name, mutant.name),
+        instance=instance,
+        mutant=mutant,
+        property_name=property_name,
+        error=timed_error,
+    )
+
+
+def _prepare_preflight_plan(
+    project_root: Path,
+    instances: Mapping[str, VerifyInstanceConfig],
+    mutants: Sequence[VerifyMutantConfig],
+    *,
+    clock: Callable[[], float],
+) -> tuple[
+    Path,
+    list[MutantPreflightResult | None],
+    tuple[_OriginalSpecTarget, ...],
+    tuple[_PreparedMutant, ...],
+]:
+    """Validate mutant headers/membership and build distinct original-spec probe targets."""
+    resolved_project = project_root.resolve()
+    results: list[MutantPreflightResult | None] = [None] * len(mutants)
+    spec_info: dict[Path, tuple[Path, float]] = {}
+    spec_probes: dict[Path, dict[tuple[str, str], None]] = {}
+    prepared: list[_PreparedMutant] = []
+
+    for idx, mutant in enumerate(mutants):
+        instance = instances[mutant.instance]
+        started_at = clock()
+        loaded = _read_and_validate_mutant_patch(
+            project_root=project_root,
+            instance=instance,
+            mutant=mutant,
+        )
+        if isinstance(loaded, VerifyCheckResult):
+            results[idx] = _finish_preflight_result(
+                instance=instance,
+                mutant=mutant,
+                property_name=loaded.target,
+                error=loaded,
+                elapsed=round(max(0.0, clock() - started_at), 3),
+            )
+            continue
+        patch_text, property_name = loaded
+
+        resolved_spec = (resolved_project / instance.spec).resolve()
+        spec_key = (
+            resolved_spec.relative_to(resolved_project)
+            if resolved_spec.is_relative_to(resolved_project) and resolved_spec.is_file()
+            else instance.spec
+        )
+        tc_timeout = min(mutant.timeout_seconds, DEFAULT_TYPECHECK_TIMEOUT_SECONDS)
+        prev = spec_info.get(spec_key)
+        spec_info[spec_key] = (
+            (instance.spec, tc_timeout) if prev is None else (prev[0], max(prev[1], tc_timeout))
+        )
+        spec_probes.setdefault(spec_key, {})[(instance.main, property_name)] = None
+        prepared.append(
+            _PreparedMutant(idx, instance, mutant, patch_text, property_name, spec_key)
+        )
+
+    orig_targets = tuple(
+        _OriginalSpecTarget(spec_key, display_spec, timeout, tuple(spec_probes[spec_key]))
+        for spec_key, (display_spec, timeout) in spec_info.items()
+    )
+    return resolved_project, results, orig_targets, tuple(prepared)
+
+
+async def _typecheck_original_spec(
+    target: _OriginalSpecTarget,
+    *,
+    toolchain: QuintToolchain,
+    resolved_project: Path,
+    configured_specs: tuple[Path, ...],
+    runner: ProcessRunner,
+) -> _OriginalSpecOutcome:
+    """Typecheck one distinct original spec in a probed disposable copy."""
+    try:
+        with _mutant_spec_copy(
+            resolved_project,
+            entry_spec=target.spec_key,
+            configured_specs=configured_specs,
+        ) as snapshot:
+            probe_map, missing_modules = _inject_probes_into_snapshot(
+                snapshot,
+                target.probes,
+                display_subject=f"original spec {target.display_spec.as_posix()!r}",
+            )
+            if not probe_map:
+                return _OriginalSpecOutcome(missing_modules=missing_modules)
+            tc_result = await typecheck_spec_ir(
+                toolchain=toolchain,
+                project_root=snapshot.copy_root,
+                spec_relpath=snapshot.canonical_entry,
+                runner=runner,
+                timeout_seconds=target.timeout_seconds,
+            )
+    except _CopySetupError as exc:
+        return _OriginalSpecOutcome(
+            error_detail=f"tool error: temporary spec copy setup failed: {exc}",
+        )
+    except _CopyCleanupError as exc:
+        return _OriginalSpecOutcome(error_detail=f"tool error: {exc}")
+
+    if tc_result.passed and tc_result.data is not None:
+        return _OriginalSpecOutcome(
+            ir=_index_typecheck_ir(tc_result.data, probe_map),
+            missing_modules=missing_modules,
+        )
+    subject = (
+        f"property lookup in original spec {target.display_spec.as_posix()!r}"
+        if _is_probe_resolution_error(tc_result.error, tuple(probe_map.values()))
+        else f"original spec {target.display_spec.as_posix()!r}"
+    )
+    return _OriginalSpecOutcome(
+        error_detail=_format_typecheck_failure(subject, tc_result),
+        returncode=tc_result.returncode,
+        stdout=tc_result.stdout,
+        stderr=tc_result.stderr,
+        missing_modules=missing_modules,
+    )
+
+
+def _evaluate_mutant_ir(
+    *,
+    prep: _PreparedMutant,
+    orig_ir: _IndexedTypecheckIr,
+    mut_probe_map: Mapping[tuple[str, str], str],
+    tc_result: TypecheckIrResult,
+) -> VerifyCheckResult | None:
+    """Classify mutant typecheck failure or AST property-integrity violation."""
+    if not tc_result.passed or tc_result.data is None:
+        return replace(
+            _make_mutant_error(
+                instance=prep.instance,
+                mutant=prep.mutant,
+                target=prep.property_name,
+                detail=_format_typecheck_failure(
+                    f"mutant patch {prep.mutant.patch.as_posix()!r}",
+                    tc_result,
+                ),
+            ),
+            returncode=tc_result.returncode,
+            stdout=tc_result.stdout,
+            stderr=tc_result.stderr,
+        )
+    integrity_error = _check_property_integrity(
+        orig_ir=orig_ir,
+        mut_ir=_index_typecheck_ir(tc_result.data, mut_probe_map),
+        main_module=prep.instance.main,
+        property_name=prep.property_name,
+        original_spec=prep.instance.spec,
+        patch_path=prep.mutant.patch,
+    )
+    if integrity_error is not None:
+        return _make_mutant_error(
+            instance=prep.instance,
+            mutant=prep.mutant,
+            target=prep.property_name,
+            detail=integrity_error,
+        )
+    return None
+
+
+def _original_failure_for_mutant(
+    prep: _PreparedMutant,
+    original: _OriginalSpecOutcome,
+) -> VerifyCheckResult | None:
+    """Return a `TOOL_ERROR` result if Step 1 failed for `prep`'s original spec or main module."""
+    missing = original.missing_modules.get(prep.instance.main)
+    detail = missing or original.error_detail
+    if detail is None:
+        return None
+    err = _make_mutant_error(
+        instance=prep.instance,
+        mutant=prep.mutant,
+        target=prep.property_name,
+        detail=detail,
+    )
+    if missing is not None:
+        return err
+    return replace(
+        err,
+        returncode=original.returncode,
+        stdout=original.stdout,
+        stderr=original.stderr,
+    )
+
+
+async def _preflight_one_mutant(  # noqa: PLR0913  Explicit seams, original outcome, and clock.
+    *,
+    toolchain: QuintToolchain,
+    project_root: Path,
+    prep: _PreparedMutant,
+    runner: ProcessRunner,
+    patch_applier: PatchApplier,
+    configured_specs: tuple[Path, ...],
+    original: _OriginalSpecOutcome,
+    clock: Callable[[], float],
+) -> MutantPreflightResult:
+    """Run one mutant's preflight inside its limiter slot without entering `check_context`."""
+    started_at = clock()
+
+    def _err(detail: str) -> VerifyCheckResult:
+        return _make_mutant_error(
+            instance=prep.instance,
+            mutant=prep.mutant,
+            target=prep.property_name,
+            detail=detail,
+        )
+
+    orig_err = _original_failure_for_mutant(prep, original)
+    if orig_err is not None:
+        return _finish_preflight_result(
+            instance=prep.instance,
+            mutant=prep.mutant,
+            property_name=prep.property_name,
+            error=orig_err,
+            elapsed=round(max(0.0, clock() - started_at), 3),
+        )
+
+    error: VerifyCheckResult | None = None
+    tc_result: TypecheckIrResult | None = None
+    probe_map: dict[tuple[str, str], str] = {}
+    try:
+        with _mutant_spec_copy(
+            project_root,
+            entry_spec=prep.instance.spec,
+            configured_specs=configured_specs,
+        ) as snapshot:
+            error = _apply_patch_to_snapshot(
+                patch_applier=patch_applier,
+                patch_text=prep.patch_text,
+                snapshot=snapshot,
+                instance=prep.instance,
+                mutant=prep.mutant,
+                property_name=prep.property_name,
+            )
+            if error is None and not _snapshot_changed(snapshot):
+                error = _err(
+                    f"mutant patch {prep.mutant.patch.as_posix()!r} made no changes "
+                    "to the copied spec files (no-op patch)"
+                )
+            if error is None:
+                probe_map, missing_mut = _inject_probes_into_snapshot(
+                    snapshot,
+                    ((prep.instance.main, prep.property_name),),
+                    display_subject=(
+                        f"patched copy for mutant patch {prep.mutant.patch.as_posix()!r}"
+                    ),
+                )
+                if prep.instance.main in missing_mut:
+                    error = _err(missing_mut[prep.instance.main])
+            if error is None:
+                tc_result = await typecheck_spec_ir(
+                    toolchain=toolchain,
+                    project_root=snapshot.copy_root,
+                    spec_relpath=snapshot.canonical_entry,
+                    runner=runner,
+                    timeout_seconds=min(
+                        prep.mutant.timeout_seconds,
+                        DEFAULT_TYPECHECK_TIMEOUT_SECONDS,
+                    ),
+                )
+    except _CopySetupError as exc:
+        error = _err(f"tool error: temporary spec copy setup failed: {exc}")
+    except _CopyCleanupError as exc:
+        error = _err(f"tool error: {exc}")
+
+    if error is None:
+        assert original.ir is not None  # noqa: S101  Original succeeded when `error_detail` is None.
+        assert tc_result is not None  # noqa: S101  Mutant typecheck runs whenever copy/apply ok.
+        error = _evaluate_mutant_ir(
+            prep=prep,
+            orig_ir=original.ir,
+            mut_probe_map=probe_map,
+            tc_result=tc_result,
+        )
+
+    return _finish_preflight_result(
+        instance=prep.instance,
+        mutant=prep.mutant,
+        property_name=prep.property_name,
+        error=error,
+        elapsed=round(max(0.0, clock() - started_at), 3),
+    )
+
+
+async def preflight_mutants(  # noqa: PLR0913  Explicit injected seams and concurrency cap.
+    *,
+    toolchain: VerifyToolchain,
+    project_root: Path,
+    instances: Mapping[str, VerifyInstanceConfig],
+    mutants: Sequence[VerifyMutantConfig],
+    runner: ProcessRunner,
+    patch_applier: PatchApplier,
+    configured_specs: tuple[Path, ...] = (),
+    clock: Callable[[], float] = time.monotonic,
+    max_concurrency: int = DEFAULT_PREFLIGHT_CONCURRENCY,
+) -> tuple[MutantPreflightResult, ...]:
+    """Run static preflight over all configured mutants, returning results in config order."""
+    if not mutants:
+        return ()
+
+    quint_toolchain = QuintToolchain(
+        binary=toolchain.quint_binary,
+        quint_home=toolchain.quint_home,
+    )
+    resolved_project, results, orig_targets, prepared = _prepare_preflight_plan(
+        project_root,
+        instances,
+        mutants,
+        clock=clock,
+    )
+    limiter = anyio.CapacityLimiter(max_concurrency)
+    orig_outcomes: dict[Path, _OriginalSpecOutcome] = {}
+
+    async def _run_original(target: _OriginalSpecTarget) -> None:
+        async with limiter:
+            orig_outcomes[target.spec_key] = await _typecheck_original_spec(
+                target,
+                toolchain=quint_toolchain,
+                resolved_project=resolved_project,
+                configured_specs=configured_specs,
+                runner=runner,
+            )
+
+    async with anyio.create_task_group() as tg:
+        for target in orig_targets:
+            tg.start_soon(_run_original, target)
+
+    async def _run_mutant(prep: _PreparedMutant) -> None:
+        async with limiter:
+            results[prep.index] = await _preflight_one_mutant(
+                toolchain=quint_toolchain,
+                project_root=project_root,
+                prep=prep,
+                runner=runner,
+                patch_applier=patch_applier,
+                configured_specs=configured_specs,
+                original=orig_outcomes[prep.spec_key],
+                clock=clock,
+            )
+
+    async with anyio.create_task_group() as tg:
+        for prep in prepared:
+            tg.start_soon(_run_mutant, prep)
+
+    return tuple(res for res in results if res is not None)
+
+
 async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `verify_mutant`.
     *,
     check_id: str,
@@ -1001,20 +1698,16 @@ async def _verify_mutant_body(  # noqa: PLR0913  Explicit injected seams match `
             entry_spec=instance.spec,
             configured_specs=configured_specs,
         ) as snapshot:
-            try:
-                patch_applier.apply(
-                    patch_text=patch_text,
-                    target_root=snapshot.copy_root,
-                    patch_path=mutant.patch,
-                    allowed_targets=snapshot.allowed_targets,
-                )
-            except PatchApplyError as exc:
-                return _make_mutant_error(
-                    instance=instance,
-                    mutant=mutant,
-                    target=property_name,
-                    detail=f"mutant patch failed to apply ({mutant.patch.as_posix()}): {exc}",
-                )
+            apply_error = _apply_patch_to_snapshot(
+                patch_applier=patch_applier,
+                patch_text=patch_text,
+                snapshot=snapshot,
+                instance=instance,
+                mutant=mutant,
+                property_name=property_name,
+            )
+            if apply_error is not None:
+                return apply_error
 
             single_prop_instance = replace(
                 instance,

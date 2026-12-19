@@ -2,6 +2,10 @@
 """Domain exception hierarchy for smolquint."""
 
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from smolquint.verify import VerifyCheckResult
 
 
 class SmolquintError(Exception):
@@ -90,6 +94,23 @@ class MutantHeaderError(SmolquintError):
 
 class PatchApplyError(SmolquintError):
     """Raised when a mutant unified diff fails to apply cleanly to the temporary spec copy."""
+
+
+class MutantPreflightError(SmolquintError):
+    """Raised when one or more configured mutants fail static preflight before Apalache runs."""
+
+    def __init__(
+        self,
+        failures: "tuple[VerifyCheckResult, ...]",
+        *,
+        total_mutants: int,
+    ) -> None:
+        """Record the failed mutant results in config order and format the summary error."""
+        self.failures = failures
+        self.total_mutants = total_mutants
+        super().__init__(
+            f"{len(failures)} of {total_mutants} mutant(s) failed preflight; no checks were run."
+        )
 
 
 class ReceiptError(SmolquintError):

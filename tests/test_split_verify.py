@@ -25,7 +25,12 @@ import smolquint.split as split_module
 import smolquint.workflows as workflows_module
 from smolquint.command import CommandCancelledError
 from smolquint.config import CONFIG_FILENAME, load_config
-from smolquint.errors import ConfigError, ReceiptError, UnsupportedPlatformError
+from smolquint.errors import (
+    ConfigError,
+    MutantPreflightError,
+    ReceiptError,
+    UnsupportedPlatformError,
+)
 from smolquint.fakes import (
     FakeDownloader,
     FakeManagedProcess,
@@ -294,6 +299,63 @@ def _write_json_out(request: ProcessRequest, payload: dict[str, object]) -> None
     out_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _default_split_typecheck_ir(spec_path: Path) -> dict[str, object]:
+    """Minimal valid Quint 0.35 `typecheck --out` IR declaring split-verify counter properties."""
+    text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
+    probes = re.findall(r"\bdef\s+(smolquint_probe_\d+)\s*=\s*([\w:]+)", text)
+    modules: list[dict[str, object]] = []
+    table: dict[str, object] = {}
+    next_id = 100
+    for idx, mod_name in enumerate(("counter", "real_a", "real_b")):
+        base = idx * 10
+        decls: list[dict[str, object]] = [
+            {
+                "id": base + 2,
+                "kind": "def",
+                "name": "non_negative",
+                "qualifier": "val",
+                "expr": {"id": base + 3, "kind": "bool", "value": True},
+            },
+            {
+                "id": base + 4,
+                "kind": "def",
+                "name": "bounded_ok",
+                "qualifier": "val",
+                "expr": {"id": base + 5, "kind": "bool", "value": True},
+            },
+        ]
+        ids_by_name = {"non_negative": base + 2, "bounded_ok": base + 4}
+        for probe_name, prop_name in probes:
+            if prop_name in ids_by_name:
+                expr_id = next_id + 1
+                decls.append(
+                    {
+                        "id": next_id,
+                        "kind": "def",
+                        "name": probe_name,
+                        "qualifier": "def",
+                        "expr": {"id": expr_id, "kind": "name", "name": prop_name},
+                    }
+                )
+                table[str(expr_id)] = {
+                    "id": ids_by_name[prop_name],
+                    "kind": "def",
+                    "name": prop_name,
+                    "depth": 0,
+                }
+                next_id += 2
+        modules.append({"id": base + 1, "name": mod_name, "declarations": decls})
+    return {
+        "stage": "typechecking",
+        "warnings": [],
+        "modules": modules,
+        "table": table,
+        "types": {},
+        "effects": {},
+        "errors": [],
+    }
+
+
 class _SplitVerifyFakeRunner(FakeProcessRunner):
     """Fake async runner responding cleanly to instance, canary, witness, and mutant calls."""
 
@@ -304,7 +366,12 @@ class _SplitVerifyFakeRunner(FakeProcessRunner):
         self._quint_handler = quint_handler
         self.server_calls: list[ProcessRequest] = []
         self.quint_calls: list[ProcessRequest] = []
-        super().__init__(start_handler=self._dispatch_start)
+        super().__init__(handler=self._dispatch_run, start_handler=self._dispatch_start)
+
+    def _dispatch_run(self, request: ProcessRequest) -> ProcessResult:
+        if len(request.argv) > 1 and request.argv[1] == "typecheck":
+            _write_json_out(request, _default_split_typecheck_ir(Path(request.argv[-1])))
+        return ProcessResult(returncode=0, stdout="", stderr="")
 
     def _dispatch_start(self, request: ProcessRequest) -> ManagedProcess:
         if len(request.argv) > 1 and request.argv[1] == "server":
@@ -350,6 +417,18 @@ def _default_passing_quint_handler(request: ProcessRequest) -> ProcessResult:
     return ProcessResult(returncode=0, stdout="", stderr="")
 
 
+def _touch_copied_spec(*, patch_text: str, target_root: Path, patch_path: Path) -> None:
+    """Mutate one copied `.qnt` file inside `target_root` so fake patches are not no-ops."""
+    del patch_text, patch_path
+    for qnt_file in sorted(target_root.rglob("*.qnt")):
+        if qnt_file.is_file():
+            qnt_file.write_text(
+                qnt_file.read_text(encoding="utf-8") + "// mutated\n",
+                encoding="utf-8",
+            )
+            return
+
+
 def _make_runtime(
     tmp_path: Path,
     *,
@@ -362,7 +441,7 @@ def _make_runtime(
         pins, payloads = _test_pin_set()
     downloader = FakeDownloader(payloads)
     active_runner = _SplitVerifyFakeRunner() if runner is None else runner
-    active_patcher = FakePatchApplier()
+    active_patcher = FakePatchApplier(handler=_touch_copied_spec)
     cache_dir = tmp_path / "cache"
     rt = Runtime(
         platform=platform,
@@ -909,7 +988,8 @@ def test_split_verify_three_parts_and_join_passes_end_to_end(
         assert receipt.outcome is VerifyOutcome.HELD
         assert len(runner.quint_calls) == len(receipt.checks)
         mutant_count = sum(1 for c in receipt.checks if c.kind is VerifyCheckKind.MUTANT)
-        assert len(patcher.calls) == mutant_count
+        # Non-empty parts preflight all 2 configured mutants before running their own mutants.
+        assert len(patcher.calls) == EXPECTED_TWO_PARTS + mutant_count
         seen_ids_by_part.append([c.check_id for c in receipt.checks])
         receipt_paths.append(out_path)
 
@@ -2166,6 +2246,33 @@ async def test_join_fails_on_mixed_or_mismatched_smolquint_version(tmp_path: Pat
     assert any("smolquint version mismatch" in msg for msg in stale_ver_report.issues)
 
 
+def _craft_mutant_tool_error_receipt(
+    valid_doc: dict[str, object],
+    *,
+    project: Path,
+    target: str | None,
+    detail: str,
+) -> dict[str, object]:
+    """Return a copy of `valid_doc` with `mutant:alpha:mut_a` set to TOOL_ERROR."""
+    doc: dict[str, object] = json.loads(json.dumps(valid_doc))
+    doc["config_hash"] = compute_config_hash(load_config(project))
+    checks = doc["checks"]
+    assert isinstance(checks, list)
+    for entry in checks:
+        if isinstance(entry, dict) and entry["check_id"] == "mutant:alpha:mut_a":
+            entry.update(
+                outcome="tool_error",
+                raw_status="tool_error",
+                target=target,
+                invariants=[] if target is None else [target],
+                returncode=None,
+                has_trace=False,
+                detail=detail,
+            )
+    doc["outcome"] = "tool_error"
+    return doc
+
+
 @pytest.mark.anyio
 async def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(
     tmp_path: Path,
@@ -2173,7 +2280,18 @@ async def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(
     """Cover invalid mutant headers, non-instance properties, non-bool reached, and null target."""
     pins, payloads = _test_pin_set()
 
-    # 1. Mutant patch missing `# property:` header: real run emits TOOL_ERROR with target=None.
+    valid_proj = _make_full_project(tmp_path / "valid")
+    rt_ok, _, _, _ = _make_runtime(tmp_path / "r-ok", pins=pins, payloads=payloads)
+    valid_receipt_path = tmp_path / "valid.json"
+    await run_verify(
+        valid_proj,
+        rt_ok,
+        part=VerifyPart(index=1, total=1),
+        receipt_path=valid_receipt_path,
+    )
+    valid_doc = json.loads(valid_receipt_path.read_text(encoding="utf-8"))
+
+    # 1. Missing `# property:` header fails preflight with no receipt; join accepts TOOL_ERROR.
     bad_hdr_proj = _make_full_project(tmp_path / "bad-hdr")
     (bad_hdr_proj / "mutants" / "mut_a.patch").write_text(
         "--- a/specs/counter.qnt\n+++ b/specs/counter.qnt\n",
@@ -2181,13 +2299,22 @@ async def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(
     )
     rt1, _, _, _ = _make_runtime(tmp_path / "r1", pins=pins, payloads=payloads)
     r1 = tmp_path / "bad-hdr.json"
-    rep1 = await run_verify(bad_hdr_proj, rt1, part=VerifyPart(index=1, total=1), receipt_path=r1)
-    assert rep1.exit_code == VERIFY_EXIT_TOOL_ERROR
+    with pytest.raises(MutantPreflightError):
+        await run_verify(bad_hdr_proj, rt1, part=VerifyPart(index=1, total=1), receipt_path=r1)
+    assert not r1.exists()
+    r1.write_text(
+        json.dumps(
+            _craft_mutant_tool_error_receipt(
+                valid_doc, project=bad_hdr_proj, target=None, detail="missing header"
+            )
+        ),
+        encoding="utf-8",
+    )
     j1 = join_verify_receipts(bad_hdr_proj, [r1], pins=pins)
     assert j1.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert j1.issues == ()
 
-    # 2. Mutant patch naming a property not in instance.invariants: TOOL_ERROR matches, HELD fails.
+    # 2. Unknown property fails preflight with no receipt; join accepts TOOL_ERROR, rejects HELD.
     unk_prop_proj = _make_full_project(tmp_path / "unk-prop")
     (unk_prop_proj / "mutants" / "mut_a.patch").write_text(
         "# property: not_declared\n--- a/specs/counter.qnt\n+++ b/specs/counter.qnt\n",
@@ -2195,37 +2322,47 @@ async def test_mutant_invalid_header_unknown_property_and_raw_target_edge_cases(
     )
     rt2, _, _, _ = _make_runtime(tmp_path / "r2", pins=pins, payloads=payloads)
     r2 = tmp_path / "unk-prop.json"
-    rep2 = await run_verify(unk_prop_proj, rt2, part=VerifyPart(index=1, total=1), receipt_path=r2)
-    assert rep2.exit_code == VERIFY_EXIT_TOOL_ERROR
+    with pytest.raises(MutantPreflightError):
+        await run_verify(unk_prop_proj, rt2, part=VerifyPart(index=1, total=1), receipt_path=r2)
+    assert not r2.exists()
+    r2.write_text(
+        json.dumps(
+            _craft_mutant_tool_error_receipt(
+                valid_doc,
+                project=unk_prop_proj,
+                target="not_declared",
+                detail="not in instance",
+            )
+        ),
+        encoding="utf-8",
+    )
     j2 = join_verify_receipts(unk_prop_proj, [r2], pins=pins)
     assert j2.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert j2.issues == ()
 
-    # Tamper that mutant entry to claim HELD -> rejected by metadata check.
     forged_data = json.loads(r2.read_text(encoding="utf-8"))
     for entry in forged_data["checks"]:
         if entry["check_id"] == "mutant:alpha:mut_a":
-            entry["outcome"] = "held"
-            entry["raw_status"] = "violation"
-            entry["returncode"] = 1
-            entry["has_trace"] = True
+            entry.update(outcome="held", raw_status="violation", returncode=1, has_trace=True)
     forged_data["outcome"] = "held"
     forged_path = tmp_path / "forged-unk-prop.json"
     forged_path.write_text(json.dumps(forged_data), encoding="utf-8")
     j2_forged = join_verify_receipts(unk_prop_proj, [forged_path], pins=pins)
     assert j2_forged.exit_code == VERIFY_EXIT_TOOL_ERROR
     assert any("metadata" in msg for msg in j2_forged.issues)
+    _assert_invalid_raw_receipt_fields(tmp_path, valid_doc)
 
-    # 3. Non-bool `witness_reached` and null `target` on canary raise ReceiptError on load.
-    base_doc = json.loads(r1.read_text(encoding="utf-8"))
-    bad_reached = json.loads(json.dumps(base_doc))
+
+def _assert_invalid_raw_receipt_fields(tmp_path: Path, valid_doc: dict[str, object]) -> None:
+    """Confirm non-bool `witness_reached` and null `target` on canary raise ReceiptError."""
+    bad_reached = json.loads(json.dumps(valid_doc))
     bad_reached["checks"][0]["witness_reached"] = "yes"
     p_reached = tmp_path / "bad-reached-type.json"
     p_reached.write_text(json.dumps(bad_reached), encoding="utf-8")
     with pytest.raises(ReceiptError, match="witness_reached"):
         load_verify_receipt(p_reached)
 
-    null_target = json.loads(json.dumps(base_doc))
+    null_target = json.loads(json.dumps(valid_doc))
     canary_entry = next(c for c in null_target["checks"] if c["kind"] == "canary")
     canary_entry["target"] = None
     null_target["checks"] = [canary_entry]

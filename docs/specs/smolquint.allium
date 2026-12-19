@@ -91,9 +91,30 @@
 --     starting Apalache, while witnesses and mutants still run,
 --     converts port-allocation or temp-workspace setup errors into per-check
 --     tool errors while continuing remaining checks, tears down Quint and
---     Apalache process groups even when interrupted by a signal, requires a non-empty trace for counterexamples, runs each
---     configured mutant by parsing its single-property header (validating the
---     property against the logical instance's full invariant list), copying
+--     Apalache process groups even when interrupted by a signal, requires a non-empty trace for counterexamples, runs a static mutant preflight over
+--     all configured mutants after the toolchain is ready and before any
+--     Apalache check starts (parsing each mutant header and confirming its
+--     property belongs to the logical instance's full invariant list, copying
+--     allowed specs to a disposable directory outside the project, applying
+--     the patch behind the patch seam, rejecting no-op patches that leave the
+--     copy identical to the original, running `quint typecheck --out=<json>`
+--     once per mutant plus once per distinct original instance spec with at
+--     most 4 concurrent Quint runs, attributing original-spec typecheck
+--     failures to the original spec without blaming the patch, extracting
+--     `errors[].explanation` from `--out` JSON on typecheck failures, and
+--     verifying AST-level property integrity through Quint's `table` so any
+--     mutant that changes the named property as seen from the instance's main
+--     module or any top-level `val`/`def` it uses directly or indirectly is
+--     refused while constant overrides, state `var`s, `typedef`s, local
+--     shadowed bindings, node ids, and declaration order are ignored;
+--     finishing all mutants and, if any fail, printing each failed mutant in
+--     config order on stderr in the `TOOL_ERROR <label> in <dur>` format with
+--     indented reason followed by `Error: <K> of <N> mutant(s) failed
+--     preflight; no checks were run.` and exiting 3 with no Apalache checks,
+--     no `Wrote receipt` line, no summary, and no receipt, while a passing
+--     preflight prints nothing and its elapsed time counts in the summary
+--     total), then runs each
+--     configured mutant by copying
 --     project specs to a temporary directory outside the project, applying the
 --     patch behind a seam, running `quint verify` with only that named property as
 --     `--invariant` (no canary or witness checks), removing the temporary
@@ -101,7 +122,7 @@
 --     verified violation with a non-empty trace, measures each executed check's
 --     elapsed duration in seconds with a monotonic clock (3 decimal places;
 --     `null` for skipped checks) and measures total wall-clock duration of the
---     whole `verify` run (including tool install), streams each completed check
+--     whole `verify` run (including tool install and mutant preflight), streams each completed check
 --     result immediately upon completion (appending ` in <dur>` to `HELD`,
 --     `VIOLATED`, and `TOOL_ERROR` lines, leaving `SKIPPED` lines without a
 --     time, and formatting the summary with total wall-clock elapsed time; on
@@ -109,14 +130,19 @@
 --     reported before the cancellation message prints with no summary),
 --     reports which instance,
 --     canary, witness, or mutant failed and why, and distinguishes violations
---     (exit 1) from tool/config/install/patch/header errors (exit 3; skipped
+--     (exit 1) from tool/config/install/patch/header/preflight errors (exit 3; skipped
 --     checks contribute nothing to the overall outcome or exit code).
 --   - Split CI verification (`smolquint verify --part N/M --receipt <path>`
 --     and `smolquint verify join <receipt>...`): builds one canonical,
 --     cross-machine deterministic check plan covering every configured
 --     instance (expanded into `pass_shards` round-robin shard checks when
 --     `pass_shards > 1`), canary, witness, and mutant check, partitions it deterministically
---     across `1/M .. M/M` without moving checks between parts, runs only the
+--     across `1/M .. M/M` without moving checks between parts, preflights all
+--     configured mutants (not only those assigned to `N/M`) after toolchain
+--     setup and before any Apalache check on every `--part` run with at least
+--     one selected check (stopping with exit 3 and writing no receipt if any
+--     mutant fails preflight, while an empty part skips preflight and still
+--     downloads nothing), runs only the
 --     checks assigned to `N/M` with each part's selected canaries before its
 --     selected instance passes while witnesses and mutants keep their relative
 --     order (allowing empty parts when `N` exceeds the check count without
@@ -269,6 +295,7 @@ enum VerifyOutcome {
     held
     | violated
     | tool_error
+    | mutant_preflight_error
     | config_error
     | missing_spec
     | missing_patch
@@ -421,6 +448,10 @@ entity VerifyMutant {
     property_name: String
     property_in_instance: Boolean
     patch_applies: Boolean
+    patch_changes_spec: Boolean
+    original_spec_typechecks: Boolean
+    patched_copy_typechecks: Boolean
+    property_definition_intact: Boolean
     expected_raw_status: VerifyRawStatus
     expected_has_trace: Boolean
 }
@@ -1970,6 +2001,74 @@ rule VerifyFailsOnMissingMutantPatch {
         -- missing patch path on stderr.
 }
 
+rule VerifyFailsOnMutantPreflight {
+    when: OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: project.verify_mutants.count > 0
+    requires: for m in project.verify_mutants: m.patch_exists_on_disk
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: exists m in project.verify_mutants with (
+        not m.header_valid
+        or not m.property_in_instance
+        or not m.patch_applies
+        or not m.patch_changes_spec
+        or not m.original_spec_typechecks
+        or not m.patched_copy_typechecks
+        or not m.property_definition_intact
+    )
+    ensures: VerifyInvocation.created(
+        operator: operator,
+        project: project,
+        outcome: mutant_preflight_error,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- After the toolchain is ready and before any Apalache check starts,
+        -- preflights ALL configured mutants in two AnyIO task-group steps
+        -- bounded by `CapacityLimiter(4)`: first copying each distinct
+        -- original instance spec into a disposable directory outside the
+        -- project, injecting one numbered `def smolquint_probe_<k> = <prop>`
+        -- probe per distinct `(main, property)` right after `module <main> {`
+        -- (matching the exact `main` name on the same line so line numbers
+        -- hold, searching the entry spec first then its imported files outside
+        -- comments and single-line double-quoted string literals), and
+        -- running `quint typecheck --out=<json>`; then running each mutant's
+        -- preflight inside the limiter (copy, apply, newline-normalized no-op
+        -- check, probe injection, `quint typecheck --out=<json>`, and AST
+        -- comparison, so a failed mutant's reported `duration_seconds`
+        -- measures only its own work, never waiting for a slot or for the
+        -- original spec). Each mutant's header and property membership in its
+        -- instance's full invariant list are validated without modifying
+        -- project files and removing every disposable copy. Quint itself
+        -- resolves each probe's name expression through `table` to the target
+        -- declaration's `(module, name, kind)` (excluding only the injected
+        -- `(module, smolquint_probe_<k>)` probe declarations from comparison);
+        -- an unresolvable property fails the original run naming the original
+        -- spec and property lookup, and a missing `module <main> {` fails the
+        -- affected mutant clearly. A mutant is refused if it changes the
+        -- resolved declaration (with `var`/`const` properties passing once
+        -- resolved with unchanged binding) or any top-level `val`/`def` that
+        -- definition uses directly or indirectly via `table` (ignoring node
+        -- ids, generated `quintTupledLambdaParam<id>` parameter suffixes,
+        -- `///` doc comments, declaration order, constant overrides of an
+        -- import/instance, state `var`s, `typedef`s, and local shadowed
+        -- bindings). All mutants finish preflight; if any fail, each failed
+        -- mutant prints in config order on stderr as
+        -- `TOOL_ERROR <label> in <dur>` with its reason indented, followed by
+        -- `Error: <K> of <N> mutant(s) failed preflight; no checks were run.`,
+        -- and exits 3 with zero Apalache checks, no `Wrote receipt` line, no
+        -- summary, and no receipt. Preflight tasks do not enter
+        -- `CommandContext.check_context`, so an interruption during preflight
+        -- prints `Error: Verification interrupted by <SIG>.`, stops all
+        -- running Quint process groups, and removes all temporary copies.
+}
+
 rule VerifyMutantPassesOnlyOnVerifiedViolation {
     when: OperatorRunsVerifyWithMutants(operator, project, platform, quint_cache, jre_cache, apalache_cache)
     requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
@@ -1981,7 +2080,14 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
-    requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
+    requires: for m in project.verify_mutants:
+        m.header_valid
+        and m.property_in_instance
+        and m.patch_applies
+        and m.patch_changes_spec
+        and m.original_spec_typechecks
+        and m.patched_copy_typechecks
+        and m.property_definition_intact
     requires: for inst in project.verify_instances:
         (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) = held)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) = held
@@ -2010,16 +2116,20 @@ rule VerifyMutantPassesOnlyOnVerifiedViolation {
             )
 
     @guidance
-        -- Copies the project specs into a fresh temporary directory outside
-        -- the project root, applies the patch to that temporary copy through
-        -- the patch seam without touching the project's own files, runs
-        -- `quint verify` against the patched copy with ONLY the header-named
-        -- property passed as `--invariant=<property>`, removes the temporary
-        -- copy even on failure or interruption, stops the owned Apalache server, and passes the mutant
-        -- (`outcome = held`) only when Quint returns a verified counterexample
-        -- violation (exit 1, `status = "violation"`, `"found a counterexample"`,
-        -- non-empty trace). One report holds every instance, canary, witness,
-        -- and mutant result, so the run exits 0 only when all of them hold.
+        -- After all configured mutants pass static preflight silently (with
+        -- preflight time counted in the summary wall-clock total), runs
+        -- instances and then each mutant by copying the project specs into a
+        -- fresh temporary directory outside the project root, applying the
+        -- patch to that temporary copy through the patch seam without touching
+        -- the project's own files, runs `quint verify` against the patched
+        -- copy with ONLY the header-named property passed as
+        -- `--invariant=<property>`, removes the temporary copy even on failure
+        -- or interruption, stops the owned Apalache server, and passes the
+        -- mutant (`outcome = held`) only when Quint returns a verified
+        -- counterexample violation (exit 1, `status = "violation"`, `"found a
+        -- counterexample"`, non-empty trace). One report holds every instance,
+        -- canary, witness, and mutant result, so the run exits 0 only when all
+        -- of them hold.
 }
 
 rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
@@ -2033,7 +2143,14 @@ rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
-    requires: for m in project.verify_mutants: m.header_valid and m.property_in_instance and m.patch_applies
+    requires: for m in project.verify_mutants:
+        m.header_valid
+        and m.property_in_instance
+        and m.patch_applies
+        and m.patch_changes_spec
+        and m.original_spec_typechecks
+        and m.patched_copy_typechecks
+        and m.property_definition_intact
     requires: for inst in project.verify_instances:
         (for shard in instance_pass_shards(inst): classify_instance_outcome(shard.expected_raw_status) != tool_error)
         and classify_canary_outcome(inst.expected_canary_raw_status, inst.canary_has_trace) != tool_error
@@ -2069,13 +2186,14 @@ rule VerifyMutantFailsWhenSurvivingOrDeadlocked {
             )
 
     @guidance
-        -- A mutant that does not violate its named property (`raw_status = ok`,
-        -- including when the mutation only violates a different property) or
-        -- that triggers a deadlock (`raw_status = deadlock`) never counts as
-        -- caught: it fails verify (`outcome = violated`, exit 1) while still
-        -- removing the temporary spec copy and stopping the Apalache server.
-        -- A violated instance, canary, or witness in the same run also exits 1
-        -- when no check of any kind reports a tool error.
+        -- A mutant that passes static preflight and does not violate its named
+        -- property (`raw_status = ok`, including when the mutation only
+        -- violates a different property) or that triggers a deadlock
+        -- (`raw_status = deadlock`) never counts as caught: it fails verify
+        -- (`outcome = violated`, exit 1) while still removing the temporary
+        -- spec copy and stopping the Apalache server. A violated instance,
+        -- canary, or witness in the same run also exits 1 when no check of any
+        -- kind reports a tool error.
 }
 
 rule VerifyMutantReportsHeaderPatchOrToolError {
@@ -2089,12 +2207,17 @@ rule VerifyMutantReportsHeaderPatchOrToolError {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: for m in project.verify_mutants:
+        m.header_valid
+        and m.property_in_instance
+        and m.patch_applies
+        and m.patch_changes_spec
+        and m.original_spec_typechecks
+        and m.patched_copy_typechecks
+        and m.property_definition_intact
     requires:
         (exists m in project.verify_mutants with (
-            not m.header_valid
-            or not m.property_in_instance
-            or not m.patch_applies
-            or classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = tool_error
+            classify_mutant_outcome(m.expected_raw_status, m.expected_has_trace) = tool_error
         ))
         or (exists inst in project.verify_instances with (
             (exists shard in instance_pass_shards(inst) with classify_instance_outcome(shard.expected_raw_status) = tool_error)
@@ -2124,18 +2247,56 @@ rule VerifyMutantReportsHeaderPatchOrToolError {
             )
 
     @guidance
-        -- A mutant patch whose header names no property, multiple properties,
-        -- or an invalid Quint identifier, whose named property is not in the
-        -- referenced instance's `invariants`, whose diff fails to apply to the
-        -- temporary spec copy (including missing or modified context lines,
-        -- overlapping or out-of-order hunks, or an ambiguous offset search
-        -- with more than one candidate at or after the previous hunk's end),
-        -- or whose verification hits a missing trace or Quint/Apalache tool
-        -- error is reported clearly as `tool_error` and exits 3 (never
+        -- Once static mutant preflight succeeds, a mutant whose verification
+        -- hits a missing trace, runtime copy/patch failure, or Quint/Apalache
+        -- tool error is reported clearly as `tool_error` and exits 3 (never
         -- counting as caught), while removing any temporary copy and leaving
         -- the project's own spec files untouched. A tool error in any
         -- instance, canary, or witness check of the same run also exits 3,
         -- taking precedence over violations.
+}
+
+rule VerifyPartFailsOnMutantPreflight {
+    when: OperatorRunsVerifyPart(operator, project, platform, part, quint_cache, jre_cache, apalache_cache, part_outcome, receipt_writable)
+    requires: project.has_config and project.config_valid and project.verify_config_valid and project.verify_instances.count > 0
+    requires: for inst in project.verify_instances: inst.spec.exists_on_disk
+    requires: for m in project.verify_mutants: m.patch_exists_on_disk
+    requires: part.total >= 1 and part.index >= 1 and part.index <= part.total
+    requires: select_verify_part(project, part).count > 0
+    requires: quint_cache.outside_project and jre_cache.outside_project and apalache_cache.outside_project
+    requires: quint_cache.pin = shipped_quint_pin(platform)
+    requires: jre_cache.pin = shipped_jre_pin(platform)
+    requires: apalache_cache.pin = shipped_apalache_pin()
+    requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: receipt_writable
+    requires: exists m in project.verify_mutants with (
+        not m.header_valid
+        or not m.property_in_instance
+        or not m.patch_applies
+        or not m.patch_changes_spec
+        or not m.original_spec_typechecks
+        or not m.patched_copy_typechecks
+        or not m.property_definition_intact
+    )
+    ensures: VerifyPartInvocation.created(
+        operator: operator,
+        project: project,
+        part: part,
+        receipt_written: false,
+        outcome: mutant_preflight_error,
+        exit_code: tool_error
+    )
+
+    @guidance
+        -- Every `--part N/M` run with at least one selected check preflights
+        -- ALL configured mutants (not only mutants assigned to `N/M`) after
+        -- toolchain setup and before any Apalache check. If any configured
+        -- mutant fails preflight, prints each failed mutant in config order on
+        -- stderr (`TOOL_ERROR ... in <dur>` + indented reason), prints `Error:
+        -- <K> of <N> mutant(s) failed preflight; no checks were run.`, runs no
+        -- Apalache checks, writes no receipt, prints no summary, and exits 3.
+        -- Empty parts (`select_verify_part(project, part).count = 0`) skip
+        -- both tool downloads and mutant preflight.
 }
 
 rule VerifyPartPassesAndWritesReceipt {
@@ -2149,6 +2310,16 @@ rule VerifyPartPassesAndWritesReceipt {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: select_verify_part(project, part).count = 0 or (
+        for m in project.verify_mutants:
+            m.header_valid
+            and m.property_in_instance
+            and m.patch_applies
+            and m.patch_changes_spec
+            and m.original_spec_typechecks
+            and m.patched_copy_typechecks
+            and m.property_definition_intact
+    )
     requires: receipt_writable
     requires: part_outcome = held
     ensures: VerifyReceipt.created(
@@ -2184,18 +2355,20 @@ rule VerifyPartPassesAndWritesReceipt {
         -- canonical check plan across all configured instance, canary,
         -- witness, and mutant checks sorted deterministically by kind and
         -- `check_id`, selects slice `part` (`N/M`) by round-robin index
-        -- (`i % M == N - 1`) without moving checks between parts, executes
-        -- that part's selected canaries before its selected instance passes
-        -- while keeping witnesses and mutants in their relative order
-        -- (skipping any instance pass or shard in the same part whose canary
-        -- did not hold; allowing empty parts when `N` exceeds the check count
-        -- without downloading tools), records `witness_reached` on every
-        -- witness check, writes the versioned JSON receipt (`schema_version = 2`)
-        -- atomically (temp file in the same directory plus `os.replace`)
-        -- carrying that pre-run identity, and exits 0. Because a canary and
-        -- its instance pass or pass shards may land in different concurrent
-        -- parts under `--part N/M`, both the canary-before-pass ordering and
-        -- failed-canary skipping hold only within one part.
+        -- (`i % M == N - 1`) without moving checks between parts, preflights
+        -- all configured mutants silently on non-empty parts before executing
+        -- any Apalache check (allowing empty parts when `N` exceeds the check
+        -- count without downloading tools or running preflight), executes that
+        -- part's selected canaries before its selected instance passes while
+        -- keeping witnesses and mutants in their relative order (skipping any
+        -- instance pass or shard in the same part whose canary did not hold),
+        -- records `witness_reached` on every witness check, writes the
+        -- versioned JSON receipt (`schema_version = 2`) atomically (temp file
+        -- in the same directory plus `os.replace`) carrying that pre-run
+        -- identity, and exits 0. Because a canary and its instance pass or
+        -- pass shards may land in different concurrent parts under `--part
+        -- N/M`, both the canary-before-pass ordering and failed-canary
+        -- skipping hold only within one part.
 }
 
 rule VerifyPartReportsViolationAndWritesReceipt {
@@ -2209,6 +2382,16 @@ rule VerifyPartReportsViolationAndWritesReceipt {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: select_verify_part(project, part).count = 0 or (
+        for m in project.verify_mutants:
+            m.header_valid
+            and m.property_in_instance
+            and m.patch_applies
+            and m.patch_changes_spec
+            and m.original_spec_typechecks
+            and m.patched_copy_typechecks
+            and m.property_definition_intact
+    )
     requires: receipt_writable
     requires: part_outcome = violated
     ensures: VerifyReceipt.created(
@@ -2248,6 +2431,16 @@ rule VerifyPartReportsToolErrorAndWritesReceipt {
     requires: jre_cache.pin = shipped_jre_pin(platform)
     requires: apalache_cache.pin = shipped_apalache_pin()
     requires: quint_cache.usable and jre_cache.usable and apalache_cache.usable
+    requires: select_verify_part(project, part).count = 0 or (
+        for m in project.verify_mutants:
+            m.header_valid
+            and m.property_in_instance
+            and m.patch_applies
+            and m.patch_changes_spec
+            and m.original_spec_typechecks
+            and m.patched_copy_typechecks
+            and m.property_definition_intact
+    )
     requires: receipt_writable
     requires: part_outcome = tool_error
     ensures: VerifyReceipt.created(
@@ -2270,9 +2463,9 @@ rule VerifyPartReportsToolErrorAndWritesReceipt {
     )
 
     @guidance
-        -- When one or more checks in this part encounter a tool error (taking
-        -- precedence over violations), writes the JSON receipt recording the
-        -- tool error(s) before exiting 3.
+        -- When one or more checks in this part encounter a runtime tool error
+        -- after preflight succeeds (taking precedence over violations), writes
+        -- the JSON receipt recording the tool error(s) before exiting 3.
 }
 
 rule VerifyPartFailsOnReceiptWriteError {
@@ -2902,35 +3095,75 @@ surface CliCommands {
     @guarantee VerifyMutantChecks
         -- `smolquint verify` reads optional `[[verify.mutants]]` entries from
         -- `smolquint.toml` (each referencing a declared `instance` and a
-        -- contained relative `patch` path), requires each patch header to name
-        -- exactly one valid Quint property belonging to the referenced
-        -- instance's `invariants`, snapshots only the canonical project-relative
+        -- contained relative `patch` path). After the toolchain is ready and
+        -- before any Apalache check starts, `smolquint` runs a static mutant
+        -- preflight over ALL configured mutants in two AnyIO task-group steps
+        -- bounded by `CapacityLimiter(4)` (first typechecking each distinct
+        -- original instance spec with `quint typecheck --out=<json>`, then
+        -- running each mutant's preflight inside the limiter so a failed
+        -- mutant's reported `in <dur>` time measures only its own work and not
+        -- waiting for a slot or the original spec): it requires each patch
+        -- header to name exactly one
+        -- valid Quint property belonging to the referenced instance's full
+        -- `invariants`, snapshots only the canonical project-relative
         -- allowlist derived from configured specs and their transitive Quint
-        -- imports into a temporary directory outside the project root (checking
-        -- destination containment before any write and preserving canonical
-        -- entry paths so relative imports resolve identically to baseline
-        -- `verify`), applies each patch through the patch seam with full diff
-        -- body, bounded hunk-number, declared dual-range, found-position
-        -- EOF-newline, zero-fuzz exact-context matching (trying each hunk at
-        -- its own declared position first with no carried offset until a hunk
-        -- in the file moves, after which later hunks in that file skip the
-        -- declared-position shortcut and require a unique match — refusing
-        -- zero-context insertions — while searching the rest of the file from
-        -- the previous hunk's applied end with no distance limit, allowing a
-        -- declared `old_start` past EOF, and rejecting missing/modified
-        -- context, overlapping/out-of-order hunks, or multiple candidates as
-        -- `tool_error`), and allowlist
-        -- validation without modifying the project's own files, runs
-        -- `quint verify` against the patched canonical entry spec with ONLY the
-        -- named property passed as `--invariant`, removes the temporary
-        -- copy even on failure or interruption (reporting
-        -- persistent cleanup failures as `tool_error` exit 3), passes a mutant
-        -- (`outcome = held`) only on a verified violation (exit 1,
-        -- `status = "violation"`, `"found a counterexample"`, non-empty trace),
-        -- fails verify (`outcome = violated`, exit 1) on surviving or
-        -- deadlocking mutants, and reports missing patches, missing/invalid
-        -- headers, non-applying or malformed patches, missing traces, and tool
-        -- errors clearly (`tool_error`, exit 3).
+        -- imports into a temporary directory outside the project root
+        -- (checking destination containment before any write and preserving
+        -- canonical entry paths so relative imports resolve identically to
+        -- baseline `verify`), applies each patch through the patch seam with
+        -- full diff body, bounded hunk-number, declared dual-range,
+        -- found-position EOF-newline, zero-fuzz exact-context matching (trying
+        -- each hunk at its own declared position first with no carried offset
+        -- until a hunk in the file moves, after which later hunks in that file
+        -- skip the declared-position shortcut and require a unique match —
+        -- refusing zero-context insertions — while searching the rest of the
+        -- file from the previous hunk's applied end with no distance limit,
+        -- allowing a declared `old_start` past EOF, and rejecting
+        -- missing/modified context, overlapping/out-of-order hunks, or
+        -- multiple candidates as `tool_error`), and allowlist validation
+        -- without modifying the project's own files, rejects no-op patches
+        -- whose applied copy has identical newline-normalized text to the
+        -- original spec, injects a synthetic `def smolquint_probe_<k> = <prop>`
+        -- probe right after `module <main> {` (matching the exact `main` name)
+        -- on the same line inside each disposable copy (one numbered probe per
+        -- distinct `(main, property)` in the disposable original spec copy, one
+        -- probe per patched mutant copy, searching the entry spec then its
+        -- imported files outside comments and single-line double-quoted string
+        -- literals), runs `quint typecheck --out=<json>` on each probed copy
+        -- (reporting `errors[].explanation` on typecheck failure, and reporting
+        -- original-spec typecheck or property-lookup failures naming the
+        -- original spec without blaming the patch), and verifies AST-level
+        -- property integrity via Quint's `table` (letting Quint resolve the
+        -- probe's name expression to the target declaration's
+        -- `(module, name, kind)`, excluding only the injected
+        -- `(module, smolquint_probe_<k>)` probe declarations from comparison,
+        -- refusing any mutant that changes that target — with `var`/`const`
+        -- properties passing once resolved with unchanged binding — or any
+        -- top-level `val`/`def` that definition uses directly or indirectly
+        -- via `table`, while exempting constant overrides of an
+        -- import/instance and ignoring state `var`s, `typedef`s, local
+        -- shadowed bindings, node ids, generated `quintTupledLambdaParam<id>`
+        -- parameter suffixes, `///` doc comments, and declaration order, with
+        -- detail `"mutant patch '<patch>' changes the property it names:
+        -- '<prop>'"` or `"mutant patch '<patch>' changes '<dep>', which
+        -- property '<prop>' uses"`). Every
+        -- mutant finishes preflight; if any fail, each failed mutant prints in
+        -- config order on stderr as `TOOL_ERROR <label> in <dur>` with its
+        -- reason indented, followed by `Error: <K> of <N> mutant(s) failed
+        -- preflight; no checks were run.`, and exits 3 with zero Apalache
+        -- checks, no `Wrote receipt` line, no summary, and no receipt. A
+        -- passing preflight prints nothing and its elapsed time counts in the
+        -- summary total. When each mutant's verification turn arrives,
+        -- `smolquint` copies and patches again, runs `quint verify` against
+        -- the patched canonical entry spec with ONLY the named property passed
+        -- as `--invariant`, removes every temporary copy even on failure or
+        -- interruption (reporting persistent cleanup failures as `tool_error`
+        -- exit 3), passes a mutant (`outcome = held`) only on a verified
+        -- violation (exit 1, `status = "violation"`, `"found a
+        -- counterexample"`, non-empty trace), fails verify (`outcome =
+        -- violated`, exit 1) on surviving or deadlocking mutants, and reports
+        -- missing patches, preflight failures, missing traces, and tool errors
+        -- clearly (`tool_error`, exit 3).
 
     @guarantee VerifySplitAndJoin
         -- At the very start of `smolquint verify --part N/M --receipt <path>`
@@ -2960,7 +3193,13 @@ surface CliCommands {
         -- when `pass_shards = n > 1`, or a single `instance:<name>` check
         -- when `pass_shards = 1`), canary, witness, and mutant checks across
         -- machines (independent of OS, checkout path, TOML order for
-        -- unsharded instances, or Python hash seed), runs only the checks
+        -- unsharded instances, or Python hash seed). Every `--part N/M` run
+        -- with at least one selected check preflights ALL configured mutants
+        -- (not only its own) after toolchain setup and before any Apalache
+        -- check, stopping with exit 3, no Apalache checks, no `Wrote receipt`
+        -- line, no summary, and no receipt if any mutant fails preflight; an
+        -- empty part skips both tool downloads and mutant preflight. It then
+        -- runs only the checks
         -- assigned to part `N/M` without changing part assignments (within each
         -- part, selected canaries execute before selected instance passes while
         -- witnesses and mutants keep their relative order; a failed canary skips
@@ -2986,7 +3225,7 @@ surface CliCommands {
         -- (even on violation or tool error; skipped contributes nothing), and
         -- exits 0 (held), 1 (violated), 2 (usage
         -- error such as bad `--part` or missing `--receipt`), or 3 (tool,
-        -- config, install, interruption, or receipt-write error).
+        -- config, install, preflight, interruption, or receipt-write error).
         -- `smolquint verify join <receipt>...` runs offline and read-only
         -- (`SIGINT`, `SIGTERM`, and `SIGHUP` exit 3), treats deeply nested or malformed JSON
         -- (`JSONDecodeError`, `RecursionError`, `ValueError`, non-standard
@@ -3049,7 +3288,11 @@ surface CliCommands {
     @guarantee InterruptionsAreReported
         -- `SIGINT`, `SIGTERM`, and `SIGHUP` print `Error: <Command> interrupted
         -- by <SIG>[ during <check>].` and exit 3 for `verify` and `verify join`
-        -- or `128 + signal` otherwise. For `verify`, every check that finished
+        -- or `128 + signal` otherwise. Concurrent mutant preflight tasks do
+        -- not set a single active check id, so an interruption during
+        -- preflight prints `Error: Verification interrupted by <SIG>.`, stops
+        -- all running Quint process groups, and removes all temporary copies.
+        -- For `verify`, every check that finished
         -- before the signal arrived has already been printed before the
         -- interruption message. Signals the parent process ignores (as
         -- `nohup` does) stay ignored, and a signal that arrives after the work
