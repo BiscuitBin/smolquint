@@ -142,7 +142,7 @@ def _read_out_json(out_json: Path) -> dict[str, object] | None:
         return None
     try:
         parsed = json.loads(out_json.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, RecursionError, ValueError):
         return None
     if not isinstance(parsed, dict):
         return None

@@ -399,7 +399,7 @@ def parse_quint_verify_output(returncode: int, out_path: Path) -> ParsedQuintVer
 
     try:
         raw: object = json.loads(out_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, RecursionError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return ParsedQuintVerify(
             status=QuintVerifyStatus.TOOL_ERROR,
             detail=f"quint verify wrote a malformed JSON report: {exc}",

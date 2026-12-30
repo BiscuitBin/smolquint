@@ -893,8 +893,9 @@ def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessR
         payload, rc = json_cases[case]
         _write_out_json(request, payload)
         return ProcessResult(returncode=rc, stdout="", stderr="")
-    if case == "bad_json_ok":
-        _out_path_from_argv(request.argv).write_text("{not-json", encoding="utf-8")
+    bad_json = {"bad_json_ok": "{not-json", "deep_json_ok": "[" * 250_000 + "]" * 250_000}
+    if case in bad_json:
+        _out_path_from_argv(request.argv).write_text(bad_json[case], encoding="utf-8")
         return ProcessResult(returncode=0, stdout="", stderr="")
     direct_cases: dict[str, ProcessResult] = {
         "missing_out_ok": ProcessResult(returncode=0, stdout="", stderr=""),
@@ -914,6 +915,7 @@ def _typecheck_ir_error_response(case: str, request: ProcessRequest) -> ProcessR
     [
         ("missing_out_ok", "valid --out JSON", True),
         ("bad_json_ok", "valid --out JSON", True),
+        ("deep_json_ok", "valid --out JSON", True),
         ("wrong_stage_ok", "unexpected --out JSON", True),
         ("exit1_explanation", "Couldn't unify int and str", False),
         ("exit1_multi_explanation", "First type error\nSecond type error", False),
