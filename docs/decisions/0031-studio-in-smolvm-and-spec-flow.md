@@ -17,7 +17,8 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
 - **Git is the source of truth.** Studio's state is a working copy. Every transfer is a command the user runs, never a side effect of `studio up`.
 - **Never create `quint-specs/quint.lock` in a repo.** Studio 0.3.2 blocks a project that tracks one behind "Migrate this project to continue". `studio up` should refuse such a project and say why.
 - **Studio to repo:** call the MCP tool `export_project` with a staging folder outside the repo, then copy only the `.qnt` files into the project's spec folder for the user to review and commit. Do not commit the exported `quint.lock`: it is a dump of Studio's internal database.
-- **Repo to Studio:** export, swap in the repo's `.qnt` file, correct the lock, then `import_project`. The lock needs four corrections for that spec: its git blob hash (`specSnapshot`), its SHA-256 (`artifacts`), and its `observations` and `invariants` lists. This is the only route that kept a spec byte for byte.
+- **Repo to Studio:** export, swap in the repo's `.qnt` file, correct the lock, then `import_project`. The lock needs four corrections for that spec: its git blob hash (`specSnapshot`), its SHA-256 (`artifacts`), and its `observations` and `invariants` lists. This is the only route that kept a spec byte for byte: a file with its own module name and plain `val` properties went in untouched.
+  - Only import, display and Studio's checker were tested. The lock's `records` still cite definitions of the replaced spec, and a `cache` entry still holds its text. Ticket 13 must test coverage, triage and remodelling before relying on them.
   - Keep the fresh export as a backup, because import replaces all of the project's Studio state.
   - Refuse any export whose `formatVersion` is not 2 or whose `databaseSchema` is not the one shipped with the pinned Studio.
   - The component must already be in Studio, so a new spec needs a scan first. If no component matches, say so.
@@ -35,7 +36,8 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
 ### Isolation (for ticket 14)
 
 - **Mount the repo read-only**, `.git` included, with only chosen folders writable. smolvm honours a writable mount inside a read-only one.
-- **Give the guest its own `.git/objects`.** Studio's snapshot runs `git add`, which fails on a read-only `.git` once the project has uncommitted work. Mount an overlay over `.git/objects` with its upper folder on the VM's ext4 disk (`/workspace`). The VM's root disk cannot hold it, and setting `GIT_OBJECT_DIRECTORY` does not help.
+- **Give the guest its own `.git/objects`.** Studio's snapshot runs `git add`, which fails on a read-only `.git` once the project has uncommitted work. Mount an overlay over `.git/objects` with its upper folder on the VM's ext4 disk (`/workspace`). The VM's root disk cannot hold it, and setting `GIT_OBJECT_DIRECTORY` does not help. The mount has to be made again after each VM start.
+- **Test that layout together in ticket 14.** Studio's scan ran on a read-only mount made inside the guest. The overlay also mounts on smolvm's own `:ro` mount, but Studio was not run there.
 - **Block local-network traffic** with `--block-private` and `--deny-cidr 127.0.0.0/8`. With plain `--net` the guest reached the LAN, and with a published port it also reached the Mac's own loopback. With both flags it reached neither, and the internet, sign-in and AI calls still worked.
 
 ## Experiments
@@ -49,7 +51,7 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
 | `model` | Where Studio's own specs go | `<data>/projects/<project>/worktrees/<id>/quint/<component>/<module>.qnt`, in a private git repo. The spec typechecks and runs on our pinned Quint 0.35.0 |
 | `export` | `export_project` | Needs an absolute path. Writes `quint.lock` (format 2) and one folder per component, and leaves other files alone |
 | `import` | `import_project` | Replaces the project's state, also from another project's export. With wrong hashes it refuses and keeps the old state |
-| `import-edited` | Import a hand-written spec | Both hashes right: imported, but Studio's checker fails on names missing from the spec. Property lists right too: the checker reports `holds` |
+| `import-edited` | Import a hand-written spec | Both hashes right: imported, but Studio's checker fails on names missing from the spec. Property lists right too: the checker reports `holds`, both for an untouched file and for one rewritten in Studio's style |
 | `adopt` | `--adopt` | Renamed the property `bounded` to `counter_is_bounded` and added two declarations. A spec already in Studio's style still gained one |
 | `identity` | Working directory or git root | Neither, when a folder is passed: that exact folder is the project, even a subfolder. With none, `serve` picks the git root |
 | `urls` | Versioned downloads | 0.3.0, 0.3.1 and 0.3.2 are served. 0.2.11 was served on 2026-11-25 and is now a 404 |
