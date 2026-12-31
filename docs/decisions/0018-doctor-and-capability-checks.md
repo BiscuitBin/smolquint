@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted — amended by [decision 0031](0031-studio-in-smolvm-and-spec-flow.md): smolvm uses Hypervisor.framework, so ticket 12's launcher validates host Rosetta and `smolvm` readiness instead of a Virtualization.framework backend
 
 ## Context
 
@@ -11,7 +11,7 @@ Accepted
 ## Decision
 
 - **Virtualization probe seam (`smolquint.capabilities.VirtualizationProbe`):** Place hardware virtualization detection behind an async `VirtualizationProbe` protocol returning `VirtualizationStatus(available, detail)`, with an in-memory `FakeVirtualizationProbe` in `smolquint.fakes` for offline tests.
-  - On macOS (`Darwin`), `SystemVirtualizationProbe` invokes `/usr/sbin/sysctl -n kern.hv_support` through the existing `ProcessRunner` seam ([decision 0015](0015-process-and-download-seams.md)) with a minimal `PATH` and bounded timeout; stdout `"1"` reports Apple Hypervisor.framework available, `"0"` reports unavailable, and launch failures, timeouts, or non-zero exits report unavailable with the diagnostic cause. `kern.hv_support=1` shows Hypervisor.framework support only — it is a necessary but not sufficient check for running Quint Studio in a VM; ticket 12's Studio launcher must still validate its own Virtualization.framework backend (entitlements, OS prerequisites, and `smolvm` readiness) and report any refusal clearly.
+  - On macOS (`Darwin`), `SystemVirtualizationProbe` invokes `/usr/sbin/sysctl -n kern.hv_support` through the existing `ProcessRunner` seam ([decision 0015](0015-process-and-download-seams.md)) with a minimal `PATH` and bounded timeout; stdout `"1"` reports Apple Hypervisor.framework available, `"0"` reports unavailable, and launch failures, timeouts, or non-zero exits report unavailable with the diagnostic cause. `kern.hv_support=1` shows Hypervisor.framework support only — it is a necessary but not sufficient check for running Quint Studio in a VM; ticket 12's Studio launcher must still validate host Rosetta and `smolvm` readiness (pinned version, hypervisor entitlement, and a VM that starts) and report any refusal clearly (amended by [decision 0031](0031-studio-in-smolvm-and-spec-flow.md)).
   - On Linux (`Linux`), `SystemVirtualizationProbe` checks whether `/dev/kvm` exists as a character device (`stat.S_ISCHR`) and is readable and writable by the current user (`os.R_OK | os.W_OK`), with injectable `stat_fn`/`access_fn` hooks so unit tests cover every KVM state without root privileges.
   - Other operating systems report virtualization detection unsupported (`available=False`).
 - **Reusable async capability functions (`smolquint.capabilities`):**
@@ -31,4 +31,4 @@ Accepted
 - `smolquint doctor` and future `smolquint studio` commands share one source of truth for platform and virtualization gating, preventing drift between diagnostic reporting and command refusal.
 - Adding new binary or archive-backed tools to `PinSet.tools_for(platform)` and `ToolCache.inspect(pin)` automatically surfaces them in `smolquint doctor` without changing doctor's inspection logic.
 - `smolquint doctor` always emits a structured report even when the cache override is broken or a FIFO occupies a cache path, while signaling genuine cache errors on supported hosts with tool state `"error"` and a non-zero exit code.
-- Because `kern.hv_support=1` proves Hypervisor.framework support only (necessary but not sufficient for Virtualization.framework), ticket 12's Studio launcher remains responsible for validating its own Virtualization.framework backend and refusing with a clear message if VM startup prerequisites fail.
+- Because `kern.hv_support=1` proves Hypervisor.framework support only, ticket 12's Studio launcher remains responsible for validating host Rosetta and `smolvm` readiness, and for refusing with a clear message if VM startup prerequisites fail (amended by [decision 0031](0031-studio-in-smolvm-and-spec-flow.md)).
