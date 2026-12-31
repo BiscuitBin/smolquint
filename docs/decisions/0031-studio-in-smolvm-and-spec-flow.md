@@ -15,30 +15,31 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
 ### Specs
 
 - **Git is the source of truth.** Studio's state is a working copy. Every transfer is a command the user runs, never a side effect of `studio up`.
-- **Never create `quint-specs/quint.lock` in a repo.** Studio 0.3.2 blocks a project that tracks one behind "Migrate this project to continue". `studio up` should refuse such a project and say why.
+- **Never create `quint-specs/quint.lock` in a repo.** Studio 0.3.2's browser UI blocks a project that tracks an old-format one behind "Migrate this project to continue", though its MCP tools still work. `studio up` should refuse such a project and say why. We did not check whether the UI also blocks on a tracked export in the new format.
 - **Studio to repo:** call the MCP tool `export_project` with a staging folder outside the repo, then copy only the `.qnt` files into the project's spec folder for the user to review and commit. Do not commit the exported `quint.lock`: it is a dump of Studio's internal database.
 - **Repo to Studio:** export, swap in the repo's `.qnt` file, correct the lock, then `import_project`. The lock needs four corrections for that spec: its git blob hash (`specSnapshot`), its SHA-256 (`artifacts`), and its `observations` and `invariants` lists. This is the only route that kept a spec byte for byte: a file with its own module name and plain `val` properties went in untouched.
   - Only import, display and Studio's checker were tested. The lock's `records` still cite definitions of the replaced spec, and a `cache` entry still holds its text. Ticket 13 must test coverage, triage and remodelling before relying on them.
   - Keep the fresh export as a backup, because import replaces all of the project's Studio state.
   - Refuse any export whose `formatVersion` is not 2 or whose `databaseSchema` is not the one shipped with the pinned Studio.
-  - The component must already be in Studio, so a new spec needs a scan first. If no component matches, say so.
+  - The component must already be in Studio, so a new spec needs a scan first, but not a modelling run. If no component matches, say so.
+  - A component Studio never modelled has no `specs` or `artifacts` entry. Both can be written by hand if every `specs` field is present. Studio then checks the spec but marks the model `outdated`, so a later run may try to regenerate it.
 - **Do not use `quint-loops … modeling <key> --adopt <file>`.** An AI agent edits the spec on the way in, and the command is skipped with exit 0 when Studio already has a current model.
 
 ### Running Studio
 
 - **Call the smolvm CLI, not the `smolmachines` SDK.** SDK 1.40.5 and 1.46.4 have no option for Rosetta or for blocking private networks, and would start processes outside `ProcessRunner` ([decision 0024](0024-structured-concurrency-on-anyio.md)). The CLI has both, plus `--json` listings and `--error-format json`.
 - **Pin smolvm 1.47.0, not 1.40.x.** Both run Studio. 1.47.0 has a Developer ID signature and passes file modes through; on 1.40.14 a guest's `0644` file reaches the Mac as `0600`.
-- **Pin Studio by its versioned URL and a SHA-256 we compute.** Upstream publishes no checksum. The 0.3.2 x86_64 AppImage is `8589e20c76803375390fccbf7ff9c59ab81e2d307dd2004cf8a7906208a24a4e`.
+- **Pin Studio by its versioned URL and a SHA-256 we compute.** Upstream publishes no checksum. Only the long form works: `https://quint-studio-delivery.quint-studio.workers.dev/dl/stable/0.3.2/linux-x86_64-appimage/Quint%20Studio_0.3.2_amd64.AppImage`. The 0.3.2 x86_64 AppImage is `8589e20c76803375390fccbf7ff9c59ab81e2d307dd2004cf8a7906208a24a4e`.
 - **Run it with `--rosetta` and a `linux/amd64` Debian image.** Extract the AppImage with `/mnt/rosetta/rosetta <AppImage> --appimage-extract`, because the guest cannot execute it directly. Check for `/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta` first: per its source, smolvm ignores `--rosetta` when host Rosetta is missing.
 - **Always pass the project folder to `serve` as an absolute path, and keep its guest path stable.** Studio stores state under a name from the git remote plus an id that changes with the path.
-- **Reach MCP through `machine exec -i … AppRun mcp`** with `OWD` set to the project. It needs no published port.
+- **Reach MCP through `machine exec -i … AppRun mcp`** with `OWD` set to the project. It needs no published port. `XDG_DATA_HOME` moves Studio's data folder, and `QUINT_STUDIO_OPERATOR_ADDR` fixes the MCP port.
 
 ### Isolation (for ticket 14)
 
 - **Mount the repo read-only**, `.git` included, with only chosen folders writable. smolvm honours a writable mount inside a read-only one.
-- **Give the guest its own `.git/objects`.** Studio's snapshot runs `git add`, which fails on a read-only `.git` once the project has uncommitted work. Mount an overlay over `.git/objects` with its upper folder on the VM's ext4 disk (`/workspace`). The VM's root disk cannot hold it, and setting `GIT_OBJECT_DIRECTORY` does not help. The mount has to be made again after each VM start.
+- **Give the guest its own `.git/objects`.** Studio's snapshot runs `git add`, which fails on a read-only `.git` once the project has uncommitted work. Mount an overlay over `.git/objects` with its upper folder on the VM's ext4 disk (`/workspace`). The VM's root disk cannot hold it, and setting `GIT_OBJECT_DIRECTORY` for `serve` does not help, because Studio drops it from its git calls. The mount has to be made again after each VM start. Overlayfs does not support changes to its lower folder while mounted; two host commits showed up correctly, but if that proves unreliable, use a `git` wrapper in the guest as pachinko did.
 - **Test that layout together in ticket 14.** Studio's scan ran on a read-only mount made inside the guest. The overlay also mounts on smolvm's own `:ro` mount, but Studio was not run there.
-- **Block local-network traffic** with `--block-private` and `--deny-cidr 127.0.0.0/8`. With plain `--net` the guest reached the LAN, and with a published port it also reached the Mac's own loopback. With both flags it reached neither, and the internet, sign-in and AI calls still worked.
+- **Block local-network traffic** with `--block-private` and `--deny-cidr 127.0.0.0/8`. With plain `--net` the guest reached the LAN, and with a published port it also reached the Mac's own loopback. With both flags it reached neither, and the internet, sign-in and AI calls still worked. `--block-private` alone closed the same addresses; the second flag is a safeguard. IPv6 was not tested.
 
 ## Experiments
 
@@ -52,6 +53,7 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
 | `export` | `export_project` | Needs an absolute path. Writes `quint.lock` (format 2) and one folder per component, and leaves other files alone |
 | `import` | `import_project` | Replaces the project's state, also from another project's export. With wrong hashes it refuses and keeps the old state |
 | `import-edited` | Import a hand-written spec | Both hashes right: imported, but Studio's checker fails on names missing from the spec. Property lists right too: the checker reports `holds`, both for an untouched file and for one rewritten in Studio's style |
+| `import-new` | Import a spec for a scanned component Studio never modelled | Works with complete hand-written lock entries: the checker reports `holds` and the model is `outdated`. A missing field fails with a database error |
 | `adopt` | `--adopt` | Renamed the property `bounded` to `counter_is_bounded` and added two declarations. A spec already in Studio's style still gained one |
 | `identity` | Working directory or git root | Neither, when a folder is passed: that exact folder is the project, even a subfolder. With none, `serve` picks the git root |
 | `urls` | Versioned downloads | 0.3.0, 0.3.1 and 0.3.2 are served. 0.2.11 was served on 2026-11-25 and is now a 404 |
