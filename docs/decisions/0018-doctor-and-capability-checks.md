@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted — amended by [decision 0031](0031-studio-in-smolvm-and-spec-flow.md): smolvm uses Hypervisor.framework, so ticket 12's launcher validates host Rosetta and `smolvm` readiness instead of a Virtualization.framework backend
 
 ## Context
 
