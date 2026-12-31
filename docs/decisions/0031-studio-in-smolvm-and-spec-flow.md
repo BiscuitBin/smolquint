@@ -15,7 +15,7 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
 ### Specs
 
 - **Git is the source of truth.** Studio's state is a working copy. Every transfer is a command the user runs, never a side effect of `studio up`.
-- **Never create `quint-specs/quint.lock` in a repo.** Studio 0.3.2's browser UI blocks a project that tracks an old-format one behind "Migrate this project to continue", though its MCP tools still work. `studio up` should refuse such a project and say why. We did not check whether the UI also blocks on a tracked export in the new format.
+- **Never create `quint-specs/quint.lock` in a repo.** Studio 0.3.2's browser UI blocks a project that tracks an old-format one behind "Migrate this project to continue", though its MCP tools still work. `studio up` should refuse such a project and say why. A tracked export in the new format (`formatVersion = 2`) does not block the UI, but Studio does not read it or the specs beside it either. So check the format, not just the file name.
 - **Studio to repo:** call the MCP tool `export_project` with a staging folder outside the repo, then copy only the `.qnt` files into the project's spec folder for the user to review and commit. Do not commit the exported `quint.lock`: it is a dump of Studio's internal database.
 - **Repo to Studio:** export, swap in the repo's `.qnt` file, correct the lock, then `import_project`. The lock needs four corrections for that spec: its git blob hash (`specSnapshot`), its SHA-256 (`artifacts`), and its `observations` and `invariants` lists. This is the only route that kept a spec byte for byte: a file with its own module name and plain `val` properties went in untouched.
   - Only import, display and Studio's checker were tested. The lock's `records` still cite definitions of the replaced spec, and a `cache` entry still holds its text. Ticket 13 must test coverage, triage and remodelling before relying on them.
@@ -23,6 +23,7 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
   - Refuse any export whose `formatVersion` is not 2 or whose `databaseSchema` is not the one shipped with the pinned Studio.
   - The component must already be in Studio, so a new spec needs a scan first, but not a modelling run. If no component matches, say so.
   - A component Studio never modelled has no `specs` or `artifacts` entry. Both can be written by hand if every `specs` field is present. Studio then checks the spec but marks the model `outdated`, so a later run may try to regenerate it.
+  - Run the checker straight after the import (`run_stage` with stage `checker`, no AI calls). For a component Studio never modelled, the browser shows "This setup did not finish" and hides the spec until the checker has run once. We did not press "Continue setup" or "Update model", which may replace the spec.
 - **Do not use `quint-loops … modeling <key> --adopt <file>`.** An AI agent edits the spec on the way in, and the command is skipped with exit 0 when Studio already has a current model.
 
 ### Running Studio
@@ -55,6 +56,8 @@ Studio 0.3 keeps its specs in a store of its own, outside the repository. The `q
 | `import` | `import_project` | Replaces the project's state, also from another project's export. With wrong hashes it refuses and keeps the old state |
 | `import-edited` | Import a hand-written spec | Both hashes right: imported, but Studio's checker fails on names missing from the spec. Property lists right too: the checker reports `holds`, both for an untouched file and for one rewritten in Studio's style |
 | `import-new` | Import a spec for a scanned component Studio never modelled | Works with complete hand-written lock entries: the checker reports `holds` and the model is `outdated`. A missing field fails with a database error |
+| `browser` | What the user sees in Studio after `import-new` | Before the checker runs: no spec. After: the hand-written text word for word, and 1 of 1 properties holding. A copy with a planted bug showed `bounded` violated, with a step-by-step replay ending at 3 → 4 |
+| `new-lock` | Tracked `quint-specs/quint.lock` in the new format | The project opens normally, with no migration screen and an empty map |
 | `adopt` | `--adopt` | Renamed the property `bounded` to `counter_is_bounded` and added two declarations. A spec already in Studio's style still gained one |
 | `identity` | Working directory or git root | Neither, when a folder is passed: that exact folder is the project, even a subfolder. With none, `serve` picks the git root |
 | `urls` | Versioned downloads | 0.3.0, 0.3.1 and 0.3.2 are served. 0.2.11 was served on 2026-11-25 and is now a 404 |
