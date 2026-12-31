@@ -64,3 +64,4 @@ Add the new record to the index below.
 | [0028](0028-canary-before-instance-pass.md) | Run each instance's canary before its invariant pass (amended by 0029) |
 | [0029](0029-verify-streaming-progress-and-timings.md) | Stream per-check verify progress, elapsed timings, and receipt durations |
 | [0030](0030-mutant-static-preflight-and-property-integrity.md) | Static mutant preflight and AST property-integrity checks |
+| [0031](0031-studio-in-smolvm-and-spec-flow.md) | Quint Studio in smolvm, and moving specs between the repo and Studio with `export_project` and `import_project` |

@@ -1,0 +1,70 @@
+# 0031: Quint Studio in smolvm, and how specs get in and out
+
+## Status
+
+Accepted
+
+## Context
+
+Tickets 12 to 15 put Quint Studio in a smolvm VM and move specs between the repo and Studio. Pachinko had run Studio in a VM, but on older versions, and never checked whether Studio shows hand-written specs. This spike ran on 2026-12-31 on one Apple silicon Mac (macOS 26.4) with Studio 0.3.2, smolvm 1.40.14 and 1.47.0, and throwaway one-file projects. The maintainer signed in, and Studio's AI steps cost under $1.
+
+Studio 0.3 keeps its specs in a store of its own, outside the repository. The `quint-specs/` folder with a tracked `quint.lock` is the layout of older versions.
+
+## Decision
+
+### Specs
+
+- **Git is the source of truth.** Studio's state is a working copy. Every transfer is a command the user runs, never a side effect of `studio up`.
+- **Never create `quint-specs/quint.lock` in a repo.** Studio 0.3.2 blocks a project that tracks one behind "Migrate this project to continue". `studio up` should refuse such a project and say why.
+- **Studio to repo:** call the MCP tool `export_project` with a staging folder outside the repo, then copy only the `.qnt` files into the project's spec folder for the user to review and commit. Do not commit the exported `quint.lock`: it is a dump of Studio's internal database.
+- **Repo to Studio:** export, swap in the repo's `.qnt` file, correct the lock, then `import_project`. The lock needs four corrections for that spec: its git blob hash (`specSnapshot`), its SHA-256 (`artifacts`), and its `observations` and `invariants` lists. This is the only route that kept a spec byte for byte.
+  - Keep the fresh export as a backup, because import replaces all of the project's Studio state.
+  - Refuse any export whose `formatVersion` is not 2 or whose `databaseSchema` is not the one shipped with the pinned Studio.
+  - The component must already be in Studio, so a new spec needs a scan first. If no component matches, say so.
+- **Do not use `quint-loops … modeling <key> --adopt <file>`.** An AI agent edits the spec on the way in, and the command is skipped with exit 0 when Studio already has a current model.
+
+### Running Studio
+
+- **Call the smolvm CLI, not the `smolmachines` SDK.** SDK 1.40.5 and 1.46.4 have no option for Rosetta or for blocking private networks, and would start processes outside `ProcessRunner` ([decision 0024](0024-structured-concurrency-on-anyio.md)). The CLI has both, plus `--json` listings and `--error-format json`.
+- **Pin smolvm 1.47.0, not 1.40.x.** Both run Studio. 1.47.0 has a Developer ID signature and passes file modes through; on 1.40.14 a guest's `0644` file reaches the Mac as `0600`.
+- **Pin Studio by its versioned URL and a SHA-256 we compute.** Upstream publishes no checksum. The 0.3.2 x86_64 AppImage is `8589e20c76803375390fccbf7ff9c59ab81e2d307dd2004cf8a7906208a24a4e`.
+- **Run it with `--rosetta` and a `linux/amd64` Debian image.** Extract the AppImage with `/mnt/rosetta/rosetta <AppImage> --appimage-extract`, because the guest cannot execute it directly. Check for `/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta` first: per its source, smolvm ignores `--rosetta` when host Rosetta is missing.
+- **Always pass the project folder to `serve` as an absolute path, and keep its guest path stable.** Studio stores state under a name from the git remote plus an id that changes with the path.
+- **Reach MCP through `machine exec -i … AppRun mcp`** with `OWD` set to the project. It needs no published port.
+
+### Isolation (for ticket 14)
+
+- **Mount the repo read-only**, `.git` included, with only chosen folders writable. smolvm honours a writable mount inside a read-only one.
+- **Give the guest its own `.git/objects`.** Studio's snapshot runs `git add`, which fails on a read-only `.git` once the project has uncommitted work. Mount an overlay over `.git/objects` with its upper folder on the VM's ext4 disk (`/workspace`). The VM's root disk cannot hold it, and setting `GIT_OBJECT_DIRECTORY` does not help.
+- **Block local-network traffic** with `--block-private` and `--deny-cidr 127.0.0.0/8`. With plain `--net` the guest reached the LAN, and with a published port it also reached the Mac's own loopback. With both flags it reached neither, and the internet, sign-in and AI calls still worked.
+
+## Experiments
+
+| Name | Question | Result |
+| --- | --- | --- |
+| `locked` | Hand-written spec with a tracked `quint-specs/quint.lock` in the old format | Not shown. Studio blocks the project and offers to migrate it or start fresh; both take `quint-specs/` out of the repo |
+| `bare` | Hand-written spec with no lock | Not shown, and no warning. The component map is empty |
+| `setup` | `setup_project` | Scans the folders given and lists components. It writes no spec. 13 model calls, $0.007 |
+| `scan-writes` | What a scan writes | Nothing in the repo. In the data folder: `loops.db`, `cache.db`, `sessions/*.jsonl` agent transcripts, `codebase-memory/`, and usage and telemetry files. The folder also holds sign-in credentials |
+| `model` | Where Studio's own specs go | `<data>/projects/<project>/worktrees/<id>/quint/<component>/<module>.qnt`, in a private git repo. The spec typechecks and runs on our pinned Quint 0.35.0 |
+| `export` | `export_project` | Needs an absolute path. Writes `quint.lock` (format 2) and one folder per component, and leaves other files alone |
+| `import` | `import_project` | Replaces the project's state, also from another project's export. With wrong hashes it refuses and keeps the old state |
+| `import-edited` | Import a hand-written spec | Both hashes right: imported, but Studio's checker fails on names missing from the spec. Property lists right too: the checker reports `holds` |
+| `adopt` | `--adopt` | Renamed the property `bounded` to `counter_is_bounded` and added two declarations. A spec already in Studio's style still gained one |
+| `identity` | Working directory or git root | Neither, when a folder is passed: that exact folder is the project, even a subfolder. With none, `serve` picks the git root |
+| `urls` | Versioned downloads | 0.3.0, 0.3.1 and 0.3.2 are served. 0.2.11 was served on 2026-11-25 and is now a 404 |
+| `rosetta` | Today's smolvm | Studio serves on 1.40.14 and 1.47.0. Boot with image pull took about 13 s |
+| `restart` | Stop and start the VM | Sign-in, provider and project state survive on the VM's disk |
+
+**Not run:** booting smolvm on a macOS GitHub runner, which would need a pushed workflow. GitHub documents that nested virtualization is not supported on its arm64 macOS runners, and smolvm's CI says those runners lack Hypervisor.framework access. Treat it as not possible: tests that boot a VM run on a developer's Mac.
+
+## Consequences
+
+- The import route depends on Studio's private lock format. A new Studio version needs the round trip tested again before we move the pin, so ticket 13 needs a live test for it.
+- Studio's generated specs follow the code, bugs included, so a passing check on one is weak evidence until someone reviews it.
+- Upstream removes old versions, so a pinned Studio can become impossible to download. Users who already have it cached are unaffected.
+- smolvm uses Hypervisor.framework, not the Virtualization.framework that [decision 0018](0018-doctor-and-capability-checks.md) names, so `kern.hv_support` is the right probe. Rosetta is a separate prerequisite that `doctor` does not check yet.
+- Studio's default "complex" model was refused for a ChatGPT sign-in, and modelling failed until another was chosen.
+- Not covered: large or multi-component projects, specs that import other files, Intel Macs, and Studio's data folder on a host mount.
+
+Revisit this if Studio gains a documented way to import a spec, or publishes its lock format.
