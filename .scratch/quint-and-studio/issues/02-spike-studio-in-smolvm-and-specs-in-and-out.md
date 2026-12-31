@@ -11,10 +11,12 @@
 - [ ] Put a hand-written spec in `quint-specs/` with a tracked `quint.lock` and record whether Studio shows it
 - [ ] Call Studio's `import_project` and `setup_project` MCP tools and record what each does
 - [ ] Record what a scan writes to Studio's data folder
-- [ ] Find whether the working directory or the git root identifies the project
-- [ ] Check whether versioned Studio download URLs work, so a release can pin one
+- [x] Find whether the working directory or the git root identifies the project
+- [x] Check whether versioned Studio download URLs work, so a release can pin one
 - [ ] Check whether today's smolvm (1.40.x) runs Studio under Rosetta
-- [ ] Compare smolvm's Python SDK (`smolmachines`) with calling its CLI, and pick one
+- [x] Compare smolvm's Python SDK (`smolmachines`) with calling its CLI, and pick one
 - [ ] Check whether a macOS GitHub runner can boot smolvm
 - [ ] Decide whether a read-only repo mount and blocking local-network traffic are needed
 - [ ] Recommend the mechanism for specs flowing both ways, for use by 13 (Specs flow both ways between the repo and Studio)
+
+Partial results are in [decision 0031](../../../docs/decisions/0031-studio-in-smolvm-and-spec-flow.md) (proposed). Its "Still open" table covers every unticked item.
