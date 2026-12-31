@@ -1140,15 +1140,18 @@ def _index_typecheck_ir(
 def _normalize_ir_node(node: object) -> object:
     """Copy a Quint IR subtree without `"id"`/`"doc"` keys or tuple-lambda param id suffixes."""
     if isinstance(node, dict):
-        return {
+        normalized = {
             key: _normalize_ir_node(val)
             for key, val in node.items()
             if key not in _IGNORED_IR_KEYS
         }
+        # Quint writes generated names under "name"; string literals sit under "value".
+        name = normalized.get("name")
+        if isinstance(name, str) and _TUPLED_LAMBDA_PARAM_RE.fullmatch(name):
+            normalized["name"] = "quintTupledLambdaParam"
+        return normalized
     if isinstance(node, list):
         return [_normalize_ir_node(item) for item in node]
-    if isinstance(node, str) and _TUPLED_LAMBDA_PARAM_RE.fullmatch(node):
-        return "quintTupledLambdaParam"
     return node
 
 
@@ -1463,14 +1466,20 @@ def _evaluate_mutant_ir(
             stdout=tc_result.stdout,
             stderr=tc_result.stderr,
         )
-    integrity_error = _check_property_integrity(
-        orig_ir=orig_ir,
-        mut_ir=_index_typecheck_ir(tc_result.data, mut_probe_map),
-        main_module=prep.instance.main,
-        property_name=prep.property_name,
-        original_spec=prep.instance.spec,
-        patch_path=prep.mutant.patch,
-    )
+    try:
+        integrity_error = _check_property_integrity(
+            orig_ir=orig_ir,
+            mut_ir=_index_typecheck_ir(tc_result.data, mut_probe_map),
+            main_module=prep.instance.main,
+            property_name=prep.property_name,
+            original_spec=prep.instance.spec,
+            patch_path=prep.mutant.patch,
+        )
+    except RecursionError:
+        integrity_error = (
+            f"tool error: property {prep.property_name!r}, or a definition it uses, is nested "
+            f"too deeply to compare with mutant patch {prep.mutant.patch.as_posix()!r}"
+        )
     if integrity_error is not None:
         return _make_mutant_error(
             instance=prep.instance,

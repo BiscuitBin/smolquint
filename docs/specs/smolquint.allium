@@ -2055,10 +2055,12 @@ rule VerifyFailsOnMutantPreflight {
         -- resolved declaration (with `var`/`const` properties passing once
         -- resolved with unchanged binding) or any top-level `val`/`def` that
         -- definition uses directly or indirectly via `table` (ignoring node
-        -- ids, generated `quintTupledLambdaParam<id>` parameter suffixes,
-        -- `///` doc comments, declaration order, constant overrides of an
-        -- import/instance, state `var`s, `typedef`s, and local shadowed
-        -- bindings). All mutants finish preflight; if any fail, each failed
+        -- ids, generated `quintTupledLambdaParam<id>` parameter suffixes in
+        -- names but never in string literals, `///` doc comments, declaration
+        -- order, constant overrides of an import/instance, state `var`s,
+        -- `typedef`s, and local shadowed bindings), and a definition nested
+        -- too deeply to compare fails that mutant as `TOOL_ERROR` instead of
+        -- crashing. All mutants finish preflight; if any fail, each failed
         -- mutant prints in config order on stderr as
         -- `TOOL_ERROR <label> in <dur>` with its reason indented, followed by
         -- `Error: <K> of <N> mutant(s) failed preflight; no checks were run.`,
@@ -3143,10 +3145,14 @@ surface CliCommands {
         -- via `table`, while exempting constant overrides of an
         -- import/instance and ignoring state `var`s, `typedef`s, local
         -- shadowed bindings, node ids, generated `quintTupledLambdaParam<id>`
-        -- parameter suffixes, `///` doc comments, and declaration order, with
-        -- detail `"mutant patch '<patch>' changes the property it names:
-        -- '<prop>'"` or `"mutant patch '<patch>' changes '<dep>', which
-        -- property '<prop>' uses"`). Every
+        -- parameter suffixes in names but never in string literals, `///` doc
+        -- comments, and declaration order, with detail `"mutant patch
+        -- '<patch>' changes the property it names: '<prop>'"` or `"mutant
+        -- patch '<patch>' changes '<dep>', which property '<prop>' uses"`, and
+        -- failing a definition nested too deeply to compare as `TOOL_ERROR`
+        -- with detail `"tool error: property '<prop>', or a definition it
+        -- uses, is nested too deeply to compare with mutant patch
+        -- '<patch>'"`). Every
         -- mutant finishes preflight; if any fail, each failed mutant prints in
         -- config order on stderr as `TOOL_ERROR <label> in <dur>` with its
         -- reason indented, followed by `Error: <K> of <N> mutant(s) failed

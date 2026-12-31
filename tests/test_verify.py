@@ -1511,6 +1511,13 @@ def test_verify_edge_cases_json_diagnostics_and_missing_required_executables(
     arr_out.write_text("[]", encoding="utf-8")
     assert parse_quint_verify_output(0, arr_out).status is QuintVerifyStatus.TOOL_ERROR
 
+    deep_out = tmp_path / "deep.json"
+    deep_out.write_text("[" * 250_000 + "]" * 250_000, encoding="utf-8")
+    parsed_deep = parse_quint_verify_output(0, deep_out)
+    assert parsed_deep.status is QuintVerifyStatus.TOOL_ERROR
+    assert parsed_deep.detail is not None
+    assert "quint verify wrote a malformed JSON report" in parsed_deep.detail
+
     empty_out = tmp_path / "empty.json"
     empty_out.write_text("{}", encoding="utf-8")
     parsed_empty = parse_quint_verify_output(1, empty_out)

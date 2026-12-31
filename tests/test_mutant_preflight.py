@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import sys
 import tarfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -18,6 +19,7 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 import smolquint.cli as cli_module
+import smolquint.mutants as mutants_module
 from smolquint.command import CommandCancelledError
 from smolquint.config import CONFIG_FILENAME, load_config
 from smolquint.errors import MutantPreflightError
@@ -36,9 +38,11 @@ from smolquint.mutants import (
 )
 from smolquint.pins import ArtifactKind, ArtifactPin, PinSet, Platform
 from smolquint.process import ManagedProcess, ProcessRequest, ProcessResult
+from smolquint.quint import TypecheckIrResult
 from smolquint.verify import (
     VERIFY_EXIT_OK,
     VERIFY_EXIT_TOOL_ERROR,
+    VerifyOutcome,
     VerifyToolchain,
 )
 from smolquint.workflows import Runtime, run_verify
@@ -1244,6 +1248,78 @@ async def test_r1_user_helper_with_probe_prefix_is_still_checked(tmp_path: Path)
     assert res[0].error.detail == (
         "mutant patch 'mutants/m.patch' changes 'smolquint_probe_helper', "
         "which property 'NonNegative' uses"
+    )
+
+
+@pytest.mark.anyio
+async def test_r1_string_literal_spelled_like_generated_param_name_is_compared_in_full(
+    tmp_path: Path,
+) -> None:
+    """Only names lose the generated `<id>` suffix; a changed string literal is refused."""
+    project = _make_project(tmp_path / "literal", [("m", GOOD_PATCH)])
+
+    def _make_handler(*, mutate_literal: bool) -> Callable[[ProcessRequest], ProcessResult]:
+        def _handler(request: ProcessRequest) -> ProcessResult:
+            changed = mutate_literal and _spec_contains(request, "n - 1")
+            literal = f"quintTupledLambdaParam{2 if changed else 1}"
+            decls = [
+                _val_decl(1, "NonNegative", {"id": 2, "kind": "str", "value": literal}),
+                _probe_decl(3, 4, "NonNegative"),
+            ]
+            table = {"4": {"id": 1, "kind": "def", "name": "NonNegative", "depth": 0}}
+            _write_out_json(
+                request, _ir_doc([{"id": 5, "name": "counter", "declarations": decls}], table)
+            )
+            return ProcessResult(returncode=0, stdout="", stderr="")
+
+        return _handler
+
+    ok_res = await _run_preflight(tmp_path, project, _make_handler(mutate_literal=False))
+    assert ok_res[0].passed is True
+
+    bad_res = await _run_preflight(tmp_path, project, _make_handler(mutate_literal=True))
+    assert bad_res[0].error is not None
+    assert (
+        bad_res[0].error.detail
+        == "mutant patch 'mutants/m.patch' changes the property it names: 'NonNegative'"
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("deep_name", ["NonNegative", "helper"])
+async def test_definition_nested_too_deeply_to_compare_is_tool_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deep_name: str,
+) -> None:
+    """A property or helper past the recursion limit fails its mutant instead of crashing."""
+    project = _make_project(tmp_path / "deep", [("m", GOOD_PATCH)])
+    deep: dict[str, object] = {"id": 10, "kind": "bool", "value": True}
+    for node_id in range(11, 11 + sys.getrecursionlimit()):
+        deep = {"id": node_id, "kind": "app", "opcode": "not", "args": [deep]}
+    reference: dict[str, object] = {"id": 5, "kind": "name", "name": "helper"}
+    decls = [
+        _val_decl(1, "helper", deep if deep_name == "helper" else {"id": 2, "kind": "bool"}),
+        _val_decl(3, "NonNegative", reference if deep_name == "helper" else deep),
+        _probe_decl(6, 7, "NonNegative"),
+    ]
+    table = {
+        "5": {"id": 1, "kind": "def", "name": "helper", "depth": 0},
+        "7": {"id": 3, "kind": "def", "name": "NonNegative", "depth": 0},
+    }
+    data = _ir_doc([{"id": 8, "name": "counter", "declarations": decls}], table)
+
+    async def _deep_ir(*, spec_relpath: Path, **_kwargs: object) -> TypecheckIrResult:
+        return TypecheckIrResult(spec_relpath, True, 0, "", "", data=data)  # noqa: FBT003
+
+    monkeypatch.setattr(mutants_module, "typecheck_spec_ir", _deep_ir)
+    res = await _run_preflight(tmp_path, project, _counter_spec_typecheck_handler)
+
+    assert res[0].error is not None
+    assert res[0].error.outcome is VerifyOutcome.TOOL_ERROR
+    assert res[0].error.detail == (
+        "tool error: property 'NonNegative', or a definition it uses, is nested too deeply "
+        "to compare with mutant patch 'mutants/m.patch'"
     )
 
 
